@@ -61,7 +61,8 @@ import           Database.Redis.Cluster.ConnectionPool                (PoolConfi
 import           Database.Redis.Cluster.Internal.ClientImplementation (RawClusterRoute (..),
                                                                        executeRawClusterCommand,
                                                                        executeRawClusterCommandUsingDelay,
-                                                                       forwardClusterFrameWith)
+                                                                       forwardClusterFrameWith,
+                                                                       runClusterCommandClientUsingDelay)
 import           Database.Redis.Cluster.Internal.Topology             (commitRefreshedTopology,
                                                                        mergeRefreshedTopology,
                                                                        patchMovedSlot,
@@ -2296,6 +2297,34 @@ clusterErrorClassificationSpec =
       awaitCommandCount seedRecord ["PING"] 3
       sent <- recordSentBytes seedRecord
       countOccurrences (commandBytes ["PING"]) sent `shouldBe` 3
+      closeClusterClient client
+
+    it "retries CLIENT REPLY ON TRYAGAIN with the runner's injected delay" $ do
+      delays <- newIORef []
+      let script _ index =
+            return $
+              if index == 0
+                then
+                  [ replyWith validClusterSlots
+                  , replyWith $ RespError "TRYAGAIN first"
+                  , replyWith $ RespError "TRYAGAIN second"
+                  , replyWith $ RespSimpleString "OK"
+                  ]
+                else []
+      (connector, getRecords) <- createAuthMockConnector script
+      client <- createClusterClient (retryTestConfig 3 4) connector
+      result <- runClusterCommandClientUsingDelay
+        (\delay -> atomicModifyIORef' delays $ \seen ->
+          (seen ++ [delay], ()))
+        client
+        (clientReply ON :: ClusterCommandClient AuthMockClient (Maybe RespData))
+      result `shouldBe` Right (Just (RespSimpleString "OK"))
+      readIORef delays `shouldReturn` [4, 8]
+      records <- getRecords
+      let seedRecord = findAuthRecord records node1 0
+      awaitCommandCount seedRecord ["CLIENT", "REPLY", "ON"] 3
+      sent <- recordSentBytes seedRecord
+      countOccurrences (commandBytes ["CLIENT", "REPLY", "ON"]) sent `shouldBe` 3
       closeClusterClient client
 
     it "refreshes and recovers keyless CLUSTERDOWN within the attempt budget" $ do

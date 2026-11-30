@@ -75,6 +75,7 @@ module Database.Redis.Cluster.Internal.ClientImplementation
     refreshTopology,
     -- * Running Commands (monadic, recommended)
     runClusterCommandClient,
+    runClusterCommandClientUsingDelay,
     -- * Low-Level Command Execution (advanced)
     -- | These are intended for internal use or advanced scenarios like RESP
     -- proxying. Prefer 'runClusterCommandClient' with 'RedisCommands' for
@@ -125,6 +126,7 @@ import           Control.Exception                              (Exception,
 import           Control.Monad                                  (join, void,
                                                                  when)
 import           Control.Monad.IO.Class                         (MonadIO (..))
+import qualified Control.Monad.Reader                           as Reader
 import qualified Control.Monad.State                            as State
 import           Data.ByteString                                (ByteString)
 import qualified Data.ByteString                                as BS
@@ -402,10 +404,12 @@ data ClusterClient client = ClusterClient
   }
 
 -- | Monad for executing Redis commands on a cluster
--- Wraps StateT to abstract away the client state
+-- Wraps StateT to abstract away the client state. The reader environment is
+-- the retry delay action, so every command the runner executes uses the delay
+-- it was given.
 data ClusterCommandClient client a where
   ClusterCommandClient :: (Client client) =>
-    State.StateT (ClusterClient client) IO a
+    State.StateT (ClusterClient client) (Reader.ReaderT (Int -> IO ()) IO) a
     -> ClusterCommandClient client a
 
 -- | Run Redis commands against the cluster. This is the primary API.
@@ -430,8 +434,23 @@ runClusterCommandClient ::
   ClusterClient client ->
   ClusterCommandClient client a ->
   IO (Either RedisClientError a)
-runClusterCommandClient client (ClusterCommandClient action) =
-  tryRedisClient $ State.evalStateT action client
+runClusterCommandClient =
+  runClusterCommandClientUsingDelay threadDelay
+
+-- | Test seam: run cluster commands with a deterministic retry delay action.
+runClusterCommandClientUsingDelay ::
+  (Client client) =>
+  (Int -> IO ()) ->
+  ClusterClient client ->
+  ClusterCommandClient client a ->
+  IO (Either RedisClientError a)
+runClusterCommandClientUsingDelay delayAction client (ClusterCommandClient action) =
+  tryRedisClient $
+    Reader.runReaderT (State.evalStateT action client) delayAction
+
+-- | The retry delay action the current runner was given.
+askRetryDelay :: (Client client) => ClusterCommandClient client (Int -> IO ())
+askRetryDelay = ClusterCommandClient Reader.ask
 
 instance (Client client) => Functor (ClusterCommandClient client) where
   fmap :: (a -> b) -> ClusterCommandClient client a -> ClusterCommandClient client b
@@ -1194,8 +1213,9 @@ executeKeylessDescriptorRaw
   -> ClusterCommandClient client RespData
 executeKeylessDescriptorRaw descriptor = do
   client <- State.get
+  delayAction <- askRetryDelay
   result <- liftIO $
-    executeKeylessSessionUsingDelay threadDelay client
+    executeKeylessSessionUsingDelay delayAction client
       (RedisCommandClient.executeCommandDescriptor descriptor)
   unwrapClusterResult result
 
@@ -1209,7 +1229,9 @@ unwrapClusterResult (Left err) = liftIO $ throwIO err
 executeKeyed :: (Client client) => ByteString -> [ByteString] -> ClusterCommandClient client RespData
 executeKeyed key cmdArgs = do
   client <- State.get
-  result <- liftIO $ executeKeyedClusterCommand client key cmdArgs
+  delayAction <- askRetryDelay
+  result <- liftIO $
+    executeKeyedClusterCommandUsingDelay delayAction client key cmdArgs
   unwrapClusterResult result
 
 crossSlotMessage :: String
