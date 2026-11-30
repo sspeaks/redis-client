@@ -75,6 +75,7 @@ module Database.Redis.Cluster.Internal.ClientImplementation
     refreshTopology,
     -- * Running Commands (monadic, recommended)
     runClusterCommandClient,
+    runClusterCommandClientUsingDelay,
     -- * Low-Level Command Execution (advanced)
     -- | These are intended for internal use or advanced scenarios like RESP
     -- proxying. Prefer 'runClusterCommandClient' with 'RedisCommands' for
@@ -122,8 +123,10 @@ import           Control.Exception                              (Exception,
                                                                  throwIO,
                                                                  toException,
                                                                  try)
-import           Control.Monad                                  (void, when)
+import           Control.Monad                                  (join, void,
+                                                                 when)
 import           Control.Monad.IO.Class                         (MonadIO (..))
+import qualified Control.Monad.Reader                           as Reader
 import qualified Control.Monad.State                            as State
 import           Data.ByteString                                (ByteString)
 import qualified Data.ByteString                                as BS
@@ -401,10 +404,12 @@ data ClusterClient client = ClusterClient
   }
 
 -- | Monad for executing Redis commands on a cluster
--- Wraps StateT to abstract away the client state
+-- Wraps StateT to abstract away the client state. The reader environment is
+-- the retry delay action, so every command the runner executes uses the delay
+-- it was given.
 data ClusterCommandClient client a where
   ClusterCommandClient :: (Client client) =>
-    State.StateT (ClusterClient client) IO a
+    State.StateT (ClusterClient client) (Reader.ReaderT (Int -> IO ()) IO) a
     -> ClusterCommandClient client a
 
 -- | Run Redis commands against the cluster. This is the primary API.
@@ -429,8 +434,23 @@ runClusterCommandClient ::
   ClusterClient client ->
   ClusterCommandClient client a ->
   IO (Either RedisClientError a)
-runClusterCommandClient client (ClusterCommandClient action) =
-  tryRedisClient $ State.evalStateT action client
+runClusterCommandClient =
+  runClusterCommandClientUsingDelay threadDelay
+
+-- | Test seam: run cluster commands with a deterministic retry delay action.
+runClusterCommandClientUsingDelay ::
+  (Client client) =>
+  (Int -> IO ()) ->
+  ClusterClient client ->
+  ClusterCommandClient client a ->
+  IO (Either RedisClientError a)
+runClusterCommandClientUsingDelay delayAction client (ClusterCommandClient action) =
+  tryRedisClient $
+    Reader.runReaderT (State.evalStateT action client) delayAction
+
+-- | The retry delay action the current runner was given.
+askRetryDelay :: (Client client) => ClusterCommandClient client (Int -> IO ())
+askRetryDelay = ClusterCommandClient Reader.ask
 
 instance (Client client) => Functor (ClusterCommandClient client) where
   fmap :: (a -> b) -> ClusterCommandClient client a -> ClusterCommandClient client b
@@ -673,8 +693,7 @@ refreshTopologyFromCandidates client preferred protectedPatches = do
 
     knownMasters topology =
       [ nodeAddress node
-      | node <- Map.elems $ topologyNodes topology
-      , nodeRole node == Master
+      | node <- masterNodes topology
       , not $ null $ nodeSlotsServed node
       ]
 
@@ -701,8 +720,8 @@ refreshTopologyFromCandidates client preferred protectedPatches = do
             _  -> tryCandidates baseline candidates
 
     fetchTopology candidate = do
-      response <- executeOnNode client candidate clusterSlots $
-        clusterConnector client
+      response <- classifyExecutedResult <$>
+        withNodeSession (clusterNodeTransport client) candidate clusterSlots
       case response of
         Left err -> return $ Left err
         Right payload -> do
@@ -778,23 +797,164 @@ detectRedirection :: RespData -> Maybe (Either RedirectionInfo RedirectionInfo)
 detectRedirection (RespError message) = classifyRedirection message
 detectRedirection _                   = Nothing
 
--- | Execute a command on a specific node (used for keyless commands and topology refresh)
-executeOnNode ::
-  (Client client) =>
-  ClusterClient client ->
-  NodeAddress ->
-  RedisCommandClient client RespData ->
-  Connector client ->
-  IO (Either RedisClientError RespData)
-executeOnNode client nodeAddr action connector = do
-  result <- tryClusterAction $
-    withConnectionBounded
-      (clusterConnectionPool client) nodeAddr connector $ \conn -> do
-        let clientState = ClientState conn BS8.empty
-        runPooledCommand $
-          State.evalStateT (unRedisCommandClient action) clientState
+-- | Whether a frame is preceded by @ASKING@ on the same connection.
+data Asking
+  = WithoutAsking
+  | WithAsking
 
-  return $ classifyExecutedResult $ result >>= id
+-- | The node-transport port. Every cluster attempt reaches a node through it;
+-- slot lookup, master selection, retries and reply classification stay in
+-- 'runClusterAttempts', so the port never needs to know about slots.
+--
+-- Both operations return the node's raw reply. Exceptions are mapped to
+-- 'RedisClientError' by the adapter; asynchronous exceptions are rethrown.
+data NodeTransport client = NodeTransport
+  { sendFrame
+      :: NodeAddress
+      -> Asking
+      -> Builder.Builder
+      -> IO (Either RedisClientError RespData)
+    -- ^ Send one pre-encoded frame. 'WithAsking' submits @ASKING@ and the
+    -- frame atomically on one connection and returns the frame's reply.
+  , withNodeSession
+      :: forall a. NodeAddress
+      -> RedisCommandClient client a
+      -> IO (Either RedisClientError a)
+    -- ^ Run a sequential command action on a dedicated pooled connection.
+  }
+
+-- | Production adapters: the multiplexer pool for frames and the blocking
+-- connection pool for sequential sessions. Lifecycle stays with
+-- 'createClusterClient' and 'closeClusterClient'.
+{-# INLINE clusterNodeTransport #-}
+clusterNodeTransport :: (Client client) => ClusterClient client -> NodeTransport client
+clusterNodeTransport client =
+  NodeTransport
+    { sendFrame = \address asking frame ->
+        tryClusterAction $
+          case asking of
+            WithoutAsking -> submitToNode muxPool address frame
+            WithAsking ->
+              submitToNodeWithAsking muxPool address askingFrame frame
+    , withNodeSession = \address action ->
+        fmap join $ tryClusterAction $
+          withConnectionBounded
+            (clusterConnectionPool client)
+            address
+            (clusterConnector client) $ \conn ->
+              runPooledCommand $
+                State.evalStateT
+                  (unRedisCommandClient action)
+                  (ClientState conn BS8.empty)
+    }
+  where
+    muxPool = clusterMultiplexPool client
+
+askingFrame :: Builder.Builder
+askingFrame = encodeCommandBuilder ["ASKING"]
+
+-- | Masters in the topology, in 'NodeAddress' order. Every master selection
+-- in the client derives from this list.
+masterNodes :: ClusterTopology -> [ClusterNode]
+masterNodes topology =
+  [ node
+  | node <- Map.elems $ topologyNodes topology
+  , nodeRole node == Master
+  ]
+
+-- | The node a keyless command runs on: the first master.
+keylessTarget :: ClusterTopology -> Either RedisClientError NodeAddress
+keylessTarget topology =
+  case masterNodes topology of
+    []       -> Left $ RedisClusterError $
+      RedisTopologyFailure "No master nodes available"
+    node : _ -> Right $ nodeAddress node
+
+-- | Where the first attempt of a command goes. Redirects only apply to
+-- slot-routed commands.
+data ClusterTarget
+  = TargetSlot !Word16
+  | TargetKeyless
+
+-- | The one cluster attempt loop. It resolves the target, applies the retry
+-- policy and topology refresh, and classifies every reply. The caller only
+-- says how one attempt talks to a node through the 'NodeTransport'.
+runClusterAttempts ::
+  (Client client) =>
+  (Int -> IO ()) ->
+  ClusterClient client ->
+  ClusterTarget ->
+  (NodeTransport client -> NodeAddress -> Asking -> IO (Either RedisClientError RespData)) ->
+  IO (Either RedisClientError RespData)
+runClusterAttempts delayAction client target attemptOnNode =
+  withRetryAndRefreshPolicyUsing
+    retryPolicy
+    delayAction
+    client
+    (clusterMaxRetries $ clusterConfig client)
+    (clusterRetryDelay $ clusterConfig client)
+    attempt
+  where
+    transport = clusterNodeTransport client
+
+    retryPolicy =
+      case target of
+        TargetSlot _  -> KeyedRetryPolicy
+        TargetKeyless -> KeylessRetryPolicy
+
+    attempt route =
+      case route of
+        RouteBySlot -> do
+          resolved <- resolveTarget
+          case resolved of
+            Left err      -> return $ Left err
+            Right address -> onNode address WithoutAsking
+        RouteMoved _ address -> onNode address WithoutAsking
+        RouteAsk address     -> onNode address WithAsking
+
+    onNode address asking =
+      classifyExecutedResult <$> attemptOnNode transport address asking
+
+    resolveTarget =
+      case target of
+        TargetSlot slot -> do
+          refreshResult <- tryClusterAction $ refreshTopologyIfStale client
+          case refreshResult of
+            Left err -> return $ Left err
+            Right () -> do
+              topology <- readTVarIO (clusterTopology client)
+              return $
+                case findNodeAddressForSlot topology slot of
+                  Nothing -> Left $ RedisClusterError $
+                    RedisTopologyFailure $ "No node found for slot " ++ show slot
+                  Just address -> Right address
+        TargetKeyless ->
+          keylessTarget <$> readTVarIO (clusterTopology client)
+
+-- | Run one pre-encoded frame through the attempt loop. The same builder is
+-- reused for every retry, redirect and reconnect.
+executeFrameUsingDelay ::
+  (Client client) =>
+  (Int -> IO ()) ->
+  ClusterClient client ->
+  ClusterTarget ->
+  Builder.Builder ->
+  IO (Either RedisClientError RespData)
+executeFrameUsingDelay delayAction client target frame =
+  runClusterAttempts delayAction client target $ \transport address asking ->
+    sendFrame transport address asking frame
+
+-- | Run a keyless sequential action through the attempt loop on a pooled
+-- session.
+executeKeylessSessionUsingDelay ::
+  (Client client) =>
+  (Int -> IO ()) ->
+  ClusterClient client ->
+  RedisCommandClient client RespData ->
+  IO (Either RedisClientError RespData)
+executeKeylessSessionUsingDelay delayAction client action =
+  runClusterAttempts delayAction client TargetKeyless $ \transport address _ ->
+    withNodeSession transport address action
 
 classifyExecutedResult
   :: Either RedisClientError RespData
@@ -836,28 +996,7 @@ executeKeylessClusterCommandUsingDelay ::
   ClusterClient client ->
   RedisCommandClient client RespData ->
   IO (Either RedisClientError RespData)
-executeKeylessClusterCommandUsingDelay delayAction client action =
-  withRetryAndRefreshPolicyUsing
-    KeylessRetryPolicy
-    delayAction
-    client
-    (clusterMaxRetries $ clusterConfig client)
-    (clusterRetryDelay $ clusterConfig client)
-    (const $ executeKeylessAttempt client action)
-
-executeKeylessAttempt ::
-  (Client client) =>
-  ClusterClient client ->
-  RedisCommandClient client RespData ->
-  IO (Either RedisClientError RespData)
-executeKeylessAttempt client action = do
-  let connector = clusterConnector client
-  topology <- readTVarIO (clusterTopology client)
-  let masterNodes = [node | node <- Map.elems (topologyNodes topology), nodeRole node == Master]
-  case masterNodes of
-    []       -> return $ Left $ RedisClusterError $
-      RedisTopologyFailure "No master nodes available"
-    (node:_) -> executeOnNode client (nodeAddress node) action connector
+executeKeylessClusterCommandUsingDelay = executeKeylessSessionUsingDelay
 
 -- | Retry logic for transient failures and Redis redirections.
 --
@@ -1067,14 +1206,18 @@ parseRedirectionError errorType msg
   = parseMovedAsk (BS.drop (BS.length errorType + 1) msg)
   | otherwise = Nothing
 
--- | Internal helper to execute a keyless command within ClusterCommandClient monad
-executeKeylessCommand ::
-  (Client client) =>
-  RedisCommandClient client RespData ->
-  ClusterCommandClient client (Either RedisClientError RespData)
-executeKeylessCommand action = do
+-- | Run a keyless command descriptor through the attempt loop and unwrap it.
+executeKeylessDescriptorRaw
+  :: (Client client)
+  => CommandDescriptor
+  -> ClusterCommandClient client RespData
+executeKeylessDescriptorRaw descriptor = do
   client <- State.get
-  liftIO $ executeKeylessClusterCommand client action
+  delayAction <- askRetryDelay
+  result <- liftIO $
+    executeKeylessSessionUsingDelay delayAction client
+      (RedisCommandClient.executeCommandDescriptor descriptor)
+  unwrapClusterResult result
 
 -- | Re-throw an internal typed result for the public runner boundary.
 unwrapClusterResult :: (Client client) => Either RedisClientError a -> ClusterCommandClient client a
@@ -1086,62 +1229,10 @@ unwrapClusterResult (Left err) = liftIO $ throwIO err
 executeKeyed :: (Client client) => ByteString -> [ByteString] -> ClusterCommandClient client RespData
 executeKeyed key cmdArgs = do
   client <- State.get
-  result <- liftIO $ executeKeyedClusterCommand client key cmdArgs
-  unwrapClusterResult result
-
--- | Execute a keyless command and unwrap the result
-executeKeyless
-  :: (Client client, FromResp a)
-  => RedisCommandClient client RespData
-  -> ClusterCommandClient client a
-executeKeyless action = do
-  result <- executeKeylessCommand action
-  raw <- unwrapClusterResult result
-  convertResp raw
-
-executeKeylessMaybe
-  :: (Client client)
-  => RedisCommandClient client (Maybe RespData)
-  -> ClusterCommandClient client (Maybe RespData)
-executeKeylessMaybe action = do
-  client <- State.get
+  delayAction <- askRetryDelay
   result <- liftIO $
-    withRetryAndRefreshPolicyUsing
-      KeylessRetryPolicy
-      threadDelay
-      client
-      (clusterMaxRetries $ clusterConfig client)
-      (clusterRetryDelay $ clusterConfig client)
-      (const $ executeKeylessMaybeAttempt client action)
+    executeKeyedClusterCommandUsingDelay delayAction client key cmdArgs
   unwrapClusterResult result
-
-executeKeylessMaybeAttempt
-  :: (Client client)
-  => ClusterClient client
-  -> RedisCommandClient client (Maybe RespData)
-  -> IO (Either RedisClientError (Maybe RespData))
-executeKeylessMaybeAttempt client action = do
-  topology <- readTVarIO $ clusterTopology client
-  let masters =
-        [ node
-        | node <- Map.elems $ topologyNodes topology
-        , nodeRole node == Master
-        ]
-  case masters of
-    [] -> return $ Left $ RedisClusterError $
-      RedisTopologyFailure "No master nodes available"
-    node : _ -> do
-      result <- tryClusterAction $
-        withConnectionBounded
-          (clusterConnectionPool client)
-          (nodeAddress node)
-          (clusterConnector client) $ \conn -> do
-            let clientState = ClientState conn BS8.empty
-            runPooledCommand $
-              State.evalStateT
-                (unRedisCommandClient action)
-                clientState
-      return $ (result >>= id) >>= traverse classifyClusterReply
 
 crossSlotMessage :: String
 crossSlotMessage = "CROSSSLOT Keys in request don't hash to the same slot"
@@ -1157,14 +1248,14 @@ executeKeylessDescriptor
   => CommandDescriptor
   -> ClusterCommandClient client a
 executeKeylessDescriptor descriptor =
-  executeKeyless (executeCommandDescriptor descriptor)
+  executeKeylessDescriptorRaw descriptor >>= convertResp
 
 executeKeylessMaybeDescriptor
   :: (Client client)
   => CommandDescriptor
   -> ClusterCommandClient client (Maybe RespData)
 executeKeylessMaybeDescriptor descriptor =
-  executeKeylessMaybe (Just <$> RedisCommandClient.executeCommandDescriptor descriptor)
+  Just <$> executeKeylessDescriptorRaw descriptor
 
 executeCommandDescriptorCluster
   :: (Client client)
@@ -1173,8 +1264,7 @@ executeCommandDescriptorCluster
 executeCommandDescriptorCluster descriptor =
   case RedisCommandClient.commandDescriptorRoute descriptor of
     CommandKeyless ->
-      executeKeylessCommand (RedisCommandClient.executeCommandDescriptor descriptor)
-        >>= unwrapClusterResult
+      executeKeylessDescriptorRaw descriptor
     CommandByKey key ->
       executeKeyed key (RedisCommandClient.commandDescriptorFrame descriptor)
     CommandByKeys keys ->
@@ -1185,8 +1275,7 @@ executeCommandDescriptorCluster descriptor =
     CommandByMetadata ->
       case classifyCommandFrame (RedisCommandClient.commandDescriptorFrame descriptor) of
         Right FrameKeyless ->
-          executeKeylessCommand (RedisCommandClient.executeCommandDescriptor descriptor)
-            >>= unwrapClusterResult
+          executeKeylessDescriptorRaw descriptor
         Right (FrameSingleSlot key _) ->
           executeKeyed key (RedisCommandClient.commandDescriptorFrame descriptor)
         Right (FrameCrossSlot _) ->
@@ -1226,24 +1315,10 @@ executeKeyedClusterCommandUsingDelay ::
   ByteString ->
   [ByteString] ->
   IO (Either RedisClientError RespData)
-executeKeyedClusterCommandUsingDelay delayAction client key cmdArgs = do
-  let muxPool = clusterMultiplexPool client
-      cmdBuilder = encodeCommandBuilder cmdArgs
-      !slot = calculateSlot key
-  withRetryAndRefreshUsing delayAction
-    client
-    (clusterMaxRetries $ clusterConfig client)
-    (clusterRetryDelay $ clusterConfig client) $ \route ->
-    case route of
-      RouteBySlot -> do
-        refreshResult <- tryClusterAction $ refreshTopologyIfStale client
-        case refreshResult of
-          Left err -> return $ Left err
-          Right () -> executeOnSlotMux client muxPool slot cmdBuilder
-      RouteMoved _ address ->
-        executeOnNodeDirect muxPool address cmdBuilder
-      RouteAsk address ->
-        executeOnNodeWithAsking client muxPool address cmdBuilder
+executeKeyedClusterCommandUsingDelay delayAction client key cmdArgs =
+  executeFrameUsingDelay delayAction client
+    (TargetSlot $ calculateSlot key)
+    (encodeCommandBuilder cmdArgs)
 
 -- | Execute an already parsed RESP frame with an explicit cluster routing
 -- policy.  The frame is encoded once and that exact builder is reused for each
@@ -1271,65 +1346,14 @@ executeRawClusterCommandUsingDelay ::
 executeRawClusterCommandUsingDelay delayAction client rawRoute frame =
   case rawRoute of
     RawRouteByKey key ->
-      executeRawKeyed
-        delayAction client (calculateSlot key) frameBuilder
+      executeFrameUsingDelay delayAction client
+        (TargetSlot $ calculateSlot key) frameBuilder
     RawRouteKeyless ->
-      withRetryAndRefreshPolicyUsing
-        KeylessRetryPolicy
-        delayAction
-        client
-        (clusterMaxRetries $ clusterConfig client)
-        (clusterRetryDelay $ clusterConfig client)
-        (const $ executeKeylessFrameAttempt client frameBuilder)
+      runClusterAttempts delayAction client TargetKeyless $
+        \transport address _ ->
+          withNodeSession transport address (rawFrameAction frameBuilder)
   where
     frameBuilder = encode frame
-
-executeRawKeyed ::
-  (Client client) =>
-  (Int -> IO ()) ->
-  ClusterClient client ->
-  Word16 ->
-  Builder.Builder ->
-  IO (Either RedisClientError RespData)
-executeRawKeyed delayAction client slot frameBuilder =
-  withRetryAndRefreshUsing
-    delayAction
-    client
-    (clusterMaxRetries $ clusterConfig client)
-    (clusterRetryDelay $ clusterConfig client) $ \route ->
-    case route of
-      RouteBySlot -> do
-        refreshResult <- tryClusterAction $ refreshTopologyIfStale client
-        case refreshResult of
-          Left err -> return $ Left err
-          Right () ->
-            executeOnSlotMux client (clusterMultiplexPool client) slot frameBuilder
-      RouteMoved _ address ->
-        executeOnNodeDirect (clusterMultiplexPool client) address frameBuilder
-      RouteAsk address ->
-        executeOnNodeWithAsking client (clusterMultiplexPool client) address frameBuilder
-
-executeKeylessFrameAttempt ::
-  (Client client) =>
-  ClusterClient client ->
-  Builder.Builder ->
-  IO (Either RedisClientError RespData)
-executeKeylessFrameAttempt client frameBuilder = do
-  topology <- readTVarIO $ clusterTopology client
-  let masterNodes =
-        [ node
-        | node <- Map.elems $ topologyNodes topology
-        , nodeRole node == Master
-        ]
-  case masterNodes of
-    []       -> return $ Left $ RedisClusterError $
-      RedisTopologyFailure "No master nodes available"
-    (node:_) ->
-      executeOnNode
-        client
-        (nodeAddress node)
-        (rawFrameAction frameBuilder)
-        (clusterConnector client)
 
 rawFrameAction :: (Client client) => Builder.Builder -> RedisCommandClient client RespData
 rawFrameAction frameBuilder = RedisCommandClient $ do
@@ -1425,13 +1449,8 @@ renderClusterErrorReply = RespError . renderMessage
 
 -- | Addresses of the master nodes in the client's current topology.
 clusterMasterAddresses :: ClusterClient client -> IO [NodeAddress]
-clusterMasterAddresses client = do
-  topology <- readTVarIO (clusterTopology client)
-  pure
-    [ nodeAddress node
-    | node <- Map.elems (topologyNodes topology)
-    , nodeRole node == Master
-    ]
+clusterMasterAddresses client =
+  map nodeAddress . masterNodes <$> readTVarIO (clusterTopology client)
 
 -- | Open a dedicated connection to one cluster node, using the same connector
 -- and authentication as the client's pooled connections.  The caller owns the
@@ -1441,51 +1460,6 @@ connectClusterNode ::
   NodeAddress ->
   IO (client 'Connected)
 connectClusterNode = clusterConnector
-
--- | Execute a pre-encoded command via multiplexer on the node for a given slot.
--- Uses findNodeAddressForSlot for O(1) direct address lookup (no Map needed).
-executeOnSlotMux ::
-  (Client client) =>
-  ClusterClient client ->
-  MultiplexPool client ->
-  Word16 ->
-  Builder.Builder ->
-  IO (Either RedisClientError RespData)
-executeOnSlotMux client muxPool slot cmdBuilder = do
-  topology <- readTVarIO (clusterTopology client)
-  case findNodeAddressForSlot topology slot of
-    Nothing -> return $ Left $ RedisClusterError $
-      RedisTopologyFailure $ "No node found for slot " ++ show slot
-    Just addr -> do
-      result <- tryClusterAction $ submitToNode muxPool addr cmdBuilder
-      return $ result >>= classifyClusterReply
-
-executeOnNodeDirect
-  :: (Client client)
-  => MultiplexPool client
-  -> NodeAddress
-  -> Builder.Builder
-  -> IO (Either RedisClientError RespData)
-executeOnNodeDirect muxPool address cmdBuilder = do
-  result <- tryClusterAction $ submitToNode muxPool address cmdBuilder
-  return $ result >>= classifyClusterReply
-
--- | Execute a command on a specific node with ASKING prefix (for ASK redirects).
--- Per Redis protocol, ASK requires sending ASKING before the actual command to the
--- target node. Both commands are submitted atomically so no other command can be
--- interleaved between them on the multiplexed connection.
-executeOnNodeWithAsking ::
-  (Client client) =>
-  ClusterClient client ->
-  MultiplexPool client ->
-  NodeAddress ->
-  Builder.Builder ->
-  IO (Either RedisClientError RespData)
-executeOnNodeWithAsking _client muxPool addr cmdBuilder = do
-  let askingBuilder = encodeCommandBuilder ["ASKING"]
-  result <- tryClusterAction $
-    submitToNodeWithAsking muxPool addr askingBuilder cmdBuilder
-  return $ result >>= classifyClusterReply
 
 instance (Client client) => RedisCommands (ClusterCommandClient client) where
   auth _ _ = liftIO $ throwIO $ RedisLifecycleError $
