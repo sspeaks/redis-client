@@ -5,6 +5,7 @@
 
 module Main (main) where
 
+import           ClusterFakeNode
 import           Control.Concurrent                                   (forkFinally,
                                                                        forkIO,
                                                                        killThread,
@@ -29,7 +30,8 @@ import           Control.Exception                                    (SomeAsync
                                                                        try)
 import qualified Control.Exception                                    as Exception
 import           Control.Monad                                        (forM_,
-                                                                       replicateM_)
+                                                                       replicateM_,
+                                                                       when)
 import           Control.Monad.IO.Class                               (liftIO)
 import           Data.ByteString                                      (ByteString)
 import qualified Data.ByteString                                      as BS
@@ -59,6 +61,7 @@ import           Database.Redis.Cluster.Client
 import           Database.Redis.Cluster.ConnectionPool                (PoolConfig (..),
                                                                        createPool)
 import           Database.Redis.Cluster.Internal.ClientImplementation (RawClusterRoute (..),
+                                                                       assembleClusterClient,
                                                                        executeRawClusterCommand,
                                                                        executeRawClusterCommandUsingDelay,
                                                                        forwardClusterFrameWith,
@@ -172,66 +175,31 @@ spec = do
         -- Tighter parsing rejects trailing data (Redis never produces this)
         result `shouldBe` Nothing
 
-  describe "detectRedirection (byte-level fast path)" $ do
-    it "returns Nothing for non-error responses (RespBulkString)" $ do
-      detectRedirection (RespBulkString "OK") `shouldBe` Nothing
+  describe "cluster reply classification on a fake node" $ do
+    let classify response = do
+          result <- withFakeCluster (retryTestConfig 1 1) (mkTopology node1)
+            [onNode node1 ["GET", "k"] [respond response]] $ \_ client ->
+              executeKeyedClusterCommandUsingDelay noDelay client "k" ["GET", "k"]
+          return $ case result of
+            Left (RedisClusterError (RedisRetryExhausted _ cause)) -> Left cause
+            other                                                  -> other
+        ordinary message =
+          classify (RespError message)
+            `shouldReturn` Left (RedisCommandError message)
 
-    it "returns Nothing for non-error responses (RespSimpleString)" $ do
-      detectRedirection (RespSimpleString "OK") `shouldBe` Nothing
-
-    it "returns Nothing for non-error responses (RespInteger)" $ do
-      detectRedirection (RespInteger 42) `shouldBe` Nothing
-
-    it "returns Nothing for non-redirect errors" $ do
-      detectRedirection (RespError "ERR unknown command") `shouldBe` Nothing
-
-    it "returns Nothing for short error messages" $ do
-      detectRedirection (RespError "ERR") `shouldBe` Nothing
-
-    it "returns Nothing for empty error message" $ do
-      detectRedirection (RespError "") `shouldBe` Nothing
-
-    it "detects MOVED redirect" $ do
-      detectRedirection (RespError "MOVED 3999 127.0.0.1:6381")
-        `shouldBe` Just (Left (RedirectionInfo 3999 "127.0.0.1" 6381))
-
-    it "detects ASK redirect" $ do
-      detectRedirection (RespError "ASK 3999 127.0.0.1:6381")
-        `shouldBe` Just (Right (RedirectionInfo 3999 "127.0.0.1" 6381))
-
-    it "returns Nothing for errors starting with M but not MOVED" $ do
-      detectRedirection (RespError "MASTERDOWN Link with MASTER is down") `shouldBe` Nothing
-
-    it "returns Nothing for errors starting with A but not ASK" $ do
-      detectRedirection (RespError "AUTH required") `shouldBe` Nothing
-
-  describe "central cluster reply classification" $ do
     it "classifies all supported Redis Cluster error tokens" $ do
-      classifyClusterReply
-        (RespError "MOVED 3999 127.0.0.1:6381")
-        `shouldBe`
-          Left (MovedError 3999 $ NodeAddress "127.0.0.1" 6381)
-      classifyClusterReply
-        (RespError "ASK 3999 127.0.0.1:6381")
-        `shouldBe`
-          Left (AskError 3999 $ NodeAddress "127.0.0.1" 6381)
-      classifyClusterReply
-        (RespError "TRYAGAIN Slot is migrating")
-        `shouldBe`
-          Left (TryAgainError "TRYAGAIN Slot is migrating")
-      classifyClusterReply
-        (RespError "CLUSTERDOWN The cluster is down")
-        `shouldBe`
-          Left (ClusterDownError "CLUSTERDOWN The cluster is down")
-      classifyClusterReply
-        (RespError "CROSSSLOT Keys do not hash to one slot")
-        `shouldBe`
-          Left (CrossSlotError "CROSSSLOT Keys do not hash to one slot")
+      classify (RespError "MOVED 3999 127.0.0.1:6381")
+        `shouldReturn` Left (MovedError 3999 $ NodeAddress "127.0.0.1" 6381)
+      classify (RespError "ASK 3999 127.0.0.1:6381")
+        `shouldReturn` Left (AskError 3999 $ NodeAddress "127.0.0.1" 6381)
+      classify (RespError "TRYAGAIN Slot is migrating")
+        `shouldReturn` Left (TryAgainError "TRYAGAIN Slot is migrating")
+      classify (RespError "CLUSTERDOWN The cluster is down")
+        `shouldReturn` Left (ClusterDownError "CLUSTERDOWN The cluster is down")
+      classify (RespError "CROSSSLOT Keys do not hash to one slot")
+        `shouldReturn` Left (CrossSlotError "CROSSSLOT Keys do not hash to one slot")
 
-    it "requires an exact case-sensitive token boundary" $ do
-      let ordinary message =
-            classifyClusterReply (RespError message)
-              `shouldBe` Left (RedisCommandError message)
+    it "requires an exact case-sensitive token boundary" $
       mapM_ ordinary
         [ "TRYAGAINLY not the cluster token"
         , "TRYAGAIN\twrong delimiter"
@@ -240,17 +208,28 @@ spec = do
         , "CROSSSLOTTERY different token"
         , "MOVEDLY 1 127.0.0.1:6379"
         , "ASKED 1 127.0.0.1:6379"
+        , "MASTERDOWN Link with MASTER is down"
+        , "AUTH required"
         ]
 
-    it "preserves malformed redirects and ordinary server errors verbatim" $ do
-      classifyClusterReply (RespError "MOVED invalid payload")
-        `shouldBe` Left (RedisCommandError "MOVED invalid payload")
-      classifyClusterReply (RespError "WRONGTYPE full server cause")
-        `shouldBe` Left (RedisCommandError "WRONGTYPE full server cause")
+    it "preserves malformed redirects and ordinary server errors verbatim" $
+      mapM_ ordinary
+        [ "MOVED invalid payload"
+        , "MOVED 3999"
+        , "ASK 3999"
+        , "WRONGTYPE full server cause"
+        , "ERR unknown command"
+        , "ERR"
+        , ""
+        ]
 
-    it "passes non-error replies through unchanged" $ do
-      classifyClusterReply (RespBulkString "value")
-        `shouldBe` Right (RespBulkString "value")
+    it "passes non-error replies through unchanged" $
+      forM_
+        [ RespBulkString "value"
+        , RespSimpleString "OK"
+        , RespInteger 42
+        ] $ \response ->
+          classify response `shouldReturn` Right response
 
   describe "ClusterError types" $ do
     it "creates MovedError correctly" $ do
@@ -381,28 +360,6 @@ recvLoop sRef recvQueue = do
       threadDelay 1000
       recvLoop sRef recvQueue
 
-createMockClient :: IO (MockClient 'Connected, ByteString -> IO ())
-createMockClient = do
-  sendBuf <- newIORef BS.empty
-  recvQueue <- newIORef []
-  closeCount <- newIORef 0
-  let client = MockConnected sendBuf recvQueue closeCount
-      addRecv bs = atomicModifyIORef' recvQueue $ \xs -> (xs ++ [bs], ())
-  return (client, addRecv)
-
-type AddRecvMap = IORef [(NodeAddress, ByteString -> IO ())]
-
-createMockConnector :: IO (NodeAddress -> IO (MockClient 'Connected), AddRecvMap, IORef Int)
-createMockConnector = do
-  mapRef <- newIORef []
-  connCount <- newIORef 0
-  let connector addr = do
-        (client, addRecv) <- createMockClient
-        atomicModifyIORef' mapRef $ \xs -> (xs ++ [(addr, addRecv)], ())
-        atomicModifyIORef' connCount $ \n -> (n + 1, ())
-        return client
-  return (connector, mapRef, connCount)
-
 createLifecycleConnector
   :: RespData
   -> IO (NodeAddress -> IO (MockClient 'Connected), IORef Int, IORef Int)
@@ -415,15 +372,6 @@ createLifecycleConnector response = do
         atomicModifyIORef' connectionCount $ \count -> (count + 1, ())
         return $ MockConnected sendBuf recvQueue closeCount
   return (connector, connectionCount, closeCount)
-
-getAddRecvs :: AddRecvMap -> NodeAddress -> IO [ByteString -> IO ()]
-getAddRecvs mapRef addr = do
-  xs <- readIORef mapRef
-  return [f | (a, f) <- xs, a == addr]
-
-firstOf :: [a] -> a
-firstOf (x:_) = x
-firstOf []    = error "firstOf: empty list"
 
 encodeResp :: RespData -> ByteString
 encodeResp = LBS.toStrict . Builder.toLazyByteString . encode
@@ -503,7 +451,7 @@ mkClusterClient connector topo = do
   pool      <- createPool testPoolConfig
   muxPool   <- createMultiplexPool connector 1
   refreshLk <- newMVar ()
-  return $ ClusterClient topoVar pool testClusterConfig connector refreshLk muxPool
+  return $ assembleClusterClient topoVar pool testClusterConfig connector refreshLk muxPool
 
 type PublicCommandRecord =
   (NodeAddress, IORef ByteString, ByteString -> IO ())
@@ -684,81 +632,39 @@ clusterLifecycleSpec = describe "Cluster client lifecycle" $ do
     readIORef connectionCount `shouldReturn` 1
     readIORef closeCount `shouldReturn` 1
 
-  it "does not make a successful direct MOVED retry depend on refresh validation" $ do
-    let incompleteTopology =
-          RespArray
-            [ RespArray
-                [ RespInteger 0
-                , RespInteger 100
-                , RespArray
-                    [ RespBulkString "127.0.0.1"
-                    , RespInteger 6379
-                    , RespBulkString "partial-node"
-                    ]
-                ]
-            ]
-    connectionCount <- newIORef (0 :: Int)
-    closeCount <- newIORef (0 :: Int)
-    let connector _ = do
-          connectionIndex <- atomicModifyIORef' connectionCount $ \count ->
-            (count + 1, count)
-          sendBuf <- newIORef BS.empty
-          recvQueue <- newIORef
-            [ encodeResp $
-                if connectionIndex == 0
-                  then RespError "MOVED 3999 127.0.0.2:6380"
-                  else if connectionIndex == 1
-                    then RespBulkString "redirected-value"
-                  else incompleteTopology
-            ]
-          return $ MockConnected sendBuf recvQueue closeCount
-    topology <- mkTopology node1
-    client <- mkClusterClient connector topology
+  it "does not make a successful direct MOVED retry depend on refresh validation" $
+    withFakeCluster testClusterConfig (mkTopology node1)
+      [ onNode node1 ["GET", "key"] [respond $ RespError "MOVED 3999 127.0.0.2:6380"]
+      , onNode node2 ["GET", "key"] [respond $ RespBulkString "redirected-value"]
+      , onAnyNode ["CLUSTER", "SLOTS"] [respond incompleteClusterSlots]
+      ] $ \fake client -> do
+        executeKeyedClusterCommandUsingDelay noDelay client "key" ["GET", "key"]
+          `shouldReturn` Right (RespBulkString "redirected-value")
+        fakeCalls fake `shouldReturn`
+          [ FakeCall node1 FrameChannel ["GET", "key"]
+          , FakeCall node2 FrameChannel ["GET", "key"]
+          , FakeCall node2 SessionChannel ["CLUSTER", "SLOTS"]
+          , FakeCall node1 SessionChannel ["CLUSTER", "SLOTS"]
+          ]
 
-    outcome <- timeout 1000000 $
-      executeKeyedClusterCommand client "key" ["GET", "key"]
-    outcome `shouldBe` Just (Right $ RespBulkString "redirected-value")
-    readIORef connectionCount `shouldReturn` 4
-    closeClusterClient client
-
-  it "returns a connection refresh validation failure as TopologyError without retrying" $ do
-    let incompleteTopology =
-          RespArray
-            [ RespArray
-                [ RespInteger 0
-                , RespInteger 100
-                , RespArray
-                    [ RespBulkString "127.0.0.1"
-                    , RespInteger 6379
-                    , RespBulkString "partial-node"
-                    ]
-                ]
-            ]
-    connectionCount <- newIORef (0 :: Int)
-    closeCount <- newIORef (0 :: Int)
-    let connector _ = do
-          connectionIndex <- atomicModifyIORef' connectionCount $ \count ->
-            (count + 1, count)
-          if connectionIndex == 0
-            then throwIO $ userError "injected command connection failure"
-            else do
-              sendBuf <- newIORef BS.empty
-              recvQueue <- newIORef [encodeResp incompleteTopology]
-              return $ MockConnected sendBuf recvQueue closeCount
-    topology <- mkTopology node1
-    client <- mkClusterClient connector topology
-
-    outcome <- timeout 1000000 $
-      executeKeyedClusterCommand client "key" ["GET", "key"]
-    case outcome of
-      Just (Left (TopologyError err)) ->
-        err `shouldContain` "does not cover slot 101"
-      other ->
-        expectationFailure $
-          "Expected immediate TopologyError after connection refresh, got: "
-            ++ show other
-    readIORef connectionCount `shouldReturn` 2
-    closeClusterClient client
+  it "returns a connection refresh validation failure as TopologyError without retrying" $
+    withFakeCluster testClusterConfig (mkTopology node1)
+      [ onNode node1 ["GET", "key"]
+          [transportFailure "injected command connection failure"]
+      , onAnyNode ["CLUSTER", "SLOTS"] [respond incompleteClusterSlots]
+      ] $ \fake client -> do
+        outcome <- executeKeyedClusterCommandUsingDelay noDelay client "key" ["GET", "key"]
+        case outcome of
+          Left (TopologyError err) ->
+            err `shouldContain` "does not cover slot 101"
+          other ->
+            expectationFailure $
+              "Expected immediate TopologyError after connection refresh, got: "
+                ++ show other
+        fakeCalls fake `shouldReturn`
+          [ FakeCall node1 FrameChannel ["GET", "key"]
+          , FakeCall node1 SessionChannel ["CLUSTER", "SLOTS"]
+          ]
 
   it "closes the discovery pool when later initialization fails" $ do
     (connector, connectionCount, closeCount) <-
@@ -829,7 +735,7 @@ clusterLifecycleSpec = describe "Cluster client lifecycle" $ do
           withConnectionTimeout 1 TLSConnectionSetup connector
 
     muxPool <- createMultiplexPool boundedConnector 1
-    let client = ClusterClient
+    let client = assembleClusterClient
           topologyVar discoveryPool retryConfig connector refreshLock muxPool
     started <- getMonotonicTimeNSec
     result <- executeKeyedClusterCommand client "key" ["GET", "key"]
@@ -868,7 +774,7 @@ clusterLifecycleSpec = describe "Cluster client lifecycle" $ do
           throwIO $ userError "injected connection failure"
 
     muxPool <- createMultiplexPool connector 1
-    let client = ClusterClient
+    let client = assembleClusterClient
           topologyVar discoveryPool retryConfig connector refreshLock muxPool
     result <- executeKeyedClusterCommand client "key" ["GET", "key"]
 
@@ -905,7 +811,7 @@ clusterLifecycleSpec = describe "Cluster client lifecycle" $ do
           withConnectionTimeout 5 PlaintextConnectionSetup connector
 
     muxPool <- createMultiplexPool boundedConnector 1
-    let client = ClusterClient
+    let client = assembleClusterClient
           topologyVar discoveryPool retryConfig connector refreshLock muxPool
     finished <- newEmptyMVar
     owner <- forkFinally
@@ -944,41 +850,22 @@ node2 = NodeAddress "127.0.0.2" 6380
 node3 = NodeAddress "127.0.0.3" 6381
 
 askRedirectSpec :: Spec
-askRedirectSpec = describe "ASK redirect integration (executeKeyedClusterCommand)" $ do
-  it "on ASK error, retries with ASKING prefix at the redirected node" $ do
-    result <- timeout 5000000 $ do
-      (connector, addRecvMap, _) <- createMockConnector
-      topo <- mkTopology node1  -- all slots → node1
-      client <- mkClusterClient connector topo
-
-      -- Run executeKeyedClusterCommand in a thread
-      resultMVar <- newEmptyMVar
-      _ <- forkIO $ do
-        r <- executeKeyedClusterCommand client "mykey" ["GET", "mykey"]
-        putMVar resultMVar r
-
-      -- Wait for node1 connection, then reply with ASK redirect to node2
-      threadDelay 50000
-      fns1 <- getAddRecvs addRecvMap node1
-      length fns1 `shouldSatisfy` (>= 1)
-      -- node2 should have no connections yet (not in topology)
-      fns2Before <- getAddRecvs addRecvMap node2
-      length fns2Before `shouldBe` 0
-      (firstOf fns1) (encodeResp (RespError "ASK 3999 127.0.0.2:6380"))
-
-      -- The retry should connect to node2 with ASKING + GET
-      threadDelay 50000
-      fns2 <- getAddRecvs addRecvMap node2
-      length fns2 `shouldSatisfy` (>= 1)
-      -- Feed +OK for ASKING, then the real response
-      (firstOf fns2) (encodeResp (RespSimpleString "OK"))
-      (firstOf fns2) (encodeResp (RespBulkString "myvalue"))
-
-      r <- takeMVar resultMVar
-      r `shouldBe` Right (RespBulkString "myvalue")
-
-      closeMultiplexPool (clusterMultiplexPool client)
-    result `shouldBe` Just ()
+askRedirectSpec = describe "ASK redirect (executeKeyedClusterCommand)" $ do
+  it "on ASK error, retries with ASKING paired to the command at the redirected node" $
+    withFakeCluster testClusterConfig (mkTopology node1)
+      [ onNode node1 ["GET", "mykey"] [respond $ RespError "ASK 3999 127.0.0.2:6380"]
+      , onNode node2 ["GET", "mykey"] [respond $ RespBulkString "myvalue"]
+      ] $ \fake client -> do
+        executeKeyedClusterCommand client "mykey" ["GET", "mykey"]
+          `shouldReturn` Right (RespBulkString "myvalue")
+        fakeCalls fake `shouldReturn`
+          [ FakeCall node1 FrameChannel ["GET", "mykey"]
+          , FakeCall node2 FrameChannel ["ASKING"]
+          , FakeCall node2 FrameChannel ["GET", "mykey"]
+          ]
+        topology <- readTVarIO $ clusterTopology client
+        findNodeAddressForSlot topology (calculateSlot "mykey")
+          `shouldBe` Just node1
 
 -- ---------------------------------------------------------------------------
 -- Per-connection cluster authentication
@@ -1599,156 +1486,114 @@ movedRedirectSpec =
     it "retries the authoritative target and patches the next route" $ do
       let key = "moved-direct-key"
           slot = calculateSlot key
-          moved = movedResponse slot node2
-          script address index
-            | address == node1 && index == 0 =
-                return [replyWith moved]
-            | address == node1 =
-                throwIO $ userError "seed unavailable"
-            | address == node2 && index == 0 =
-                return
-                  [ replyWith $ RespBulkString "first-value"
-                  , replyWith $ RespBulkString "second-value"
-                  ]
-            | otherwise =
-                return
-                  [replyWith $ singleMasterClusterSlots node2 "node-2"]
-      (connector, getRecords) <- createAuthMockConnector script
-      topology <- mkTopology node1
-      client <- mkAuthMockClusterClient testClusterConfig connector topology
+      withFakeCluster testClusterConfig (mkTopology node1)
+        [ onNode node1 ["GET", key] [respond $ movedResponse slot node2]
+        , onNode node2 ["GET", key]
+            [ respond $ RespBulkString "first-value"
+            , respond $ RespBulkString "second-value"
+            ]
+        , onNode node2 ["CLUSTER", "SLOTS"]
+            [respond $ singleMasterClusterSlots node2 "node-2"]
+        , onNode node1 ["CLUSTER", "SLOTS"] [transportFailure "seed unavailable"]
+        ] $ \fake client -> do
+          executeKeyedClusterCommand client key ["GET", key]
+            `shouldReturn` Right (RespBulkString "first-value")
+          updated <- readTVarIO $ clusterTopology client
+          findNodeAddressForSlot updated slot `shouldBe` Just node2
+          let patchedNodeId = topologySlots updated V.! fromIntegral slot
+          nodeAddress <$> Map.lookup patchedNodeId (topologyNodes updated)
+            `shouldBe` Just node2
+          Map.size (topologyNodes updated) `shouldBe` 1
+          length
+            [ ()
+            | node <- Map.elems $ topologyNodes updated
+            , range <- nodeSlotsServed node
+            , slot >= slotStart range
+            , slot <= slotEnd range
+            ]
+            `shouldBe` 1
 
-      executeKeyedClusterCommand client key ["GET", key]
-        `shouldReturn` Right (RespBulkString "first-value")
-      updated <- readTVarIO $ clusterTopology client
-      findNodeAddressForSlot updated slot `shouldBe` Just node2
-      let patchedNodeId = topologySlots updated V.! fromIntegral slot
-      nodeAddress <$> Map.lookup patchedNodeId (topologyNodes updated)
-        `shouldBe` Just node2
-      Map.size (topologyNodes updated) `shouldBe` 1
-      length
-        [ ()
-        | node <- Map.elems $ topologyNodes updated
-        , range <- nodeSlotsServed node
-        , slot >= slotStart range
-        , slot <= slotEnd range
-        ]
-        `shouldBe` 1
-
-      executeKeyedClusterCommand client key ["GET", key]
-        `shouldReturn` Right (RespBulkString "second-value")
-      records <- getRecords
-      let staleRecord = findAuthRecord records node1 0
-      awaitCommandCount staleRecord ["GET", key] 1
-      staleSent <- recordSentBytes staleRecord
-      staleSent `shouldBe` commandBytes ["GET", key]
-      let targetRecord = findAuthRecord records node2 0
-      awaitCommandCount targetRecord ["GET", key] 2
-      targetSent <- recordSentBytes targetRecord
-      targetSent `shouldBe`
-        commandBytes ["GET", key] <> commandBytes ["GET", key]
-      BS.isInfixOf (commandBytes ["ASKING"]) targetSent `shouldBe` False
-      closeClusterClient client
+          executeKeyedClusterCommand client key ["GET", key]
+            `shouldReturn` Right (RespBulkString "second-value")
+          fakeCalls fake `shouldReturn`
+            [ FakeCall node1 FrameChannel ["GET", key]
+            , FakeCall node2 FrameChannel ["GET", key]
+            , FakeCall node2 SessionChannel ["CLUSTER", "SLOTS"]
+            , FakeCall node2 FrameChannel ["GET", key]
+            ]
 
     it "refreshes from an alternate known master when target and seed refresh fail" $ do
       let key = keyForSlotRange (< 8192)
           slot = calculateSlot key
-          moved = movedResponse slot node2
-      attempts <- newIORef Map.empty
-      (rawConnector, getRecords) <- createAuthMockConnector $ \address index ->
-        if address == node1 && index == 0
-          then return [replyWith moved]
-          else if address == node2 && index == 0
-            then return [replyWith $ RespBulkString "redirected-value"]
-            else if address == node3
-              then return
-                [replyWith $ singleMasterClusterSlots node2 "node-2"]
-              else throwIO $ userError "refresh candidate unavailable"
-      let connector address = do
-            atomicModifyIORef' attempts $ \current ->
-              (Map.insertWith (+) address (1 :: Int) current, ())
-            rawConnector address
-      topology <- mkTwoMasterTopology node1 node3
-      client <- mkAuthMockClusterClient testClusterConfig connector topology
-
-      executeKeyedClusterCommand client key ["GET", key]
-        `shouldReturn` Right (RespBulkString "redirected-value")
-      updated <- readTVarIO $ clusterTopology client
-      findNodeAddressForSlot updated slot `shouldBe` Just node2
-      counts <- readIORef attempts
-      Map.findWithDefault 0 node2 counts `shouldBe` 2
-      Map.findWithDefault 0 node1 counts `shouldBe` 2
-      Map.findWithDefault 0 node3 counts `shouldBe` 1
-      records <- getRecords
-      let alternateRecord = findAuthRecord records node3 0
-      awaitCommandCount alternateRecord ["CLUSTER", "SLOTS"] 1
-      alternateSent <- recordSentBytes alternateRecord
-      alternateSent `shouldBe` commandBytes ["CLUSTER", "SLOTS"]
-      closeClusterClient client
+      withFakeCluster testClusterConfig (mkTwoMasterTopology node1 node3)
+        [ onNode node1 ["GET", key] [respond $ movedResponse slot node2]
+        , onNode node2 ["GET", key] [respond $ RespBulkString "redirected-value"]
+        , onNode node3 ["CLUSTER", "SLOTS"]
+            [respond $ singleMasterClusterSlots node2 "node-2"]
+        , onAnyNode ["CLUSTER", "SLOTS"]
+            [transportFailure "refresh candidate unavailable"]
+        ] $ \fake client -> do
+          executeKeyedClusterCommand client key ["GET", key]
+            `shouldReturn` Right (RespBulkString "redirected-value")
+          updated <- readTVarIO $ clusterTopology client
+          findNodeAddressForSlot updated slot `shouldBe` Just node2
+          fakeCalls fake `shouldReturn`
+            [ FakeCall node1 FrameChannel ["GET", key]
+            , FakeCall node2 FrameChannel ["GET", key]
+            , FakeCall node2 SessionChannel ["CLUSTER", "SLOTS"]
+            , FakeCall node1 SessionChannel ["CLUSTER", "SLOTS"]
+            , FakeCall node3 SessionChannel ["CLUSTER", "SLOTS"]
+            ]
 
     it "returns a bounded typed failure when target and refresh candidates fail" $ do
       let key = "bounded-moved-key"
           slot = calculateSlot key
-          moved = movedResponse slot node2
-          retryConfig = testClusterConfig
-            { clusterMaxRetries = 3
-            , clusterRetryDelay = 1000
-            }
-      attempts <- newIORef Map.empty
-      (rawConnector, _) <- createAuthMockConnector $ \address index ->
-        if address == node1 && index == 0
-          then return [replyWith moved]
-          else throwIO $ userError "all redirected paths unavailable"
-      let connector address = do
-            atomicModifyIORef' attempts $ \current ->
-              (Map.insertWith (+) address (1 :: Int) current, ())
-            rawConnector address
-      topology <- mkTopology node1
-      client <- mkAuthMockClusterClient retryConfig connector topology
-
-      outcome <- timeout 1000000 $
-        executeKeyedClusterCommand client key ["GET", key]
-      outcome `shouldSatisfy` \case
-        Just (Left (MaxRetriesExceeded _)) -> True
-        _                                  -> False
-      counts <- readIORef attempts
-      sum (Map.elems counts) `shouldBe` 7
-      closeClusterClient client
+      withFakeCluster (retryTestConfig 3 1000) (mkTopology node1)
+        [ onNode node1 ["GET", key]
+            [ respond $ movedResponse slot node2
+            , transportFailure "all redirected paths unavailable"
+            ]
+        , onEveryCommand [transportFailure "all redirected paths unavailable"]
+        ] $ \fake client -> do
+          outcome <- executeKeyedClusterCommandUsingDelay noDelay client key ["GET", key]
+          outcome `shouldSatisfy` \case
+            Left (MaxRetriesExceeded _) -> True
+            _                           -> False
+          calls <- fakeCalls fake
+          length [() | call <- calls, callArgs call == ["GET", key]]
+            `shouldBe` 3
+          calls `shouldBe`
+            [ FakeCall node1 FrameChannel ["GET", key]
+            , FakeCall node2 FrameChannel ["GET", key]
+            , FakeCall node2 SessionChannel ["CLUSTER", "SLOTS"]
+            , FakeCall node1 SessionChannel ["CLUSTER", "SLOTS"]
+            , FakeCall node2 FrameChannel ["GET", key]
+            , FakeCall node2 SessionChannel ["CLUSTER", "SLOTS"]
+            , FakeCall node1 SessionChannel ["CLUSTER", "SLOTS"]
+            ]
 
     it "bounds repeated MOVED replies without refreshing through ASKING" $ do
       let key = "repeated-moved-key"
           slot = calculateSlot key
-          retryConfig = testClusterConfig
-            { clusterMaxRetries = 3
-            , clusterRetryDelay = 1000
-            }
-          script address _
-            | address == node1 =
-                return [replyWith $ movedResponse slot node2]
-            | address == node2 =
-                return [replyWith $ movedResponse slot node3]
-            | otherwise =
-                return [replyWith $ movedResponse slot node2]
-      (connector, getRecords) <- createAuthMockConnector script
-      topology <- mkTopology node1
-      client <- mkAuthMockClusterClient retryConfig connector topology
-
-      result <- executeKeyedClusterCommand client key ["GET", key]
-      case result of
-        Left (MaxRetriesExceeded message) -> do
-          message `shouldContain` "Max retries (3) exceeded"
-          message `shouldContain` "MovedError"
-        other -> expectationFailure $
-          "Expected MOVED retry exhaustion, got: " ++ show other
-      records <- getRecords
-      length records `shouldBe` 3
-      mapM_ (\record -> awaitCommandCount record ["GET", key] 1) records
-      sent <- mapM recordSentBytes records
-      mapM_ (\bytes ->
-          BS.isInfixOf (commandBytes ["ASKING"]) bytes `shouldBe` False
-        ) sent
-      finalTopology <- readTVarIO $ clusterTopology client
-      findNodeAddressForSlot finalTopology slot `shouldBe` Just node2
-      closeClusterClient client
+      withFakeCluster (retryTestConfig 3 1000) (mkTopology node1)
+        [ onNode node1 ["GET", key] [respond $ movedResponse slot node2]
+        , onNode node2 ["GET", key] [respond $ movedResponse slot node3]
+        , onNode node3 ["GET", key] [respond $ movedResponse slot node2]
+        ] $ \fake client -> do
+          result <- executeKeyedClusterCommand client key ["GET", key]
+          case result of
+            Left (MaxRetriesExceeded message) -> do
+              message `shouldContain` "Max retries (3) exceeded"
+              message `shouldContain` "MovedError"
+            other -> expectationFailure $
+              "Expected MOVED retry exhaustion, got: " ++ show other
+          fakeCalls fake `shouldReturn`
+            [ FakeCall node1 FrameChannel ["GET", key]
+            , FakeCall node2 FrameChannel ["GET", key]
+            , FakeCall node3 FrameChannel ["GET", key]
+            ]
+          finalTopology <- readTVarIO $ clusterTopology client
+          findNodeAddressForSlot finalTopology slot `shouldBe` Just node2
 
     it "merges provisional MOVED patches into a stale snapshot" $ do
       let firstKey = "concurrent-moved-one"
@@ -1802,19 +1647,6 @@ movedRedirectSpec =
       findNodeAddressForSlot committed slot `shouldBe` Just node2
       provisionalMovedPatches committed `shouldBe` []
 
-mkAuthMockClusterClient
-  :: ClusterConfig
-  -> (NodeAddress -> IO (AuthMockClient 'Connected))
-  -> ClusterTopology
-  -> IO (ClusterClient AuthMockClient)
-mkAuthMockClusterClient config connector topology = do
-  topologyVar <- newTVarIO topology
-  pool <- createPool $ clusterPoolConfig config
-  muxPool <- createMultiplexPool connector 1
-  refreshLock <- newMVar ()
-  return $
-    ClusterClient topologyVar pool config connector refreshLock muxPool
-
 movedResponse :: Word16 -> NodeAddress -> RespData
 movedResponse slot address =
   RespError $ BS8.pack $
@@ -1829,38 +1661,42 @@ nextDifferentSlotKey slot index
     candidate = BS8.pack $ "concurrent-moved-key-" ++ show index
 
 askRedirectAdditionalSpec :: Spec
-askRedirectAdditionalSpec = describe "additional ASK redirect integration" $ do
-  it "ASK redirect does NOT trigger topology refresh" $ do
-    result <- timeout 5000000 $ do
-      (connector, addRecvMap, connCount) <- createMockConnector
-      topo <- mkTopology node1
-      client <- mkClusterClient connector topo
+askRedirectAdditionalSpec = describe "additional ASK redirect behaviour" $ do
+  it "ASK redirect does NOT trigger topology refresh" $
+    withFakeCluster testClusterConfig (mkTopology node1)
+      [ onNode node1 ["SET", "testkey", "val"]
+          [respond $ RespError "ASK 100 127.0.0.2:6380"]
+      , onNode node2 ["SET", "testkey", "val"] [respond $ RespSimpleString "OK"]
+      ] $ \fake client -> do
+        executeKeyedClusterCommand client "testkey" ["SET", "testkey", "val"]
+          `shouldReturn` Right (RespSimpleString "OK")
+        calls <- fakeCalls fake
+        [call | call <- calls, callArgs call == ["CLUSTER", "SLOTS"]]
+          `shouldBe` []
+        calls `shouldBe`
+          [ FakeCall node1 FrameChannel ["SET", "testkey", "val"]
+          , FakeCall node2 FrameChannel ["ASKING"]
+          , FakeCall node2 FrameChannel ["SET", "testkey", "val"]
+          ]
 
-      resultMVar <- newEmptyMVar
-      _ <- forkIO $ do
-        r <- executeKeyedClusterCommand client "testkey" ["SET", "testkey", "val"]
-        putMVar resultMVar r
-
-      threadDelay 50000
-      fns1 <- getAddRecvs addRecvMap node1
-      (firstOf fns1) (encodeResp (RespError "ASK 100 127.0.0.2:6380"))
-
-      threadDelay 50000
-      fns2 <- getAddRecvs addRecvMap node2
-      (firstOf fns2) (encodeResp (RespSimpleString "OK"))  -- ASKING
-      (firstOf fns2) (encodeResp (RespSimpleString "OK"))  -- SET
-
-      r <- takeMVar resultMVar
-      r `shouldBe` Right (RespSimpleString "OK")
-
-      -- Exactly 2 connections total: 1 for node1 (mux) + 1 for node2 (ASK redirect).
-      -- A topology refresh would have created a 3rd connection to the seed node,
-      -- and then hung waiting for CLUSTER SLOTS data (caught by the 5s timeout).
-      totalConns <- readIORef connCount
-      totalConns `shouldBe` 2
-
-      closeMultiplexPool (clusterMultiplexPool client)
-    result `shouldBe` Just ()
+  it "keeps routing later commands to the slot owner after an ASK" $
+    withFakeCluster testClusterConfig (mkTopology node1)
+      [ onNode node1 ["GET", "migrating"]
+          [ respond $ RespError "ASK 100 127.0.0.2:6380"
+          , respond $ RespBulkString "from-owner"
+          ]
+      , onNode node2 ["GET", "migrating"] [respond $ RespBulkString "from-target"]
+      ] $ \fake client -> do
+        executeKeyedClusterCommand client "migrating" ["GET", "migrating"]
+          `shouldReturn` Right (RespBulkString "from-target")
+        executeKeyedClusterCommand client "migrating" ["GET", "migrating"]
+          `shouldReturn` Right (RespBulkString "from-owner")
+        fakeCalls fake `shouldReturn`
+          [ FakeCall node1 FrameChannel ["GET", "migrating"]
+          , FakeCall node2 FrameChannel ["ASKING"]
+          , FakeCall node2 FrameChannel ["GET", "migrating"]
+          , FakeCall node1 FrameChannel ["GET", "migrating"]
+          ]
 
 -- ---------------------------------------------------------------------------
 -- Cluster error classification and retry policy
@@ -1934,54 +1770,36 @@ retryTestConfig attempts delay =
 runNormalErrorPath
   :: RespData
   -> IO (Either ClusterError RespData)
-runNormalErrorPath reply = do
-  (connector, _) <- createAuthMockConnector $ \_ index ->
-    return $
-      if index == 0
-        then [replyWith validClusterSlots]
-        else [replyWith reply]
-  client <- createClusterClient
-    (retryTestConfig 1 1)
-    connector
-  result <- executeKeyedClusterCommandUsingDelay
-    (const $ return ())
-    client
-    "classification-key"
-    ["GET", "classification-key"]
-  closeClusterClient client
-  return result
+runNormalErrorPath response =
+  withFakeCluster (retryTestConfig 1 1) (mkTopology node1)
+    [onNode node1 ["GET", "classification-key"] [respond response]] $ \_ client ->
+      executeKeyedClusterCommandUsingDelay
+        noDelay
+        client
+        "classification-key"
+        ["GET", "classification-key"]
 
 runRedirectTargetErrorPath
   :: Bool
   -> RespData
   -> IO (Either ClusterError RespData)
-runRedirectTargetErrorPath useAsking reply = do
+runRedirectTargetErrorPath useAsking response = do
   let initialRedirect
         | useAsking = RespError "ASK 3999 127.0.0.2:6380"
         | otherwise = RespError "MOVED 3999 127.0.0.2:6380"
-      script address index
-        | address == node1 && index == 0 =
-            return [replyWith validClusterSlots]
-        | address == node1 =
-            return [replyWith initialRedirect]
-        | useAsking =
-            return
-              [ replyWith $ RespSimpleString "OK"
-              , replyWith reply
-              ]
-        | otherwise =
-            return [replyWith reply]
-  (connector, _) <- createAuthMockConnector script
-  client <- createClusterClient
-    (retryTestConfig 2 1)
-    connector
-  result <- executeKeyedClusterCommandUsingDelay
-    (const $ return ())
-    client
-    "classification-key"
-    ["GET", "classification-key"]
-  closeClusterClient client
-  return result
+  withFakeCluster (retryTestConfig 2 1) (mkTopology node1)
+    [ onNode node1 ["GET", "classification-key"] [respond initialRedirect]
+    , onNode node2 ["GET", "classification-key"] [respond response]
+    ] $ \fake client -> do
+      result <- executeKeyedClusterCommandUsingDelay
+        noDelay
+        client
+        "classification-key"
+        ["GET", "classification-key"]
+      calls <- fakeCalls fake
+      callsTo node2 calls `shouldBe`
+        [["ASKING"] | useAsking] ++ [["GET", "classification-key"]]
+      return result
 
 protocolFailureActions :: ProtocolFailure -> [IO ByteString]
 protocolFailureActions ParseFailure =
@@ -2066,505 +1884,338 @@ clusterErrorClassificationSpec =
           runRedirectTargetErrorPath True reply >>= assertPathError expected
 
     it "retries TRYAGAIN on the same route with exact exponential delays" $ do
-      delays <- newIORef []
-      let script _ index =
-            return $
-              if index == 0
-                then [replyWith validClusterSlots]
-                else
-                  [ replyWith $ RespError "TRYAGAIN first"
-                  , replyWith $ RespError "TRYAGAIN second"
-                  , replyWith $ RespBulkString "value"
-                  ]
-      (connector, getRecords) <- createAuthMockConnector script
-      client <- createClusterClient (retryTestConfig 3 7) connector
-      result <- executeKeyedClusterCommandUsingDelay
-        (\delay -> atomicModifyIORef' delays $ \seen ->
-          (seen ++ [delay], ()))
-        client
-        "tryagain-key"
-        ["GET", "tryagain-key"]
-      result `shouldBe` Right (RespBulkString "value")
-      readIORef delays `shouldReturn` [7, 14]
-      records <- getRecords
-      let muxRecord = findAuthRecord records node1 1
-      awaitCommandCount muxRecord ["GET", "tryagain-key"] 3
-      closeClusterClient client
+      (delays, recordDelay) <- delayRecorder
+      withFakeCluster (retryTestConfig 3 7) (mkTopology node1)
+        [ onNode node1 ["GET", "tryagain-key"]
+            [ respond $ RespError "TRYAGAIN first"
+            , respond $ RespError "TRYAGAIN second"
+            , respond $ RespBulkString "value"
+            ]
+        ] $ \fake client -> do
+          executeKeyedClusterCommandUsingDelay
+            recordDelay client "tryagain-key" ["GET", "tryagain-key"]
+            `shouldReturn` Right (RespBulkString "value")
+          readIORef delays `shouldReturn` [7, 14]
+          fakeCalls fake `shouldReturn`
+            replicate 3 (FakeCall node1 FrameChannel ["GET", "tryagain-key"])
 
     it "exhausts TRYAGAIN after exactly the configured total attempts" $ do
-      delays <- newIORef []
-      let script _ index =
-            return $
-              if index == 0
-                then [replyWith validClusterSlots]
-                else
-                  [ replyWith $ RespError "TRYAGAIN first"
-                  , replyWith $ RespError "TRYAGAIN second"
-                  , replyWith $ RespError "TRYAGAIN final cause"
-                  ]
-      (connector, getRecords) <- createAuthMockConnector script
-      client <- createClusterClient (retryTestConfig 3 9) connector
-      result <- executeKeyedClusterCommandUsingDelay
-        (\delay -> atomicModifyIORef' delays $ \seen ->
-          (seen ++ [delay], ()))
-        client
-        "tryagain-exhaust-key"
-        ["GET", "tryagain-exhaust-key"]
-      case result of
-        Left (MaxRetriesExceeded message) ->
-          message `shouldContain` "TRYAGAIN final cause"
-        other -> expectationFailure $
-          "Expected TRYAGAIN exhaustion, got: " ++ show other
-      readIORef delays `shouldReturn` [9, 18]
-      records <- getRecords
-      let muxRecord = findAuthRecord records node1 1
-      awaitCommandCount muxRecord ["GET", "tryagain-exhaust-key"] 3
-      closeClusterClient client
+      (delays, recordDelay) <- delayRecorder
+      withFakeCluster (retryTestConfig 3 9) (mkTopology node1)
+        [ onNode node1 ["GET", "tryagain-exhaust-key"]
+            [ respond $ RespError "TRYAGAIN first"
+            , respond $ RespError "TRYAGAIN second"
+            , respond $ RespError "TRYAGAIN final cause"
+            ]
+        ] $ \fake client -> do
+          result <- executeKeyedClusterCommandUsingDelay
+            recordDelay client
+            "tryagain-exhaust-key"
+            ["GET", "tryagain-exhaust-key"]
+          case result of
+            Left (MaxRetriesExceeded message) ->
+              message `shouldContain` "TRYAGAIN final cause"
+            other -> expectationFailure $
+              "Expected TRYAGAIN exhaustion, got: " ++ show other
+          readIORef delays `shouldReturn` [9, 18]
+          fakeCalls fake `shouldReturn`
+            replicate 3
+              (FakeCall node1 FrameChannel ["GET", "tryagain-exhaust-key"])
 
     it "saturates exponential backoff instead of overflowing Int" $ do
-      delays <- newIORef []
+      (delays, recordDelay) <- delayRecorder
       let initialDelay = maxBound `div` 2 + 1
-          script _ index =
-            return $
-              if index == 0
-                then [replyWith validClusterSlots]
-                else
-                  [ replyWith $ RespError "TRYAGAIN first"
-                  , replyWith $ RespError "TRYAGAIN second"
-                  , replyWith $ RespBulkString "value"
-                  ]
-      (connector, _) <- createAuthMockConnector script
-      client <- createClusterClient
-        (retryTestConfig 3 initialDelay)
-        connector
-      result <- executeKeyedClusterCommandUsingDelay
-        (\delay -> atomicModifyIORef' delays $ \seen ->
-          (seen ++ [delay], ()))
-        client
-        "overflow-key"
-        ["GET", "overflow-key"]
-      result `shouldBe` Right (RespBulkString "value")
-      readIORef delays `shouldReturn` [initialDelay, maxBound]
-      closeClusterClient client
+      withFakeCluster (retryTestConfig 3 initialDelay) (mkTopology node1)
+        [ onNode node1 ["GET", "overflow-key"]
+            [ respond $ RespError "TRYAGAIN first"
+            , respond $ RespError "TRYAGAIN second"
+            , respond $ RespBulkString "value"
+            ]
+        ] $ \_ client -> do
+          executeKeyedClusterCommandUsingDelay
+            recordDelay client "overflow-key" ["GET", "overflow-key"]
+            `shouldReturn` Right (RespBulkString "value")
+          readIORef delays `shouldReturn` [initialDelay, maxBound]
 
     it "refreshes and backs off CLUSTERDOWN within the attempt budget" $ do
-      delays <- newIORef []
-      let script _ index =
-            return $
-              if index == 0
-                then
-                  [ replyWith validClusterSlots
-                  , replyWith validClusterSlots
-                  , replyWith validClusterSlots
-                  ]
-                else
-                  [ replyWith $ RespError "CLUSTERDOWN first"
-                  , replyWith $ RespError "CLUSTERDOWN second"
-                  , replyWith $ RespBulkString "recovered"
-                  ]
-      (connector, getRecords) <- createAuthMockConnector script
-      client <- createClusterClient (retryTestConfig 3 5) connector
-      result <- executeKeyedClusterCommandUsingDelay
-        (\delay -> atomicModifyIORef' delays $ \seen ->
-          (seen ++ [delay], ()))
-        client
-        "clusterdown-key"
-        ["GET", "clusterdown-key"]
-      result `shouldBe` Right (RespBulkString "recovered")
-      readIORef delays `shouldReturn` [5, 10]
-      records <- getRecords
-      let seedRecord = findAuthRecord records node1 0
-      awaitCommandCount seedRecord ["CLUSTER", "SLOTS"] 3
-      seedSent <- recordSentBytes seedRecord
-      countOccurrences (commandBytes ["CLUSTER", "SLOTS"]) seedSent
-        `shouldBe` 3
-      closeClusterClient client
+      (delays, recordDelay) <- delayRecorder
+      withFakeCluster (retryTestConfig 3 5) (mkTopology node1)
+        [ onNode node1 ["GET", "clusterdown-key"]
+            [ respond $ RespError "CLUSTERDOWN first"
+            , respond $ RespError "CLUSTERDOWN second"
+            , respond $ RespBulkString "recovered"
+            ]
+        , onAnyNode ["CLUSTER", "SLOTS"] [respond validClusterSlots]
+        ] $ \fake client -> do
+          executeKeyedClusterCommandUsingDelay
+            recordDelay client "clusterdown-key" ["GET", "clusterdown-key"]
+            `shouldReturn` Right (RespBulkString "recovered")
+          readIORef delays `shouldReturn` [5, 10]
+          fakeCalls fake `shouldReturn`
+            [ FakeCall node1 FrameChannel ["GET", "clusterdown-key"]
+            , FakeCall node1 SessionChannel ["CLUSTER", "SLOTS"]
+            , FakeCall node1 FrameChannel ["GET", "clusterdown-key"]
+            , FakeCall node1 SessionChannel ["CLUSTER", "SLOTS"]
+            , FakeCall node1 FrameChannel ["GET", "clusterdown-key"]
+            ]
 
     it "bounds CLUSTERDOWN exhaustion and preserves the final cause" $ do
-      delays <- newIORef []
-      let script _ index =
-            return $
-              if index == 0
-                then
-                  [ replyWith validClusterSlots
-                  , replyWith validClusterSlots
-                  , replyWith validClusterSlots
-                  ]
-                else
-                  [ replyWith $ RespError "CLUSTERDOWN first"
-                  , replyWith $ RespError "CLUSTERDOWN second"
-                  , replyWith $ RespError "CLUSTERDOWN final cause"
-                  ]
-      (connector, getRecords) <- createAuthMockConnector script
-      client <- createClusterClient (retryTestConfig 3 6) connector
-      result <- executeKeyedClusterCommandUsingDelay
-        (\delay -> atomicModifyIORef' delays $ \seen ->
-          (seen ++ [delay], ()))
-        client
-        "clusterdown-exhaust-key"
-        ["GET", "clusterdown-exhaust-key"]
-      case result of
-        Left (MaxRetriesExceeded message) ->
-          message `shouldContain` "CLUSTERDOWN final cause"
-        other -> expectationFailure $
-          "Expected CLUSTERDOWN exhaustion, got: " ++ show other
-      readIORef delays `shouldReturn` [6, 12]
-      records <- getRecords
-      let seedRecord = findAuthRecord records node1 0
-      awaitCommandCount seedRecord ["CLUSTER", "SLOTS"] 3
-      seedSent <- recordSentBytes seedRecord
-      countOccurrences (commandBytes ["CLUSTER", "SLOTS"]) seedSent
-        `shouldBe` 3
-      let muxRecord = findAuthRecord records node1 1
-      awaitCommandCount
-        muxRecord ["GET", "clusterdown-exhaust-key"] 3
-      closeClusterClient client
+      (delays, recordDelay) <- delayRecorder
+      withFakeCluster (retryTestConfig 3 6) (mkTopology node1)
+        [ onNode node1 ["GET", "clusterdown-exhaust-key"]
+            [ respond $ RespError "CLUSTERDOWN first"
+            , respond $ RespError "CLUSTERDOWN second"
+            , respond $ RespError "CLUSTERDOWN final cause"
+            ]
+        , onAnyNode ["CLUSTER", "SLOTS"] [respond validClusterSlots]
+        ] $ \fake client -> do
+          result <- executeKeyedClusterCommandUsingDelay
+            recordDelay client
+            "clusterdown-exhaust-key"
+            ["GET", "clusterdown-exhaust-key"]
+          case result of
+            Left (MaxRetriesExceeded message) ->
+              message `shouldContain` "CLUSTERDOWN final cause"
+            other -> expectationFailure $
+              "Expected CLUSTERDOWN exhaustion, got: " ++ show other
+          readIORef delays `shouldReturn` [6, 12]
+          fakeCalls fake `shouldReturn`
+            [ FakeCall node1 FrameChannel ["GET", "clusterdown-exhaust-key"]
+            , FakeCall node1 SessionChannel ["CLUSTER", "SLOTS"]
+            , FakeCall node1 FrameChannel ["GET", "clusterdown-exhaust-key"]
+            , FakeCall node1 SessionChannel ["CLUSTER", "SLOTS"]
+            , FakeCall node1 FrameChannel ["GET", "clusterdown-exhaust-key"]
+            ]
 
     it "returns CROSSSLOT immediately without retry or delay" $ do
-      delays <- newIORef []
-      let script _ index =
-            return $
-              if index == 0
-                then [replyWith validClusterSlots]
-                else [replyWith $ RespError "CROSSSLOT permanent"]
-      (connector, getRecords) <- createAuthMockConnector script
-      client <- createClusterClient (retryTestConfig 5 11) connector
-      result <- executeKeyedClusterCommandUsingDelay
-        (\delay -> atomicModifyIORef' delays $ \seen ->
-          (seen ++ [delay], ()))
-        client
-        "crossslot-key"
-        ["GET", "crossslot-key"]
-      result `shouldBe` Left (CrossSlotError "CROSSSLOT permanent")
-      readIORef delays `shouldReturn` []
-      records <- getRecords
-      let muxRecord = findAuthRecord records node1 1
-      awaitCommandCount muxRecord ["GET", "crossslot-key"] 1
-      closeClusterClient client
+      (delays, recordDelay) <- delayRecorder
+      withFakeCluster (retryTestConfig 5 11) (mkTopology node1)
+        [ onNode node1 ["GET", "crossslot-key"]
+            [respond $ RespError "CROSSSLOT permanent"]
+        ] $ \fake client -> do
+          executeKeyedClusterCommandUsingDelay
+            recordDelay client "crossslot-key" ["GET", "crossslot-key"]
+            `shouldReturn` Left (CrossSlotError "CROSSSLOT permanent")
+          readIORef delays `shouldReturn` []
+          fakeCalls fake `shouldReturn`
+            [FakeCall node1 FrameChannel ["GET", "crossslot-key"]]
 
     it "keeps cancellation responsive during retry backoff" $ do
       delayStarted <- newEmptyMVar
       blockDelay <- newEmptyMVar
       finished <- newEmptyMVar
-      let script _ index =
-            return $
-              if index == 0
-                then [replyWith validClusterSlots]
-                else [replyWith $ RespError "TRYAGAIN wait"]
-      (connector, _) <- createAuthMockConnector script
-      client <- createClusterClient (retryTestConfig 3 1) connector
-      owner <- forkFinally
-        (executeKeyedClusterCommandUsingDelay
-          (\_ -> putMVar delayStarted () >> takeMVar blockDelay)
-          client
-          "cancel-key"
-          ["GET", "cancel-key"])
-        (putMVar finished)
-      timeout 1000000 (takeMVar delayStarted) `shouldReturn` Just ()
-      killThread owner
-      outcome <- timeout 1000000 (takeMVar finished)
-      outcome `shouldSatisfy` \case
-        Just (Left err) ->
-          case fromException err :: Maybe SomeAsyncException of
-            Just _  -> True
-            Nothing -> False
-        _ -> False
-      closeClusterClient client
+      withFakeCluster (retryTestConfig 3 1) (mkTopology node1)
+        [onNode node1 ["GET", "cancel-key"] [respond $ RespError "TRYAGAIN wait"]]
+        $ \_ client -> do
+          owner <- forkFinally
+            (executeKeyedClusterCommandUsingDelay
+              (\_ -> putMVar delayStarted () >> takeMVar blockDelay)
+              client
+              "cancel-key"
+              ["GET", "cancel-key"])
+            (putMVar finished)
+          timeout 1000000 (takeMVar delayStarted) `shouldReturn` Just ()
+          killThread owner
+          outcome <- timeout 1000000 (takeMVar finished)
+          outcome `shouldSatisfy` isAsyncFailure
 
     it "retries keyless TRYAGAIN with exact attempts and delays" $ do
-      delays <- newIORef []
-      let script _ index =
-            return $
-              if index == 0
-                then
-                  [ replyWith validClusterSlots
-                  , replyWith $ RespError "TRYAGAIN first"
-                  , replyWith $ RespError "TRYAGAIN second"
-                  , replyWith $ RespSimpleString "PONG"
-                  ]
-                else []
-      (connector, getRecords) <- createAuthMockConnector script
-      client <- createClusterClient (retryTestConfig 3 4) connector
-      result <- executeKeylessClusterCommandUsingDelay
-        (\delay -> atomicModifyIORef' delays $ \seen ->
-          (seen ++ [delay], ()))
-        client
-        ping
-      result `shouldBe` Right (RespSimpleString "PONG")
-      readIORef delays `shouldReturn` [4, 8]
-      records <- getRecords
-      let seedRecord = findAuthRecord records node1 0
-      awaitCommandCount seedRecord ["PING"] 3
-      sent <- recordSentBytes seedRecord
-      countOccurrences (commandBytes ["PING"]) sent `shouldBe` 3
-      closeClusterClient client
+      (delays, recordDelay) <- delayRecorder
+      withFakeCluster (retryTestConfig 3 4) (mkTopology node1)
+        [ onNode node1 ["PING"]
+            [ respond $ RespError "TRYAGAIN first"
+            , respond $ RespError "TRYAGAIN second"
+            , respond $ RespSimpleString "PONG"
+            ]
+        ] $ \fake client -> do
+          executeKeylessClusterCommandUsingDelay recordDelay client ping
+            `shouldReturn` Right (RespSimpleString "PONG")
+          readIORef delays `shouldReturn` [4, 8]
+          fakeCalls fake `shouldReturn`
+            replicate 3 (FakeCall node1 SessionChannel ["PING"])
 
     it "retries CLIENT REPLY ON TRYAGAIN with the runner's injected delay" $ do
-      delays <- newIORef []
-      let script _ index =
-            return $
-              if index == 0
-                then
-                  [ replyWith validClusterSlots
-                  , replyWith $ RespError "TRYAGAIN first"
-                  , replyWith $ RespError "TRYAGAIN second"
-                  , replyWith $ RespSimpleString "OK"
-                  ]
-                else []
-      (connector, getRecords) <- createAuthMockConnector script
-      client <- createClusterClient (retryTestConfig 3 4) connector
-      result <- runClusterCommandClientUsingDelay
-        (\delay -> atomicModifyIORef' delays $ \seen ->
-          (seen ++ [delay], ()))
-        client
-        (clientReply ON :: ClusterCommandClient AuthMockClient (Maybe RespData))
-      result `shouldBe` Right (Just (RespSimpleString "OK"))
-      readIORef delays `shouldReturn` [4, 8]
-      records <- getRecords
-      let seedRecord = findAuthRecord records node1 0
-      awaitCommandCount seedRecord ["CLIENT", "REPLY", "ON"] 3
-      sent <- recordSentBytes seedRecord
-      countOccurrences (commandBytes ["CLIENT", "REPLY", "ON"]) sent `shouldBe` 3
-      closeClusterClient client
+      (delays, recordDelay) <- delayRecorder
+      withFakeCluster (retryTestConfig 3 4) (mkTopology node1)
+        [ onNode node1 ["CLIENT", "REPLY", "ON"]
+            [ respond $ RespError "TRYAGAIN first"
+            , respond $ RespError "TRYAGAIN second"
+            , respond $ RespSimpleString "OK"
+            ]
+        ] $ \fake client -> do
+          runClusterCommandClientUsingDelay recordDelay client
+            (clientReply ON :: ClusterCommandClient FakeConnection (Maybe RespData))
+            `shouldReturn` Right (Just (RespSimpleString "OK"))
+          readIORef delays `shouldReturn` [4, 8]
+          fakeCalls fake `shouldReturn`
+            replicate 3 (FakeCall node1 SessionChannel ["CLIENT", "REPLY", "ON"])
 
     it "refreshes and recovers keyless CLUSTERDOWN within the attempt budget" $ do
-      delays <- newIORef []
-      let script _ index =
-            return $
-              if index == 0
-                then
-                  [ replyWith validClusterSlots
-                  , replyWith $ RespError "CLUSTERDOWN first"
-                  , replyWith validClusterSlots
-                  , replyWith $ RespError "CLUSTERDOWN second"
-                  , replyWith validClusterSlots
-                  , replyWith $ RespSimpleString "PONG"
-                  ]
-                else []
-      (connector, getRecords) <- createAuthMockConnector script
-      client <- createClusterClient (retryTestConfig 3 5) connector
-      result <- executeKeylessClusterCommandUsingDelay
-        (\delay -> atomicModifyIORef' delays $ \seen ->
-          (seen ++ [delay], ()))
-        client
-        ping
-      result `shouldBe` Right (RespSimpleString "PONG")
-      readIORef delays `shouldReturn` [5, 10]
-      records <- getRecords
-      let seedRecord = findAuthRecord records node1 0
-      awaitCommandCount seedRecord ["PING"] 3
-      awaitCommandCount seedRecord ["CLUSTER", "SLOTS"] 3
-      sent <- recordSentBytes seedRecord
-      countOccurrences (commandBytes ["PING"]) sent `shouldBe` 3
-      countOccurrences (commandBytes ["CLUSTER", "SLOTS"]) sent `shouldBe` 3
-      closeClusterClient client
+      (delays, recordDelay) <- delayRecorder
+      withFakeCluster (retryTestConfig 3 5) (mkTopology node1)
+        [ onNode node1 ["PING"]
+            [ respond $ RespError "CLUSTERDOWN first"
+            , respond $ RespError "CLUSTERDOWN second"
+            , respond $ RespSimpleString "PONG"
+            ]
+        , onAnyNode ["CLUSTER", "SLOTS"] [respond validClusterSlots]
+        ] $ \fake client -> do
+          executeKeylessClusterCommandUsingDelay recordDelay client ping
+            `shouldReturn` Right (RespSimpleString "PONG")
+          readIORef delays `shouldReturn` [5, 10]
+          fakeCalls fake `shouldReturn`
+            map (FakeCall node1 SessionChannel)
+              [ ["PING"], ["CLUSTER", "SLOTS"]
+              , ["PING"], ["CLUSTER", "SLOTS"]
+              , ["PING"]
+              ]
 
     it "exhausts keyless CLUSTERDOWN with the final command cause" $ do
-      delays <- newIORef []
-      let script _ index =
-            return $
-              if index == 0
-                then
-                  [ replyWith validClusterSlots
-                  , replyWith $ RespError "CLUSTERDOWN first"
-                  , replyWith validClusterSlots
-                  , replyWith $ RespError "CLUSTERDOWN second"
-                  , replyWith validClusterSlots
-                  , replyWith $ RespError "CLUSTERDOWN final cause"
-                  ]
-                else []
-      (connector, _) <- createAuthMockConnector script
-      client <- createClusterClient (retryTestConfig 3 6) connector
-      result <- executeKeylessClusterCommandUsingDelay
-        (\delay -> atomicModifyIORef' delays $ \seen ->
-          (seen ++ [delay], ()))
-        client
-        ping
-      case result of
-        Left (MaxRetriesExceeded message) ->
-          message `shouldContain` "CLUSTERDOWN final cause"
-        other -> expectationFailure $
-          "Expected keyless CLUSTERDOWN exhaustion, got: " ++ show other
-      readIORef delays `shouldReturn` [6, 12]
-      closeClusterClient client
+      (delays, recordDelay) <- delayRecorder
+      withFakeCluster (retryTestConfig 3 6) (mkTopology node1)
+        [ onNode node1 ["PING"]
+            [ respond $ RespError "CLUSTERDOWN first"
+            , respond $ RespError "CLUSTERDOWN second"
+            , respond $ RespError "CLUSTERDOWN final cause"
+            ]
+        , onAnyNode ["CLUSTER", "SLOTS"] [respond validClusterSlots]
+        ] $ \_ client -> do
+          result <- executeKeylessClusterCommandUsingDelay recordDelay client ping
+          case result of
+            Left (MaxRetriesExceeded message) ->
+              message `shouldContain` "CLUSTERDOWN final cause"
+            other -> expectationFailure $
+              "Expected keyless CLUSTERDOWN exhaustion, got: " ++ show other
+          readIORef delays `shouldReturn` [6, 12]
 
     it "keeps keyed CLUSTERDOWN retries after invalid refresh topology" $ do
-      delays <- newIORef []
-      let script _ index =
-            return $ case index of
-              0 ->
-                [ replyWith validClusterSlots
-                , replyWith $ RespSimpleString "invalid topology"
-                , replyWith $ RespSimpleString "still invalid topology"
-                ]
-              _ ->
-                [ replyWith $ RespError "CLUSTERDOWN first"
-                , replyWith $ RespError "CLUSTERDOWN second"
-                , replyWith $ RespError "CLUSTERDOWN final cause"
-                ]
-      (connector, _) <- createAuthMockConnector script
-      client <- createClusterClient (retryTestConfig 3 7) connector
-      result <- executeKeyedClusterCommandUsingDelay
-        (\delay -> atomicModifyIORef' delays $ \seen ->
-          (seen ++ [delay], ()))
-        client
-        "invalid-refresh-key"
-        ["GET", "invalid-refresh-key"]
-      case result of
-        Left (MaxRetriesExceeded message) ->
-          message `shouldContain` "CLUSTERDOWN final cause"
-        other -> expectationFailure $
-          "Expected keyed CLUSTERDOWN exhaustion, got: " ++ show other
-      readIORef delays `shouldReturn` [7, 14]
-      closeClusterClient client
+      (delays, recordDelay) <- delayRecorder
+      withFakeCluster (retryTestConfig 3 7) (mkTopology node1)
+        [ onNode node1 ["GET", "invalid-refresh-key"]
+            [ respond $ RespError "CLUSTERDOWN first"
+            , respond $ RespError "CLUSTERDOWN second"
+            , respond $ RespError "CLUSTERDOWN final cause"
+            ]
+        , onAnyNode ["CLUSTER", "SLOTS"]
+            [ respond $ RespSimpleString "invalid topology"
+            , respond $ RespSimpleString "still invalid topology"
+            ]
+        ] $ \_ client -> do
+          result <- executeKeyedClusterCommandUsingDelay
+            recordDelay client
+            "invalid-refresh-key"
+            ["GET", "invalid-refresh-key"]
+          case result of
+            Left (MaxRetriesExceeded message) ->
+              message `shouldContain` "CLUSTERDOWN final cause"
+            other -> expectationFailure $
+              "Expected keyed CLUSTERDOWN exhaustion, got: " ++ show other
+          readIORef delays `shouldReturn` [7, 14]
 
     it "keeps keyless CLUSTERDOWN retries after invalid refresh topology" $ do
-      delays <- newIORef []
-      let script _ index =
-            return $
-              if index == 0
-                then
-                  [ replyWith validClusterSlots
-                  , replyWith $ RespError "CLUSTERDOWN first"
-                  , replyWith $ RespSimpleString "invalid topology"
-                  , replyWith $ RespError "CLUSTERDOWN second"
-                  , replyWith $ RespSimpleString "still invalid topology"
-                  , replyWith $ RespError "CLUSTERDOWN final cause"
-                  ]
-                else []
-      (connector, _) <- createAuthMockConnector script
-      client <- createClusterClient (retryTestConfig 3 8) connector
-      result <- executeKeylessClusterCommandUsingDelay
-        (\delay -> atomicModifyIORef' delays $ \seen ->
-          (seen ++ [delay], ()))
-        client
-        ping
-      case result of
-        Left (MaxRetriesExceeded message) ->
-          message `shouldContain` "CLUSTERDOWN final cause"
-        other -> expectationFailure $
-          "Expected keyless CLUSTERDOWN exhaustion, got: " ++ show other
-      readIORef delays `shouldReturn` [8, 16]
-      closeClusterClient client
+      (delays, recordDelay) <- delayRecorder
+      withFakeCluster (retryTestConfig 3 8) (mkTopology node1)
+        [ onNode node1 ["PING"]
+            [ respond $ RespError "CLUSTERDOWN first"
+            , respond $ RespError "CLUSTERDOWN second"
+            , respond $ RespError "CLUSTERDOWN final cause"
+            ]
+        , onAnyNode ["CLUSTER", "SLOTS"]
+            [ respond $ RespSimpleString "invalid topology"
+            , respond $ RespSimpleString "still invalid topology"
+            ]
+        ] $ \_ client -> do
+          result <- executeKeylessClusterCommandUsingDelay recordDelay client ping
+          case result of
+            Left (MaxRetriesExceeded message) ->
+              message `shouldContain` "CLUSTERDOWN final cause"
+            other -> expectationFailure $
+              "Expected keyless CLUSTERDOWN exhaustion, got: " ++ show other
+          readIORef delays `shouldReturn` [8, 16]
 
     it "treats keyed CLUSTERDOWN refresh IO failures as best effort" $ do
-      delays <- newIORef []
-      let script _ index =
-            return $ case index of
-              0 ->
-                [ replyWith validClusterSlots
-                , throwIO $ userError "refresh IO failure one"
-                ]
-              1 ->
-                [ replyWith $ RespError "CLUSTERDOWN first"
-                , replyWith $ RespError "CLUSTERDOWN second"
-                , replyWith $ RespError "CLUSTERDOWN final cause"
-                ]
-              _ -> [throwIO $ userError "refresh IO failure two"]
-      (connector, _) <- createAuthMockConnector script
-      client <- createClusterClient (retryTestConfig 3 9) connector
-      result <- executeKeyedClusterCommandUsingDelay
-        (\delay -> atomicModifyIORef' delays $ \seen ->
-          (seen ++ [delay], ()))
-        client
-        "io-refresh-key"
-        ["GET", "io-refresh-key"]
-      case result of
-        Left (MaxRetriesExceeded message) ->
-          message `shouldContain` "CLUSTERDOWN final cause"
-        other -> expectationFailure $
-          "Expected keyed CLUSTERDOWN exhaustion, got: " ++ show other
-      readIORef delays `shouldReturn` [9, 18]
-      closeClusterClient client
+      (delays, recordDelay) <- delayRecorder
+      withFakeCluster (retryTestConfig 3 9) (mkTopology node1)
+        [ onNode node1 ["GET", "io-refresh-key"]
+            [ respond $ RespError "CLUSTERDOWN first"
+            , respond $ RespError "CLUSTERDOWN second"
+            , respond $ RespError "CLUSTERDOWN final cause"
+            ]
+        , onAnyNode ["CLUSTER", "SLOTS"]
+            [ transportFailure "refresh IO failure one"
+            , transportFailure "refresh IO failure two"
+            ]
+        ] $ \_ client -> do
+          result <- executeKeyedClusterCommandUsingDelay
+            recordDelay client
+            "io-refresh-key"
+            ["GET", "io-refresh-key"]
+          case result of
+            Left (MaxRetriesExceeded message) ->
+              message `shouldContain` "CLUSTERDOWN final cause"
+            other -> expectationFailure $
+              "Expected keyed CLUSTERDOWN exhaustion, got: " ++ show other
+          readIORef delays `shouldReturn` [9, 18]
 
     it "treats keyless CLUSTERDOWN refresh IO failures as best effort" $ do
-      delays <- newIORef []
-      let script _ index =
-            return $ case index of
-              0 ->
-                [ replyWith validClusterSlots
-                , replyWith $ RespError "CLUSTERDOWN first"
-                , throwIO $ userError "refresh IO failure one"
-                ]
-              1 ->
-                [ replyWith $ RespError "CLUSTERDOWN second"
-                , throwIO $ userError "refresh IO failure two"
-                ]
-              _ ->
-                [replyWith $ RespError "CLUSTERDOWN final cause"]
-      (connector, _) <- createAuthMockConnector script
-      client <- createClusterClient (retryTestConfig 3 10) connector
-      result <- executeKeylessClusterCommandUsingDelay
-        (\delay -> atomicModifyIORef' delays $ \seen ->
-          (seen ++ [delay], ()))
-        client
-        ping
-      case result of
-        Left (MaxRetriesExceeded message) ->
-          message `shouldContain` "CLUSTERDOWN final cause"
-        other -> expectationFailure $
-          "Expected keyless CLUSTERDOWN exhaustion, got: " ++ show other
-      readIORef delays `shouldReturn` [10, 20]
-      closeClusterClient client
+      (delays, recordDelay) <- delayRecorder
+      withFakeCluster (retryTestConfig 3 10) (mkTopology node1)
+        [ onNode node1 ["PING"]
+            [ respond $ RespError "CLUSTERDOWN first"
+            , respond $ RespError "CLUSTERDOWN second"
+            , respond $ RespError "CLUSTERDOWN final cause"
+            ]
+        , onAnyNode ["CLUSTER", "SLOTS"]
+            [ transportFailure "refresh IO failure one"
+            , transportFailure "refresh IO failure two"
+            ]
+        ] $ \_ client -> do
+          result <- executeKeylessClusterCommandUsingDelay recordDelay client ping
+          case result of
+            Left (MaxRetriesExceeded message) ->
+              message `shouldContain` "CLUSTERDOWN final cause"
+            other -> expectationFailure $
+              "Expected keyless CLUSTERDOWN exhaustion, got: " ++ show other
+          readIORef delays `shouldReturn` [10, 20]
 
     it "keeps cancellation responsive during keyless backoff" $ do
       delayStarted <- newEmptyMVar
       blockDelay <- newEmptyMVar
       finished <- newEmptyMVar
-      let script _ index =
-            return $
-              if index == 0
-                then
-                  [ replyWith validClusterSlots
-                  , replyWith $ RespError "TRYAGAIN wait"
-                  ]
-                else []
-      (connector, _) <- createAuthMockConnector script
-      client <- createClusterClient (retryTestConfig 3 1) connector
-      owner <- forkFinally
-        (executeKeylessClusterCommandUsingDelay
-          (\_ -> putMVar delayStarted () >> takeMVar blockDelay)
-          client
-          ping)
-        (putMVar finished)
-      timeout 1000000 (takeMVar delayStarted) `shouldReturn` Just ()
-      killThread owner
-      outcome <- timeout 1000000 (takeMVar finished)
-      outcome `shouldSatisfy` \case
-        Just (Left err) ->
-          case fromException err :: Maybe SomeAsyncException of
-            Just _  -> True
-            Nothing -> False
-        _ -> False
-      closeClusterClient client
+      withFakeCluster (retryTestConfig 3 1) (mkTopology node1)
+        [onNode node1 ["PING"] [respond $ RespError "TRYAGAIN wait"]]
+        $ \_ client -> do
+          owner <- forkFinally
+            (executeKeylessClusterCommandUsingDelay
+              (\_ -> putMVar delayStarted () >> takeMVar blockDelay)
+              client
+              ping)
+            (putMVar finished)
+          timeout 1000000 (takeMVar delayStarted) `shouldReturn` Just ()
+          killThread owner
+          outcome <- timeout 1000000 (takeMVar finished)
+          outcome `shouldSatisfy` isAsyncFailure
 
     it "releases keyless CLUSTERDOWN refresh ownership on cancellation" $ do
       refreshStarted <- newEmptyMVar
       blockRefresh <- newEmptyMVar
       finished <- newEmptyMVar
-      let script _ index =
-            return $
-              if index == 0
-                then
-                  [ replyWith validClusterSlots
-                  , replyWith $ RespError "CLUSTERDOWN wait"
-                  , putMVar refreshStarted () >> takeMVar blockRefresh
-                  ]
-                else []
-      (connector, _) <- createAuthMockConnector script
-      client <- createClusterClient (retryTestConfig 3 1) connector
+      scripted <- scriptedCluster
+        [ onNode node1 ["PING"] [respond $ RespError "CLUSTERDOWN wait"]
+        , onAnyNode ["CLUSTER", "SLOTS"] [respond validClusterSlots]
+        ]
+      let fake = flip withCallHook scripted $ \call ->
+            when (callArgs call == ["CLUSTER", "SLOTS"]) $
+              putMVar refreshStarted () >> takeMVar blockRefresh
+      topology <- mkTopology node1
+      client <- fakeClusterClient (retryTestConfig 3 1) topology fake
       owner <- forkFinally
-        (executeKeylessClusterCommand client ping)
+        (executeKeylessClusterCommandUsingDelay noDelay client ping)
         (putMVar finished)
       timeout 1000000 (takeMVar refreshStarted) `shouldReturn` Just ()
       killThread owner
       outcome <- timeout 1000000 (takeMVar finished)
-      outcome `shouldSatisfy` \case
-        Just (Left err) ->
-          case fromException err :: Maybe SomeAsyncException of
-            Just _  -> True
-            Nothing -> False
-        _ -> False
+      outcome `shouldSatisfy` isAsyncFailure
       refreshToken <- tryTakeMVar $ clusterRefreshLock client
       refreshToken `shouldBe` Just ()
       putMVar (clusterRefreshLock client) ()
@@ -2579,103 +2230,59 @@ clusterErrorClassificationSpec =
         , RespError "ASK 3999 127.0.0.2:6380"
         , AskError 3999 node2
         )
-      ] $ \(label, reply, expected) ->
+      ] $ \(label, response, expected) ->
         it ("returns keyless " ++ label ++ " without following the redirect") $ do
-          delays <- newIORef []
-          let script _ index =
-                return $
-                  if index == 0
-                    then [replyWith validClusterSlots, replyWith reply]
-                    else []
-          (connector, getRecords) <- createAuthMockConnector script
-          client <- createClusterClient (retryTestConfig 3 11) connector
-          result <- executeKeylessClusterCommandUsingDelay
-            (\delay -> atomicModifyIORef' delays $ \seen ->
-              (seen ++ [delay], ()))
-            client
-            ping
-          result `shouldBe` Left expected
-          readIORef delays `shouldReturn` []
-          records <- getRecords
-          let seedRecord = findAuthRecord records node1 0
-          awaitCommandCount seedRecord ["PING"] 1
-          sent <- recordSentBytes seedRecord
-          countOccurrences (commandBytes ["PING"]) sent `shouldBe` 1
-          closeClusterClient client
+          (delays, recordDelay) <- delayRecorder
+          withFakeCluster (retryTestConfig 3 11) (mkTopology node1)
+            [onNode node1 ["PING"] [respond response]] $ \fake client -> do
+              executeKeylessClusterCommandUsingDelay recordDelay client ping
+                `shouldReturn` Left expected
+              readIORef delays `shouldReturn` []
+              fakeCalls fake `shouldReturn`
+                [FakeCall node1 SessionChannel ["PING"]]
 
     it "returns keyless CROSSSLOT immediately without retry or delay" $ do
-      delays <- newIORef []
-      let script _ index =
-            return $
-              if index == 0
-                then
-                  [ replyWith validClusterSlots
-                  , replyWith $ RespError "CROSSSLOT keyless permanent"
-                  ]
-                else []
-      (connector, getRecords) <- createAuthMockConnector script
-      client <- createClusterClient (retryTestConfig 3 12) connector
-      result <- executeKeylessClusterCommandUsingDelay
-        (\delay -> atomicModifyIORef' delays $ \seen ->
-          (seen ++ [delay], ()))
-        client
-        ping
-      result `shouldBe`
-        Left (CrossSlotError "CROSSSLOT keyless permanent")
-      readIORef delays `shouldReturn` []
-      records <- getRecords
-      let seedRecord = findAuthRecord records node1 0
-      awaitCommandCount seedRecord ["PING"] 1
-      sent <- recordSentBytes seedRecord
-      countOccurrences (commandBytes ["PING"]) sent `shouldBe` 1
-      closeClusterClient client
+      (delays, recordDelay) <- delayRecorder
+      withFakeCluster (retryTestConfig 3 12) (mkTopology node1)
+        [onNode node1 ["PING"] [respond $ RespError "CROSSSLOT keyless permanent"]]
+        $ \fake client -> do
+          executeKeylessClusterCommandUsingDelay recordDelay client ping
+            `shouldReturn` Left (CrossSlotError "CROSSSLOT keyless permanent")
+          readIORef delays `shouldReturn` []
+          fakeCalls fake `shouldReturn`
+            [FakeCall node1 SessionChannel ["PING"]]
 
     it "returns ordinary server errors as low-level Left values" $ do
       let serverError = "ERR complete server explanation"
           secret = "credential-like-command-argument"
-          script _ index =
-            return $
-              if index == 0
-                then [replyWith validClusterSlots]
-                else [replyWith $ RespError serverError]
-      (connector, _) <- createAuthMockConnector script
-      client <- createClusterClient (retryTestConfig 3 1) connector
-      result <- executeKeyedClusterCommand client secret ["GET", secret]
-      result `shouldBe` Left (RedisCommandError serverError)
-      show result `shouldNotContain` BS8.unpack secret
-      closeClusterClient client
+      withFakeCluster (retryTestConfig 3 1) (mkTopology node1)
+        [onNode node1 ["GET", secret] [respond $ RespError serverError]]
+        $ \_ client -> do
+          result <- executeKeyedClusterCommand client secret ["GET", secret]
+          result `shouldBe` Left (RedisCommandError serverError)
+          show result `shouldNotContain` BS8.unpack secret
 
     it "does not make ordinary errors success-shaped in the typed API" $ do
       let serverError = "WRONGTYPE full typed cause"
-          script _ index =
-            return $
-              if index == 0
-                then [replyWith validClusterSlots]
-                else [replyWith $ RespError serverError]
-      (connector, _) <- createAuthMockConnector script
-      client <- createClusterClient (retryTestConfig 3 1) connector
-      result <- runClusterCommandClient client
-        (get "typed-error-key"
-          :: ClusterCommandClient AuthMockClient ByteString)
-      case result of
-        Left (RedisServerError message) -> message `shouldBe` serverError
-        Left err -> expectationFailure $ "Unexpected typed error: " ++ show err
-        Right _  -> expectationFailure "Typed cluster error returned success"
-      closeClusterClient client
+      withFakeCluster (retryTestConfig 3 1) (mkTopology node1)
+        [onNode node1 ["GET", "typed-error-key"] [respond $ RespError serverError]]
+        $ \_ client -> do
+          result <- runClusterCommandClient client
+            (get "typed-error-key"
+              :: ClusterCommandClient FakeConnection ByteString)
+          case result of
+            Left (RedisServerError message) -> message `shouldBe` serverError
+            Left err -> expectationFailure $ "Unexpected typed error: " ++ show err
+            Right _  -> expectationFailure "Typed cluster error returned success"
 
     it "classifies ordinary errors from the low-level keyless API" $ do
       let serverError = "NOSCRIPT full keyless cause"
-          script _ _ =
-            return
-              [ replyWith validClusterSlots
-              , replyWith $ RespError serverError
-              ]
-      (connector, _) <- createAuthMockConnector script
-      client <- createClusterClient (retryTestConfig 3 1) connector
-      executeKeylessClusterCommand client
-        (ping :: RedisCommandClient AuthMockClient RespData)
-        `shouldReturn` Left (RedisCommandError serverError)
-      closeClusterClient client
+      withFakeCluster (retryTestConfig 3 1) (mkTopology node1)
+        [onNode node1 ["PING"] [respond $ RespError serverError]]
+        $ \_ client ->
+          executeKeylessClusterCommand client
+            (ping :: RedisCommandClient FakeConnection RespData)
+            `shouldReturn` Left (RedisCommandError serverError)
 
 awaitCommandCount
   :: AuthConnectionRecord
@@ -2703,26 +2310,14 @@ awaitCommandCount record command expected = do
 
 askRedirectSuccessSpec :: Spec
 askRedirectSuccessSpec = describe "successful command without ASK redirection" $ do
-  it "successful command without redirection returns directly" $ do
-    result <- timeout 5000000 $ do
-      (connector, addRecvMap, _) <- createMockConnector
-      topo <- mkTopology node1
-      client <- mkClusterClient connector topo
-
-      resultMVar <- newEmptyMVar
-      _ <- forkIO $ do
-        r <- executeKeyedClusterCommand client "key1" ["GET", "key1"]
-        putMVar resultMVar r
-
-      threadDelay 50000
-      fns1 <- getAddRecvs addRecvMap node1
-      (firstOf fns1) (encodeResp (RespBulkString "directvalue"))
-
-      r <- takeMVar resultMVar
-      r `shouldBe` Right (RespBulkString "directvalue")
-
-      closeMultiplexPool (clusterMultiplexPool client)
-    result `shouldBe` Just ()
+  it "successful command without redirection returns directly" $
+    withFakeCluster testClusterConfig (mkTopology node1)
+      [onNode node1 ["GET", "key1"] [respond $ RespBulkString "directvalue"]]
+      $ \fake client -> do
+        executeKeyedClusterCommand client "key1" ["GET", "key1"]
+          `shouldReturn` Right (RespBulkString "directvalue")
+        fakeCalls fake `shouldReturn`
+          [FakeCall node1 FrameChannel ["GET", "key1"]]
 
 rawFrameIdentitySpec :: Spec
 rawFrameIdentitySpec =
@@ -3394,3 +2989,55 @@ rawFrames =
   , RespBulkString ""
   , RespBulkString "\NUL\255"
   ]
+
+-- ---------------------------------------------------------------------------
+-- Fake-node helpers
+-- ---------------------------------------------------------------------------
+
+-- | Run an action against a client whose nodes are all served by a scripted
+-- fake, then close the client.
+withFakeCluster
+  :: ClusterConfig
+  -> IO ClusterTopology
+  -> [Rule]
+  -> (FakeCluster [Rule] -> ClusterClient FakeConnection -> IO a)
+  -> IO a
+withFakeCluster config makeTopology rules action = do
+  fake <- scriptedCluster rules
+  topology <- makeTopology
+  client <- fakeClusterClient config topology fake
+  action fake client `finally` closeClusterClient client
+
+noDelay :: Int -> IO ()
+noDelay _ = return ()
+
+-- | A retry delay action that records each delay instead of sleeping.
+delayRecorder :: IO (IORef [Int], Int -> IO ())
+delayRecorder = do
+  delays <- newIORef []
+  return
+    ( delays
+    , \delay -> atomicModifyIORef' delays $ \seen -> (seen ++ [delay], ())
+    )
+
+isAsyncFailure :: Maybe (Either SomeException a) -> Bool
+isAsyncFailure (Just (Left err)) =
+  case fromException err :: Maybe SomeAsyncException of
+    Just _  -> True
+    Nothing -> False
+isAsyncFailure _ = False
+
+-- | A CLUSTER SLOTS reply that leaves most slots uncovered.
+incompleteClusterSlots :: RespData
+incompleteClusterSlots =
+  RespArray
+    [ RespArray
+        [ RespInteger 0
+        , RespInteger 100
+        , RespArray
+            [ RespBulkString "127.0.0.1"
+            , RespInteger 6379
+            , RespBulkString "partial-node"
+            ]
+        ]
+    ]
