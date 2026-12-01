@@ -73,17 +73,14 @@ import           Database.Redis.Command                               (ClientSta
 import           Database.Redis.Connector                             (Connector)
 import           Database.Redis.Internal.Multiplexer                  (Multiplexer,
                                                                        MultiplexerStats (..),
-                                                                       ResponseSlot,
-                                                                       SlotPool,
+                                                                       ResponseMailbox,
+                                                                       awaitResponse,
                                                                        createMultiplexerFromConnector,
-                                                                       createSlotPool,
                                                                        destroyMultiplexer,
                                                                        readMultiplexerStats,
-                                                                       submitCommandAsync,
-                                                                       waitSlot)
+                                                                       submitCommandAsync)
 import           Database.Redis.Internal.MultiplexPool                (getMultiplexPoolMuxStats,
-                                                                       submitToNodeAsync,
-                                                                       waitSlotResult)
+                                                                       submitToNodeAsync)
 import           Database.Redis.Resp                                  (RespData (..),
                                                                        parseRespData)
 import           GHC.Clock                                            (getMonotonicTimeNSec)
@@ -293,8 +290,8 @@ data RequestPlan = RequestPlan
   }
 
 data Runtime = Runtime
-  { runtimeSubmitAsync   :: RequestPlan -> IO ResponseSlot
-  , runtimeWait          :: ResponseSlot -> IO RespData
+  { runtimeSubmitAsync   :: RequestPlan -> IO ResponseMailbox
+  , runtimeWait          :: ResponseMailbox -> IO RespData
   , runtimeSnapshotStats :: IO [MultiplexerStats]
   , runtimePrepopulate   :: [(BS.ByteString, BS.ByteString)] -> IO ()
   }
@@ -308,7 +305,7 @@ data WorkerResult = WorkerResult
   }
 
 data PendingSubmission
-  = Submitted !Word64 !RequestPlan !ResponseSlot
+  = Submitted !Word64 !RequestPlan !ResponseMailbox
   | SubmissionFailed
 
 data PressureSampler = PressureSampler
@@ -630,9 +627,8 @@ authenticatedConnector runState connector address = do
   pure connection
 
 data StandaloneState = StandaloneState
-  { standaloneSlotPool :: !SlotPool
-  , standaloneMuxes    :: !(V.Vector Multiplexer)
-  , standaloneCounter  :: !(IORef Int)
+  { standaloneMuxes   :: !(V.Vector Multiplexer)
+  , standaloneCounter :: !(IORef Int)
   }
 
 createStandaloneState
@@ -642,15 +638,13 @@ createStandaloneState
   -> Int
   -> IO StandaloneState
 createStandaloneState connector address muxCount = do
-  slotPool <- createSlotPool 256
   muxCounter <- newIORef 0
   muxes <- bracketOnError
     (mapM (\_ -> createMultiplexerFromConnector connector address) [1 .. max 1 muxCount])
     (mapM_ destroyMultiplexer)
     (pure . V.fromList)
   pure StandaloneState
-    { standaloneSlotPool = slotPool
-    , standaloneMuxes = muxes
+    { standaloneMuxes = muxes
     , standaloneCounter = muxCounter
     }
 
@@ -663,15 +657,15 @@ standaloneRuntime state =
   Runtime
     { runtimeSubmitAsync = \request -> do
         mux <- nextStandaloneMux state
-        submitCommandAsync (standaloneSlotPool state) mux (requestFrame request)
-    , runtimeWait = waitSlot (standaloneSlotPool state)
+        submitCommandAsync mux (requestFrame request)
+    , runtimeWait = awaitResponse
     , runtimeSnapshotStats =
         mapM readMultiplexerStats (V.toList $ standaloneMuxes state)
     , runtimePrepopulate = \pairs ->
         forM_ pairs $ \(key, value) -> do
           mux <- nextStandaloneMux state
-          slot <- submitCommandAsync (standaloneSlotPool state) mux (encodeSetBuilder key value)
-          _ <- waitSlot (standaloneSlotPool state) slot
+          mailbox <- submitCommandAsync mux (encodeSetBuilder key value)
+          _ <- awaitResponse mailbox
           pure ()
     }
 
@@ -695,7 +689,7 @@ clusterRuntime options client =
             fail ("No cluster node found for slot " ++ show slotId)
           Just nodeAddress ->
             submitToNodeAsync (clusterMultiplexPool client) (normalizeNodeAddress nodeAddress) (requestFrame request)
-    , runtimeWait = waitSlotResult (clusterMultiplexPool client)
+    , runtimeWait = awaitResponse
     , runtimeSnapshotStats =
         getMultiplexPoolMuxStats (clusterMultiplexPool client)
     , runtimePrepopulate = \pairs -> do
@@ -713,8 +707,8 @@ clusterRuntime options client =
             Nothing ->
               fail ("No cluster node found for slot " ++ show slotId)
             Just nodeAddress -> do
-              slot <- submitToNodeAsync (clusterMultiplexPool client) (normalizeNodeAddress nodeAddress) (encodeSetBuilder key value)
-              _ <- waitSlotResult (clusterMultiplexPool client) slot
+              mailbox <- submitToNodeAsync (clusterMultiplexPool client) (normalizeNodeAddress nodeAddress) (encodeSetBuilder key value)
+              _ <- awaitResponse mailbox
               pure ()
     }
   where

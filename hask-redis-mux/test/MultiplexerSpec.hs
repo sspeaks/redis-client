@@ -25,7 +25,6 @@ import qualified Data.ByteString.Builder             as Builder
 import qualified Data.ByteString.Lazy                as LBS
 import           Data.IORef                          (IORef, atomicModifyIORef',
                                                       newIORef, readIORef)
-import           Data.List                           (sort)
 import           Database.Redis.Client               (Client (..),
                                                       ConnectionStatus (..))
 import           Database.Redis.Cluster              (NodeAddress (..))
@@ -251,29 +250,48 @@ main = hspec spec
 
 spec :: Spec
 spec = do
-  slotPoolSpec
-  responseSlotSpec
+  mailboxPoolSpec
+  responseMailboxSpec
   admissionBackpressureSpec
   commandQueueBatchingSpec
   multiplexerLifecycleSpec
   isMultiplexerAliveSpec
 
+-- | A multiplexer configuration that differs from the defaults only in its
+-- admission and writer batch limits.
+limitsConfig :: Int -> Int -> MultiplexerConfig
+limitsConfig admission batch = defaultMultiplexerConfig
+  { multiplexerAdmissionLimit = admission
+  , multiplexerWriterBatchLimit = batch
+  }
+
+-- | Create a multiplexer whose response-mailbox pool retains at most @n@.
+createWithRetention
+  :: (Client client)
+  => Int
+  -> client 'Connected
+  -> IO Multiplexer
+createWithRetention retention client =
+  createMultiplexerWithConfig
+    defaultMultiplexerConfig { multiplexerMailboxRetention = retention }
+    client
+    (receive client)
+
+retainedMailboxes :: Multiplexer -> IO Int
+retainedMailboxes mux = muxStatsRetainedMailboxes <$> readMultiplexerStats mux
+
 admissionBackpressureSpec :: Spec
 admissionBackpressureSpec = describe "Admission backpressure" $ do
   it "blocks new submissions at the configured outstanding limit until completion" $ do
-    pool <- createSlotPool 4
     (client, addRecv) <- createMockClient
-    let config = MultiplexerConfig
-          { multiplexerAdmissionLimit = 2
-          , multiplexerWriterBatchLimit = 8
-          }
+    let config = limitsConfig 2 8
     mux <- createMultiplexerWithConfig config client (receive client)
-    first <- submitCommandAsync pool mux (encodeCmd ["PING"])
-    second <- submitCommandAsync pool mux (encodeCmd ["PING"])
+    first <- submitCommandAsync mux (encodeCmd ["PING"])
+    second <- submitCommandAsync mux (encodeCmd ["PING"])
     blockedResult <- newEmptyMVar
     _ <- forkIO $
-      (try (submitCommandAsync pool mux (encodeCmd ["PING"]))
-        :: IO (Either SomeException ResponseSlot))
+      (try (submitCommandAsync mux (encodeCmd ["PING"]))
+        :: IO (Either SomeException ResponseMailbox))
         >>= putMVar blockedResult
 
     blockedWhileFull <- fmap (maybe True (const False)) $
@@ -285,34 +303,57 @@ admissionBackpressureSpec = describe "Admission backpressure" $ do
     muxStatsOutstanding statsWhileBlocked `shouldBe` 2
 
     addRecv (encodeResp (RespSimpleString "OK"))
-    waitSlot pool first `shouldReturn` RespSimpleString "OK"
+    awaitResponse first `shouldReturn` RespSimpleString "OK"
 
     resumed <- timeout 1000000 (takeMVar blockedResult)
     fmap (either (const False) (const True)) resumed `shouldBe` Just True
     case resumed of
       Just (Right third) -> do
         addRecv (encodeResp (RespSimpleString "OK") <> encodeResp (RespSimpleString "OK"))
-        waitSlot pool second `shouldReturn` RespSimpleString "OK"
-        waitSlot pool third `shouldReturn` RespSimpleString "OK"
+        awaitResponse second `shouldReturn` RespSimpleString "OK"
+        awaitResponse third `shouldReturn` RespSimpleString "OK"
       _ -> expectationFailure "expected blocked submitter to resume after completion"
 
     statsAfter <- readMultiplexerStats mux
     muxStatsOutstanding statsAfter `shouldBe` 0
     destroyMultiplexer mux
 
-  it "wakes blocked submitters when destroy closes admission" $ do
-    pool <- createSlotPool 2
-    (client, _) <- createMockClient
-    let config = MultiplexerConfig
-          { multiplexerAdmissionLimit = 1
-          , multiplexerWriterBatchLimit = 8
-          }
+  it "admits a command batch as one request against the outstanding limit" $ do
+    (client, addRecv) <- createMockClient
+    let config = limitsConfig 2 8
     mux <- createMultiplexerWithConfig config client (receive client)
-    first <- submitCommandAsync pool mux (encodeCmd ["PING"])
+    first <- submitCommandAsync mux (encodeCmd ["PING"])
+    batchResult <- newEmptyMVar
+    _ <- forkIO $
+      (try (submitCommandBatch mux [encodeCmd ["ASKING"], encodeCmd ["GET", "key"]])
+        :: IO (Either SomeException [RespData]))
+        >>= putMVar batchResult
+
+    -- One slot of admission is free, but the batch needs two.
+    blockedWhileFull <- fmap (maybe True (const False)) $
+      timeout 50000 (takeMVar batchResult)
+    blockedWhileFull `shouldBe` True
+
+    addRecv (encodeResp (RespSimpleString "OK"))
+    awaitResponse first `shouldReturn` RespSimpleString "OK"
+    addRecv (encodeResp (RespSimpleString "OK") <> encodeResp (RespBulkString "value"))
+    completed <- timeout 1000000 (takeMVar batchResult)
+    fmap (either (const Nothing) Just) completed
+      `shouldBe` Just (Just [RespSimpleString "OK", RespBulkString "value"])
+    statsAfter <- readMultiplexerStats mux
+    muxStatsOutstanding statsAfter `shouldBe` 0
+    muxStatsPeakOutstanding statsAfter `shouldBe` 2
+    destroyMultiplexer mux
+
+  it "wakes blocked submitters when destroy closes admission" $ do
+    (client, _) <- createMockClient
+    let config = limitsConfig 1 8
+    mux <- createMultiplexerWithConfig config client (receive client)
+    first <- submitCommandAsync mux (encodeCmd ["PING"])
     blockedResult <- newEmptyMVar
     _ <- forkIO $
-      (try (submitCommandAsync pool mux (encodeCmd ["PING"]))
-        :: IO (Either SomeException ResponseSlot))
+      (try (submitCommandAsync mux (encodeCmd ["PING"]))
+        :: IO (Either SomeException ResponseMailbox))
         >>= putMVar blockedResult
 
     blockedWhileFull <- fmap (maybe True (const False)) $
@@ -321,30 +362,26 @@ admissionBackpressureSpec = describe "Admission backpressure" $ do
     destroyMultiplexer mux
 
     resumed <- timeout 1000000 (takeMVar blockedResult)
-    fmap isResponseSlotDead resumed `shouldBe` Just True
-    firstResult <- try (waitSlot pool first) :: IO (Either SomeException RespData)
+    fmap isResponseMailboxDead resumed `shouldBe` Just True
+    firstResult <- try (awaitResponse first) :: IO (Either SomeException RespData)
     firstResult `shouldSatisfy` isMultiplexerDead
     statsAfter <- readMultiplexerStats mux
     muxStatsOutstanding statsAfter `shouldBe` 0
 
   it "releases admission after a cancelled waiter's response completes" $ do
-    pool <- createSlotPool 2
     (client, addRecv) <- createMockClient
-    let config = MultiplexerConfig
-          { multiplexerAdmissionLimit = 1
-          , multiplexerWriterBatchLimit = 8
-          }
+    let config = limitsConfig 1 8
     mux <- createMultiplexerWithConfig config client (receive client)
-    first <- submitCommandAsync pool mux (encodeCmd ["PING"])
-    waiter <- async (waitSlot pool first)
+    first <- submitCommandAsync mux (encodeCmd ["PING"])
+    waiter <- async (awaitResponse first)
     threadDelay 10000
     cancel waiter
     _ <- waitCatch waiter
 
     blockedResult <- newEmptyMVar
     _ <- forkIO $
-      (try (submitCommandAsync pool mux (encodeCmd ["PING"]))
-        :: IO (Either SomeException ResponseSlot))
+      (try (submitCommandAsync mux (encodeCmd ["PING"]))
+        :: IO (Either SomeException ResponseMailbox))
         >>= putMVar blockedResult
     blockedWhileCancelled <- fmap (maybe True (const False)) $
       timeout 50000 (takeMVar blockedResult)
@@ -355,7 +392,7 @@ admissionBackpressureSpec = describe "Admission backpressure" $ do
     case resumed of
       Just (Right second) -> do
         addRecv (encodeResp (RespSimpleString "OK"))
-        waitSlot pool second `shouldReturn` RespSimpleString "OK"
+        awaitResponse second `shouldReturn` RespSimpleString "OK"
       _ -> expectationFailure "expected completion to release admission after cancellation"
 
     statsAfter <- readMultiplexerStats mux
@@ -363,18 +400,14 @@ admissionBackpressureSpec = describe "Admission backpressure" $ do
     destroyMultiplexer mux
 
   it "releases admission on parser failure" $ do
-    pool <- createSlotPool 2
     (client, addRecv) <- createMockClient
-    let config = MultiplexerConfig
-          { multiplexerAdmissionLimit = 1
-          , multiplexerWriterBatchLimit = 8
-          }
+    let config = limitsConfig 1 8
     mux <- createMultiplexerWithConfig config client (receive client)
-    first <- submitCommandAsync pool mux (encodeCmd ["PING"])
+    first <- submitCommandAsync mux (encodeCmd ["PING"])
     blockedResult <- newEmptyMVar
     _ <- forkIO $
-      (try (submitCommandAsync pool mux (encodeCmd ["PING"]))
-        :: IO (Either SomeException ResponseSlot))
+      (try (submitCommandAsync mux (encodeCmd ["PING"]))
+        :: IO (Either SomeException ResponseMailbox))
         >>= putMVar blockedResult
 
     blockedWhileFailing <- fmap (maybe True (const False)) $
@@ -383,168 +416,166 @@ admissionBackpressureSpec = describe "Admission backpressure" $ do
     addRecv "+OK\rX"
 
     firstResult <- timeout 1000000
-      (try (waitSlot pool first) :: IO (Either SomeException RespData))
+      (try (awaitResponse first) :: IO (Either SomeException RespData))
     firstResult `shouldSatisfy` isTimedMultiplexerParseFailure
     resumed <- timeout 1000000 (takeMVar blockedResult)
-    fmap isResponseSlotDead resumed `shouldBe` Just True
+    fmap isResponseMailboxDead resumed `shouldBe` Just True
     statsAfter <- readMultiplexerStats mux
     muxStatsOutstanding statsAfter `shouldBe` 0
     destroyMultiplexer mux
 
-slotPoolSpec :: Spec
-slotPoolSpec = describe "SlotPool" $ do
-  it "allocation returns a valid slot" $ do
-    pool <- createSlotPool 64
-    -- acquireSlot is not exported, but submitCommandPooled uses it internally.
-    -- We test via the public API: create multiplexer, submit, verify response.
+mailboxPoolSpec :: Spec
+mailboxPoolSpec = describe "Response mailbox pool" $ do
+  it "is owned by the multiplexer and sized from the default config" $ do
     (client, addRecv) <- createMockClient
     mux <- createMultiplexer client (receive client)
+    stats <- readMultiplexerStats mux
+    multiplexerMailboxRetention defaultMultiplexerConfig `shouldBe` 256
+    muxStatsMailboxRetention stats `shouldBe` 256
+    muxStatsRetainedMailboxes stats `shouldBe` 256
     addRecv (encodeResp (RespSimpleString "OK"))
-    resp <- submitCommandPooled pool mux (encodeCmd ["PING"])
-    resp `shouldBe` RespSimpleString "OK"
+    submitCommand mux (encodeCmd ["PING"]) `shouldReturn` RespSimpleString "OK"
+    retainedMailboxes mux `shouldReturn` 256
     destroyMultiplexer mux
 
-  it "slots are reusable (return-and-reuse)" $ do
-    pool <- createSlotPool 4
+  it "mailboxes are reusable (return-and-reuse)" $ do
     (client, addRecv) <- createMockClient
-    mux <- createMultiplexer client (receive client)
-    -- Submit multiple commands sequentially — slots should be reused from pool
+    mux <- createWithRetention 4 client
+    -- Submit multiple commands sequentially; mailboxes are reused from the pool.
     let n = 20
     mapM_ (\i -> do
       addRecv (encodeResp (RespInteger i))
-      resp <- submitCommandPooled pool mux (encodeCmd ["GET", "key"])
+      resp <- submitCommand mux (encodeCmd ["GET", "key"])
       resp `shouldBe` RespInteger i
       ) [1..n]
+    retainedMailboxes mux `shouldReturn` 4
     destroyMultiplexer mux
 
   it "retains only the originating stripe's configured share after a burst" $
     runOnCapabilityZero $ do
-      pool <- createSlotPool 128
       (client, addRecv) <- createMockClient
-      mux <- createMultiplexer client (receive client)
-      slots <- replicateM 64 $ submitCommandAsync pool mux (encodeCmd ["PING"])
+      mux <- createWithRetention 128 client
+      mailboxes <- replicateM 64 $ submitCommandAsync mux (encodeCmd ["PING"])
       addRecv $ mconcat $ replicate 64 (encodeResp (RespSimpleString "OK"))
-      mapM_ (waitSlot pool) slots
-      slotPoolRetentionCap pool `shouldBe` 128
-      retained <- slotPoolRetainedSlots pool
-      retained `shouldBe` 128
+      mapM_ awaitResponse mailboxes
+      stats <- readMultiplexerStats mux
+      muxStatsMailboxRetention stats `shouldBe` 128
+      muxStatsRetainedMailboxes stats `shouldBe` 128
       destroyMultiplexer mux
 
-  it "striped distribution across cores does not crash" $ do
-    -- Verify that pool creation with various sizes works
-    pool1 <- createSlotPool 1
-    pool2 <- createSlotPool 16
-    pool3 <- createSlotPool 1024
-    -- Use each pool to ensure stripes are functional
-    (client, addRecv) <- createMockClient
-    mux <- createMultiplexer client (receive client)
-    addRecv (encodeResp (RespSimpleString "OK"))
-    _ <- submitCommandPooled pool1 mux (encodeCmd ["PING"])
-    addRecv (encodeResp (RespSimpleString "OK"))
-    _ <- submitCommandPooled pool2 mux (encodeCmd ["PING"])
-    addRecv (encodeResp (RespSimpleString "OK"))
-    _ <- submitCommandPooled pool3 mux (encodeCmd ["PING"])
-    destroyMultiplexer mux
+  it "works with small and large configured retention" $
+    mapM_ (\retention -> do
+      (client, addRecv) <- createMockClient
+      mux <- createWithRetention retention client
+      addRecv (encodeResp (RespSimpleString "OK"))
+      submitCommand mux (encodeCmd ["PING"]) `shouldReturn` RespSimpleString "OK"
+      muxStatsMailboxRetention <$> readMultiplexerStats mux `shouldReturn` retention
+      destroyMultiplexer mux
+      ) [1, 16, 1024]
 
-responseSlotSpec :: Spec
-responseSlotSpec = describe "ResponseSlot" $ do
+responseMailboxSpec :: Spec
+responseMailboxSpec = describe "ResponseMailbox" $ do
   it "write-then-read returns correct value" $ do
-    pool <- createSlotPool 16
     (client, addRecv) <- createMockClient
     mux <- createMultiplexer client (receive client)
-    -- Submit a command; the reader thread writes the response to the slot
+    -- Submit a command; the reader thread writes the response to the mailbox
     addRecv (encodeResp (RespBulkString "hello"))
-    resp <- submitCommandPooled pool mux (encodeCmd ["GET", "key"])
+    resp <- submitCommand mux (encodeCmd ["GET", "key"])
     resp `shouldBe` RespBulkString "hello"
     destroyMultiplexer mux
 
-  it "waitSlot blocks until filled (async submit)" $ do
-    pool <- createSlotPool 16
+  it "awaitResponse blocks until filled (async submit)" $ do
     (client, addRecv) <- createMockClient
     mux <- createMultiplexer client (receive client)
-    -- Submit async — slot should not be filled yet
-    slot <- submitCommandAsync pool mux (encodeCmd ["GET", "key"])
+    -- Submit async; the mailbox is not filled yet
+    mailbox <- submitCommandAsync mux (encodeCmd ["GET", "key"])
     -- Feed response after a short delay
     _ <- forkIO $ do
       threadDelay 50000  -- 50ms delay
       addRecv (encodeResp (RespBulkString "delayed"))
-    resp <- waitSlot pool slot
+    resp <- awaitResponse mailbox
     resp `shouldBe` RespBulkString "delayed"
     destroyMultiplexer mux
 
-  it "reclaims a cancelled async wait only after its submitted response completes" $ do
-    pool <- createSlotPool 1
-    (client, awaitSend, _) <- createBlockingClient
-    mux <- createMultiplexer client (receive client)
-    slot <- submitCommandAsync pool mux (encodeCmd ["GET", "blocked"])
-    awaitSend
-
-    waiter <- async (waitSlot pool slot)
-    threadDelay 10000
-    cancel waiter
-    cancelled <- waitCatch waiter
-    cancelled `shouldSatisfy` isFailure
-
-    -- Teardown supplies the pending response failure.  The reaper installed by
-    -- waitSlot owns the slot until this signal, so it cannot be reused early.
-    destroyMultiplexer mux
-    threadDelay 10000
-
-    (reuseClient, addRecv) <- createMockClient
-    reuseMux <- createMultiplexer reuseClient (receive reuseClient)
-    reuseSlot <- submitCommandAsync pool reuseMux (encodeCmd ["PING"])
-    addRecv (encodeResp (RespSimpleString "OK"))
-    waitSlot pool reuseSlot `shouldReturn` RespSimpleString "OK"
-    destroyMultiplexer reuseMux
-
-  it "returns a cancelled waiter slot once after teardown" $
+  it "reclaims a cancelled async wait only after its submitted response completes" $
     runOnCapabilityZero $ do
-      pool <- createSlotPool 16
+      -- Retention 1 places the only retained mailbox on stripe zero, where
+      -- every acquisition in this test happens.
+      (client, addRecv) <- createMockClient
+      mux <- createWithRetention 1 client
+      first <- submitCommandAsync mux (encodeCmd ["GET", "first"])
+
+      waiter <- async (awaitResponse first)
+      threadDelay 10000
+      cancel waiter
+      cancelled <- waitCatch waiter
+      cancelled `shouldSatisfy` isFailure
+
+      -- The reaper installed by awaitResponse owns the first mailbox until its
+      -- response arrives, so a new submission cannot reuse it early.
+      second <- submitCommandAsync mux (encodeCmd ["GET", "second"])
+      sameResponseMailbox first second `shouldBe` False
+      retainedMailboxes mux `shouldReturn` 0
+
+      addRecv (encodeResp (RespSimpleString "first"))
+      awaitRetainedMailboxes mux 1
+      addRecv (encodeResp (RespSimpleString "second"))
+      awaitResponse second `shouldReturn` RespSimpleString "second"
+
+      third <- submitCommandAsync mux (encodeCmd ["GET", "third"])
+      sameResponseMailbox first third `shouldBe` True
+      -- The reused mailbox carries no stale completion.
+      premature <- timeout 50000 (awaitResponse third)
+      premature `shouldBe` Nothing
+      addRecv (encodeResp (RespSimpleString "third"))
+      awaitRetainedMailboxes mux 1
+      destroyMultiplexer mux
+
+  it "returns a cancelled waiter's mailbox once after teardown" $
+    runOnCapabilityZero $ do
       (client, awaitSend, _) <- createBlockingClient
-      mux <- createMultiplexer client (receive client)
-      slot <- submitCommandAsync pool mux (encodeCmd ["GET", "blocked"])
+      mux <- createWithRetention 16 client
+      mailbox <- submitCommandAsync mux (encodeCmd ["GET", "blocked"])
       awaitSend
-      waiter <- async (waitSlot pool slot)
+      retainedMailboxes mux `shouldReturn` 15
+      waiter <- async (awaitResponse mailbox)
       threadDelay 10000
       cancel waiter
       _ <- waitCatch waiter
       destroyMultiplexer mux
-      awaitRetainedSlots pool 16
-      retained <- slotPoolRetainedSlots pool
-      retained `shouldBe` 16
+      awaitRetainedMailboxes mux 16
 
-  it "reclaims both ASKING pair slots when the first wait fails" $ do
-    pool <- createSlotPool 1
-    (client, awaitSend, _) <- createBlockingClient
+  it "reclaims both batch mailboxes when the first wait fails" $
+    runOnCapabilityZero $ do
+      -- Retention 32 gives stripe zero two mailboxes, so both batch
+      -- mailboxes come from and return to the same stripe.
+      (client, awaitSend, _) <- createBlockingClient
+      mux <- createWithRetention 32 client
+      batch <- async $
+        submitCommandBatch mux [encodeCmd ["ASKING"], encodeCmd ["GET", "blocked"]]
+      awaitSend
+      retainedMailboxes mux `shouldReturn` 30
+      destroyMultiplexer mux
+      failed <- waitCatch batch
+      failed `shouldSatisfy` isMultiplexerDead
+      -- The second mailbox is owned by the batch cleanup after the first
+      -- response failure. It must return once that failure is delivered.
+      awaitRetainedMailboxes mux 32
+
+  it "answers an empty batch without admitting anything" $ do
+    (client, _) <- createMockClient
     mux <- createMultiplexer client (receive client)
-    pair <- async $
-      submitCommandPairPooled pool mux (encodeCmd ["ASKING"]) (encodeCmd ["GET", "blocked"])
-    awaitSend
+    submitCommandBatch mux [] `shouldReturn` []
+    muxStatsPeakOutstanding <$> readMultiplexerStats mux `shouldReturn` 0
     destroyMultiplexer mux
-    failed <- waitCatch pair
-    failed `shouldSatisfy` isMultiplexerDead
-
-    -- The second slot is owned by the pair cleanup after the first response
-    -- failure.  It must become available exactly once after mux teardown.
-    threadDelay 10000
-    (reuseClient, addRecv) <- createMockClient
-    reuseMux <- createMultiplexer reuseClient (receive reuseClient)
-    slots <- replicateM 2 (submitCommandAsync pool reuseMux (encodeCmd ["PING"]))
-    case slots of
-      [firstSlot, secondSlot] -> sameResponseSlot firstSlot secondSlot `shouldBe` False
-      _                       -> expectationFailure "expected exactly two reuse slots"
-    addRecv (encodeResp (RespSimpleString "OK") <> encodeResp (RespSimpleString "OK"))
-    mapM_ (waitSlot pool) slots
-    destroyMultiplexer reuseMux
 
 commandQueueBatchingSpec :: Spec
 commandQueueBatchingSpec = describe "Command queue batching" $ do
   it "tracks queue and in-flight high-water marks during stalled batches" $ do
-    pool <- createSlotPool 64
     (client, awaitSend, _) <- createBlockingClient
     mux <- createMultiplexer client (receive client)
 
-    _ <- replicateM 3 $ submitCommandAsync pool mux (encodeCmd ["PING"])
+    _ <- replicateM 3 $ submitCommandAsync mux (encodeCmd ["PING"])
     awaitSend
     threadDelay 20000
 
@@ -555,7 +586,6 @@ commandQueueBatchingSpec = describe "Command queue batching" $ do
     destroyMultiplexer mux
 
   it "multiple enqueued commands are drained together" $ do
-    pool <- createSlotPool 64
     (client, addRecv) <- createMockClient
     mux <- createMultiplexer client (receive client)
 
@@ -566,7 +596,7 @@ commandQueueBatchingSpec = describe "Command queue batching" $ do
 
     -- Submit commands from separate threads
     mapM_ (\(i, barrier) -> forkIO $ do
-      resp <- submitCommandPooled pool mux (encodeCmd ["GET", LBS.toStrict $ Builder.toLazyByteString $ Builder.intDec i])
+      resp <- submitCommand mux (encodeCmd ["GET", LBS.toStrict $ Builder.toLazyByteString $ Builder.intDec i])
       atomicModifyIORef' results $ \rs -> (rs ++ [resp], ())
       putMVar barrier ()
       ) (zip [1..n] barriers)
@@ -586,52 +616,56 @@ commandQueueBatchingSpec = describe "Command queue batching" $ do
     length rs `shouldBe` n
     destroyMultiplexer mux
 
+  it "keeps a command batch adjacent and in order on the wire" $ do
+    (client, addRecv, readSentBatches) <- createRecordingClient
+    mux <- createMultiplexer client (receive client)
+    addRecv (encodeResp (RespSimpleString "OK") <> encodeResp (RespBulkString "v"))
+    responses <- submitCommandBatch mux [encodeCmd ["ASKING"], encodeCmd ["GET", "k"]]
+    responses `shouldBe` [RespSimpleString "OK", RespBulkString "v"]
+    sent <- BS.concat <$> readSentBatches
+    sent `shouldBe` encodeCmdBytes ["ASKING"] <> encodeCmdBytes ["GET", "k"]
+    destroyMultiplexer mux
+
   it "consumes concatenated response frames from the parser remainder" $ do
-    pool <- createSlotPool 2
     (client, addRecv) <- createMockClient
     mux <- createMultiplexer client (receive client)
-    firstSlot <- submitCommandAsync pool mux (encodeCmd ["PING"])
-    secondSlot <- submitCommandAsync pool mux (encodeCmd ["GET", "key"])
+    firstMailbox <- submitCommandAsync mux (encodeCmd ["PING"])
+    secondMailbox <- submitCommandAsync mux (encodeCmd ["GET", "key"])
 
     addRecv $ encodeResp (RespSimpleString "PONG") <> encodeResp (RespInteger 1)
 
-    first <- timeout 1000000 (waitSlot pool firstSlot)
-    second <- timeout 1000000 (waitSlot pool secondSlot)
+    first <- timeout 1000000 (awaitResponse firstMailbox)
+    second <- timeout 1000000 (awaitResponse secondMailbox)
     first `shouldBe` Just (RespSimpleString "PONG")
     second `shouldBe` Just (RespInteger 1)
     destroyMultiplexer mux
 
   it "fails promptly when a response has a malformed CRLF delimiter" $ do
-    pool <- createSlotPool 1
     (client, addRecv) <- createMockClient
     mux <- createMultiplexer client (receive client)
-    slot <- submitCommandAsync pool mux (encodeCmd ["PING"])
+    mailbox <- submitCommandAsync mux (encodeCmd ["PING"])
 
     addRecv "+OK\rX"
 
     result <- timeout 1000000
-      (try (waitSlot pool slot) :: IO (Either SomeException RespData))
+      (try (awaitResponse mailbox) :: IO (Either SomeException RespData))
     result `shouldSatisfy` isTimedMultiplexerParseFailure
     destroyMultiplexer mux
 
   it "respects the configured writer batch limit" $ do
-    pool <- createSlotPool 8
     (client, addRecv, readSentBatches) <- createRecordingClient
-    let config = MultiplexerConfig
-          { multiplexerAdmissionLimit = 16
-          , multiplexerWriterBatchLimit = 2
-          }
+    let config = limitsConfig 16 2
     mux <- createMultiplexerWithConfig config client (receive client)
-    slots <- replicateM 5 $ submitCommandAsync pool mux (encodeCmd ["PING"])
+    mailboxes <- replicateM 5 $ submitCommandAsync mux (encodeCmd ["PING"])
 
     addRecv $ mconcat $ replicate 5 (encodeResp (RespSimpleString "OK"))
-    mapM_ (waitSlot pool) slots
+    mapM_ awaitResponse mailboxes
 
     sentBatches <- readSentBatches
     let batchSizes = map batchCommandCount sentBatches
     batchSizes `shouldSatisfy`
       (\sizes -> all (<= multiplexerWriterBatchLimit config) sizes)
-    sum batchSizes `shouldBe` length slots
+    sum batchSizes `shouldBe` length mailboxes
     stats <- readMultiplexerStats mux
     muxStatsWriterBatchLimit stats `shouldBe` 2
     destroyMultiplexer mux
@@ -707,13 +741,12 @@ multiplexerLifecycleSpec = describe "Multiplexer lifecycle" $ do
     replicateM_ 3 (destroyMultiplexer mux)
     readIORef closeCount `shouldReturn` 1
 
-  it "submit-after-destroy with pooled also throws MultiplexerDead" $ do
-    pool <- createSlotPool 16
+  it "submit-after-destroy with a batch also throws MultiplexerDead" $ do
     (client, _) <- createMockClient
     mux <- createMultiplexer client (receive client)
     destroyMultiplexer mux
     threadDelay 10000
-    result <- try $ submitCommandPooled pool mux (encodeCmd ["GET", "key"])
+    result <- try $ submitCommandBatch mux [encodeCmd ["ASKING"], encodeCmd ["GET", "key"]]
     case result of
       Left (e :: SomeException) -> show e `shouldContain` "MultiplexerDead"
       Right _ -> expectationFailure "Expected MultiplexerDead exception"
@@ -732,12 +765,11 @@ multiplexerLifecycleSpec = describe "Multiplexer lifecycle" $ do
     result <- timeout 1000000 (takeMVar resultVar)
     result `shouldSatisfy` isTimedMultiplexerDead
 
-  it "a later destroy resumes cancelled teardown across active, pending, and queued slots" $
+  it "a later destroy resumes cancelled teardown across active, pending, and queued mailboxes" $
     runOnCapabilityZero $ do
       -- All acquisition and release workers are pinned to stripe zero. With
-      -- createSlotPool 128 this starts with exactly eight slots, so the eight
-      -- held slots fully characterize the stripe after teardown.
-      pool <- createSlotPool 128
+      -- retention 128 the stripe starts with exactly eight mailboxes, so the
+      -- eight held mailboxes empty it until teardown returns them.
       ( client
         , awaitFirstSend
         , awaitSecondSendGate
@@ -747,25 +779,26 @@ multiplexerLifecycleSpec = describe "Multiplexer lifecycle" $ do
         , releaseClose
         ) <-
         createTeardownClient
-      mux <- createMultiplexer client (receive client)
-      firstSlot <- submitCommandAsync pool mux (encodeCmd ["GET", "reader-owned"])
-      firstResult <- waitForSlotInThread pool firstSlot
+      mux <- createWithRetention 128 client
+      firstMailbox <- submitCommandAsync mux (encodeCmd ["GET", "reader-owned"])
+      firstResult <- awaitResponseInThread firstMailbox
       awaitFirstSend
       awaitReceive
 
-      secondSlot <- submitCommandAsync pool mux (encodeCmd ["GET", "pending"])
-      secondResult <- waitForSlotInThread pool secondSlot
+      secondMailbox <- submitCommandAsync mux (encodeCmd ["GET", "pending"])
+      secondResult <- awaitResponseInThread secondMailbox
       -- This barrier is emitted inside the writer's uninterruptible send gate,
       -- immediately before its deliberately blocked operation.
       awaitSecondSendGate
 
-      queuedSlots <- mapM
-        (\idx -> submitCommandAsync pool mux
+      queuedMailboxes <- mapM
+        (\idx -> submitCommandAsync mux
           (encodeCmd ["GET", LBS.toStrict $ Builder.toLazyByteString $ Builder.intDec idx]))
         [1 :: Int .. 6]
-      let destroyedSlots = firstSlot : secondSlot : queuedSlots
-      allDistinctResponseSlots destroyedSlots `shouldBe` True
-      queuedResults <- mapM (waitForSlotInThread pool) queuedSlots
+      let destroyedMailboxes = firstMailbox : secondMailbox : queuedMailboxes
+      allDistinctResponseMailboxes destroyedMailboxes `shouldBe` True
+      retainedMailboxes mux `shouldReturn` 120
+      queuedResults <- mapM awaitResponseInThread queuedMailboxes
       ownerFinished <- newEmptyMVar
       owner <- forkFinally (destroyMultiplexer mux) (putMVar ownerFinished)
       -- This is a separate barrier: it proves the owner entered destroy's
@@ -786,40 +819,16 @@ multiplexerLifecycleSpec = describe "Multiplexer lifecycle" $ do
       results `shouldSatisfy` \case
         Just completed -> all isMultiplexerDead completed
         Nothing        -> False
-
-      -- Reacquisition and its subsequent releases stay on stripe zero. The
-      -- exact identity set proves teardown returned each of the eight failed
-      -- slots once, rather than borrowing a slot from another stripe.
-      (reuseClient, addReuseResponse) <- createMockClient
-      reuseMux <- createMultiplexer reuseClient (receive reuseClient)
-      reuseSlots <- replicateM 8 newEmptyMVar
-      reuseResults <- replicateM 8 newEmptyMVar
-      mapM_ (\(slotVar, resultVar) -> do
-        _ <- forkOn 0 $ do
-          slot <- submitCommandAsync pool reuseMux (encodeCmd ["PING"])
-          putMVar slotVar slot
-          result <- try (waitSlot pool slot) :: IO (Either SomeException RespData)
-          putMVar resultVar result
-        return ()
-        ) (zip reuseSlots reuseResults)
-      acquired <- mapM takeMVar reuseSlots
-      sameResponseSlotSet destroyedSlots acquired `shouldBe` True
-      addReuseResponse $ mconcat
-        [ encodeResp (RespInteger response)
-        | response <- [1 .. 8]
-        ]
-      reused <- mapM takeMVar reuseResults
-      sort (map okResponseInteger reused) `shouldBe` map Just [1 .. 8]
-      destroyMultiplexer reuseMux
+      -- Each of the eight failed mailboxes went back to stripe zero.
+      awaitRetainedMailboxes mux 128
 
   it "concurrent destroy calls are idempotent and wake the waiter once" $ do
-    pool <- createSlotPool 16
     (client, awaitSend, _) <- createBlockingClient
-    mux <- createMultiplexer client (receive client)
+    mux <- createWithRetention 16 client
     resultVar <- newEmptyMVar
 
     _ <- forkIO $ do
-      result <- try $ submitCommandPooled pool mux (encodeCmd ["GET", "blocked"])
+      result <- try $ submitCommand mux (encodeCmd ["GET", "blocked"])
       putMVar resultVar result
 
     awaitSend
@@ -835,67 +844,17 @@ multiplexerLifecycleSpec = describe "Multiplexer lifecycle" $ do
     result `shouldSatisfy` isTimedMultiplexerDead
 
     replicateM_ 3 (destroyMultiplexer mux)
-
-    -- Reusing the same pool concurrently would hang if teardown had returned
-    -- the same ResponseSlot more than once.
-    (reuseClient, addRecv) <- createMockClient
-    reuseMux <- createMultiplexer reuseClient (receive reuseClient)
-    reuseResults <- replicateM 2 newEmptyMVar
-    mapM_ (\reuseResultVar -> do
-      _ <- forkIO $ do
-        reuseResult <- try (submitCommandPooled pool reuseMux (encodeCmd ["PING"]))
-          :: IO (Either SomeException RespData)
-        putMVar reuseResultVar reuseResult
-      return ()
-      ) reuseResults
-    threadDelay 10000
-    addRecv $ encodeResp (RespSimpleString "OK") <> encodeResp (RespSimpleString "OK")
-    reused <- timeout 1000000 $ mapM takeMVar reuseResults
-    reused `shouldSatisfy` \case
-      Just completed -> all isOkResponse completed
-      Nothing        -> False
-    destroyMultiplexer reuseMux
-
-  it "returns the destroyed pooled slot exactly once for deterministic reuse" $
-    runOnCapabilityZero $ do
-      pool <- createSlotPool 1
-      (client, awaitSend, _) <- createBlockingClient
-      mux <- createMultiplexer client (receive client)
-      destroyedSlot <- submitCommandAsync pool mux (encodeCmd ["GET", "blocked"])
-
-      awaitSend
-      destroyMultiplexer mux
-      destroyedResult <- try (waitSlot pool destroyedSlot)
-        :: IO (Either SomeException RespData)
-      destroyedResult `shouldSatisfy` isMultiplexerDead
-
-      (reuseClient, addRecv) <- createMockClient
-      reuseMux <- createMultiplexer reuseClient (receive reuseClient)
-      reusedSlot <- submitCommandAsync pool reuseMux (encodeCmd ["PING"])
-      sameResponseSlot destroyedSlot reusedSlot `shouldBe` True
-
-      premature <- timeout 50000 (waitSlot pool reusedSlot)
-      premature `shouldBe` Nothing
-      addRecv $ encodeResp (RespSimpleString "OK")
-      -- Cancellation transfers ownership of reusedSlot to waitSlot's reaper;
-      -- submit a fresh command after it drains instead of waiting twice.
-      threadDelay 10000
-      recoveredSlot <- submitCommandAsync pool reuseMux (encodeCmd ["PING"])
-      addRecv $ encodeResp (RespSimpleString "OK")
-      completed <- timeout 1000000 (waitSlot pool recoveredSlot)
-      completed `shouldBe` Just (RespSimpleString "OK")
-      destroyMultiplexer reuseMux
+    awaitRetainedMailboxes mux 16
 
   it "worker failure racing destroy completes every waiter across 50 repetitions" $
     replicateM_ 50 $ do
-      pool <- createSlotPool 16
       (client, awaitSend, reply) <- createBlockingClient
-      mux <- createMultiplexer client (receive client)
+      mux <- createWithRetention 16 client
       resultVars <- replicateM 4 newEmptyMVar
 
       mapM_ (\resultVar -> do
         _ <- forkIO $ do
-          result <- try $ submitCommandPooled pool mux (encodeCmd ["GET", "race"])
+          result <- try $ submitCommand mux (encodeCmd ["GET", "race"])
           putMVar resultVar result
         return ()
         ) resultVars
@@ -965,14 +924,13 @@ isMultiplexerAliveSpec = describe "isMultiplexerAlive" $ do
     alive <- isMultiplexerAlive mux
     alive `shouldBe` False
 
-waitForSlotInThread
-  :: SlotPool
-  -> ResponseSlot
+awaitResponseInThread
+  :: ResponseMailbox
   -> IO (MVar (Either SomeException RespData))
-waitForSlotInThread pool slot = do
+awaitResponseInThread mailbox = do
   resultVar <- newEmptyMVar
   _ <- forkOn 0 $ do
-    result <- try $ waitSlot pool slot
+    result <- try $ awaitResponse mailbox
     putMVar resultVar result
   return resultVar
 
@@ -984,16 +942,20 @@ runOnCapabilityZero action = do
     putMVar resultVar result
   outcome <- timeout 3000000 (takeMVar resultVar)
   case outcome of
-    Nothing         -> expectationFailure "pinned slot reuse test timed out"
+    Nothing         -> expectationFailure "pinned mailbox reuse test timed out"
     Just (Left err) -> throwIO (err :: SomeException)
     Just (Right ()) -> return ()
 
-awaitRetainedSlots :: SlotPool -> Int -> IO ()
-awaitRetainedSlots pool expected = do
-  retained <- slotPoolRetainedSlots pool
-  if retained == expected
-    then return ()
-    else threadDelay 1000 >> awaitRetainedSlots pool expected
+awaitRetainedMailboxes :: Multiplexer -> Int -> IO ()
+awaitRetainedMailboxes mux expected = do
+  settled <- timeout 1000000 wait
+  settled `shouldBe` Just ()
+  where
+    wait = do
+      retained <- retainedMailboxes mux
+      if retained == expected
+        then return ()
+        else threadDelay 1000 >> wait
 
 isTimedMultiplexerDead
   :: Maybe (Either SomeException RespData)
@@ -1012,14 +974,14 @@ isFailure :: Either SomeException a -> Bool
 isFailure (Left _)  = True
 isFailure (Right _) = False
 
-isResponseSlotDead :: Either SomeException ResponseSlot -> Bool
-isResponseSlotDead (Left e) =
+isResponseMailboxDead :: Either SomeException ResponseMailbox -> Bool
+isResponseMailboxDead (Left e) =
   case fromException e of
     Just (MultiplexerDead _) -> True
     _                        -> False
-isResponseSlotDead (Right _) = False
+isResponseMailboxDead (Right _) = False
 
-isMultiplexerDead :: Either SomeException RespData -> Bool
+isMultiplexerDead :: Either SomeException a -> Bool
 isMultiplexerDead (Left e) =
   case fromException e of
     Just (MultiplexerDead _) -> True
@@ -1035,21 +997,13 @@ isMultiplexerFailure (Left e) =
     Nothing                          -> False
 isMultiplexerFailure (Right _) = False
 
-allDistinctResponseSlots :: [ResponseSlot] -> Bool
-allDistinctResponseSlots slots =
+allDistinctResponseMailboxes :: [ResponseMailbox] -> Bool
+allDistinctResponseMailboxes mailboxes =
   and
-    [ not (sameResponseSlot left right)
-    | (index, left) <- zip [0 :: Int ..] slots
-    , right <- drop (index + 1) slots
+    [ not (sameResponseMailbox left right)
+    | (index, left) <- zip [0 :: Int ..] mailboxes
+    , right <- drop (index + 1) mailboxes
     ]
-
-sameResponseSlotSet :: [ResponseSlot] -> [ResponseSlot] -> Bool
-sameResponseSlotSet left right =
-  length left == length right
-    && allDistinctResponseSlots left
-    && allDistinctResponseSlots right
-    && all (\slot -> any (sameResponseSlot slot) right) left
-    && all (\slot -> any (sameResponseSlot slot) left) right
 
 isTimedMultiplexerParseFailure
   :: Maybe (Either SomeException RespData)
@@ -1060,13 +1014,8 @@ isTimedMultiplexerParseFailure (Just (Left e)) =
     _                              -> False
 isTimedMultiplexerParseFailure _ = False
 
-isOkResponse :: Either SomeException RespData -> Bool
-isOkResponse (Right (RespSimpleString "OK")) = True
-isOkResponse _                               = False
-
-okResponseInteger :: Either SomeException RespData -> Maybe Integer
-okResponseInteger (Right (RespInteger value)) = Just value
-okResponseInteger _                           = Nothing
+encodeCmdBytes :: [ByteString] -> ByteString
+encodeCmdBytes = LBS.toStrict . Builder.toLazyByteString . encodeCmd
 
 batchCommandCount :: ByteString -> Int
 batchCommandCount = BS.count 42

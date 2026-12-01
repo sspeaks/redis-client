@@ -1,6 +1,7 @@
 {-# LANGUAGE DataKinds  #-}
 {-# LANGUAGE GADTs      #-}
 {-# LANGUAGE LambdaCase #-}
+{-# LANGUAGE RankNTypes #-}
 
 -- | Multiplexed command pipelining over a single Redis connection.
 --
@@ -9,6 +10,11 @@
 -- to callers). Multiple threads submit commands concurrently via
 -- 'submitCommand'; the FIFO ordering guarantee of Redis pipelining ensures
 -- correct response demultiplexing without message IDs.
+--
+-- Each submitted command gets a 'ResponseMailbox': the place the reader thread
+-- delivers that command's response. The multiplexer owns a pool of reusable
+-- mailboxes sized by 'multiplexerMailboxRetention'; callers never create or
+-- pass one. (A response mailbox is unrelated to a cluster hash slot.)
 --
 -- @
 -- mux <- createMultiplexer conn recv
@@ -22,24 +28,18 @@ module Database.Redis.Internal.Multiplexer
   , MultiplexerConfig (..)
   , MultiplexerStats (..)
   , MultiplexerException (..)
-  , SlotPool
-  , ResponseSlot
+  , ResponseMailbox
   , defaultMultiplexerConfig
-  , createSlotPool
   , createMultiplexer
   , createMultiplexerWithConfig
   , createMultiplexerFromConnector
   , createMultiplexerFromConnectorWithHandoffHook
   , readMultiplexerStats
   , submitCommand
-  , submitCommandPooled
-  , submitCommandPairPooled
+  , submitCommandBatch
   , submitCommandAsync
-  , waitSlot
-  , sameResponseSlot
-  , slotPoolRetainedSlots
-  , slotPoolRetentionCap
-  , getMultiplexerStats
+  , awaitResponse
+  , sameResponseMailbox
   , destroyMultiplexer
   , isMultiplexerAlive
   ) where
@@ -55,7 +55,7 @@ import           Control.Exception             (Exception (..), SomeException,
                                                 onException, throwIO,
                                                 toException, try,
                                                 uninterruptibleMask_)
-import           Control.Monad                 (forM_, void, when)
+import           Control.Monad                 (forM_, unless, void, when)
 import           Data.ByteString               (ByteString)
 import qualified Data.ByteString               as BS
 import qualified Data.ByteString.Builder       as Builder
@@ -107,12 +107,19 @@ instance RedisFailure MultiplexerException where
 
 data MultiplexerConfig = MultiplexerConfig
   { multiplexerAdmissionLimit   :: !Int
+    -- ^ Most commands outstanding at once, queued plus in flight.
   , multiplexerWriterBatchLimit :: !Int
+    -- ^ Most commands the writer sends in one batch.
+  , multiplexerMailboxRetention :: !Int
+    -- ^ Most idle response mailboxes the multiplexer keeps for reuse.
   }
 
 data MultiplexerStats = MultiplexerStats
   { muxStatsAdmissionLimit     :: !Int
   , muxStatsWriterBatchLimit   :: !Int
+  , muxStatsMailboxRetention   :: !Int
+  , muxStatsRetainedMailboxes  :: !Int
+    -- ^ Idle response mailboxes currently kept for reuse.
   , muxStatsOutstanding        :: !Int
   , muxStatsPeakOutstanding    :: !Int
   , statsCurrentQueuedCommands :: !Int
@@ -122,109 +129,101 @@ data MultiplexerStats = MultiplexerStats
   }
   deriving (Eq, Show)
 
--- | Production defaults: bound outstanding commands to 4,096 and each writer
--- drain to 512 commands.
+-- | Production defaults (ADR-0001): bound outstanding commands to 4,096, each
+-- writer drain to 512 commands, and idle response mailboxes to 256.
 defaultMultiplexerConfig :: MultiplexerConfig
 defaultMultiplexerConfig = MultiplexerConfig
   { multiplexerAdmissionLimit = 4096
   , multiplexerWriterBatchLimit = 512
+  , multiplexerMailboxRetention = 256
   }
 
--- | Response slot: an IORef for the result and an MVar for signaling.
+-- | Response mailbox: where the reader delivers one command's response.
 -- The reader writes the result to the IORef, then signals the MVar.
 -- The caller waits on the MVar, then reads the IORef.
 -- This avoids the heavier MVar write+wakeup pattern for the result itself.
-data ResponseSlot = ResponseSlot
-  { slotResult :: !(IORef (Maybe (Either SomeException RespData)))
-  , slotSignal :: !(MVar ())
-  , slotStripe :: !Int
-  }
-  deriving Eq
-
--- | Test and diagnostics identity for a pooled response slot.
-sameResponseSlot :: ResponseSlot -> ResponseSlot -> Bool
-sameResponseSlot left right = slotSignal left == slotSignal right
-
--- | Striped pool of pre-allocated ResponseSlots.
--- Uses multiple IORef-based stacks indexed by capability (core) to reduce
--- CAS contention between threads on different cores.
-data SlotPool = SlotPool
-  { spStripes      :: !(V.Vector (IORef [ResponseSlot]))
-  , spStripeCaps   :: !(V.Vector Int)
-  , spNumStripes   :: !Int
-  , spRetentionCap :: !Int
+-- A mailbox records the pool stripe it returns to, so releasing it needs no
+-- pool argument.
+data ResponseMailbox = ResponseMailbox
+  { mailboxResult    :: !(IORef (Maybe (Either SomeException RespData)))
+  , mailboxSignal    :: !(MVar ())
+  , mailboxStripe    :: !(IORef [ResponseMailbox])
+  , mailboxStripeCap :: !Int
   }
 
--- | Create a striped pool retaining at most @n@ slots across all stripes.
-createSlotPool :: Int -> IO SlotPool
-createSlotPool n = do
+instance Eq ResponseMailbox where
+  left == right = mailboxSignal left == mailboxSignal right
+
+-- | Test and diagnostics identity for a pooled response mailbox.
+sameResponseMailbox :: ResponseMailbox -> ResponseMailbox -> Bool
+sameResponseMailbox = (==)
+
+-- | Striped pool of pre-allocated response mailboxes, owned by one
+-- multiplexer. Uses multiple IORef-based stacks indexed by capability (core)
+-- to reduce CAS contention between threads on different cores.
+data MailboxPool = MailboxPool
+  { mpStripes    :: !(V.Vector (IORef [ResponseMailbox]))
+  , mpStripeCaps :: !(V.Vector Int)
+  , mpNumStripes :: !Int
+  }
+
+-- | Create a striped pool retaining at most @n@ mailboxes across all stripes.
+newMailboxPool :: Int -> IO MailboxPool
+newMailboxPool n = do
   let numStripes = 16
       retentionCap = max 1 n
-      (perStripe, extraSlots) = retentionCap `divMod` numStripes
+      (perStripe, extraMailboxes) = retentionCap `divMod` numStripes
       stripeCaps = V.generate numStripes $ \index ->
-        perStripe + if index < extraSlots then 1 else 0
-  stripes <- V.imapM (\index stripeCap -> do
-    slots <- mapM (\_ -> do
-      r <- newIORef Nothing
-      s <- newEmptyMVar
-      return $ ResponseSlot r s index
-      ) [1..stripeCap]
-    newIORef slots
-    ) stripeCaps
-  return $ SlotPool stripes stripeCaps numStripes retentionCap
+        perStripe + if index < extraMailboxes then 1 else 0
+  stripes <- V.mapM (const $ newIORef []) stripeCaps
+  V.forM_ (V.zip stripes stripeCaps) $ \(stripe, stripeCap) -> do
+    mailboxes <- mapM (const $ newMailbox stripe stripeCap) [1..stripeCap]
+    writeIORef stripe mailboxes
+  return $ MailboxPool stripes stripeCaps numStripes
 
--- | Pick a stripe based on the current thread's capability.
-getStripe :: SlotPool -> IO (Int, IORef [ResponseSlot])
-getStripe sp = do
+newMailbox :: IORef [ResponseMailbox] -> Int -> IO ResponseMailbox
+newMailbox stripe stripeCap = do
+  r <- newIORef Nothing
+  s <- newEmptyMVar
+  return $ ResponseMailbox r s stripe stripeCap
+{-# INLINE newMailbox #-}
+
+-- | Acquire a mailbox from the current capability's stripe, or allocate a
+-- fresh one homed on that stripe if it is empty. Resets the result to Nothing.
+acquireMailbox :: MailboxPool -> IO ResponseMailbox
+acquireMailbox pool = do
   tid <- myThreadId
   (cap, _) <- GHC.threadCapability tid
-  let !idx = cap `mod` spNumStripes sp
-  return $! (idx, spStripes sp V.! idx)
-{-# INLINE getStripe #-}
-
--- | Acquire a ResponseSlot from the pool, or allocate a fresh one if empty.
--- Resets the slot's IORef to Nothing before returning.
-acquireSlot :: SlotPool -> IO ResponseSlot
-acquireSlot sp = do
-  (stripe, ref) <- getStripe sp
-  mSlot <- atomicModifyIORef' ref $ \case
+  let !index = cap `mod` mpNumStripes pool
+      stripe = mpStripes pool V.! index
+  mMailbox <- atomicModifyIORef' stripe $ \case
     []     -> ([], Nothing)
     (x:xs) -> (xs, Just x)
-  case mSlot of
-    Just slot -> do
-      writeIORef (slotResult slot) Nothing
-      return slot
-    Nothing -> do
-      r <- newIORef Nothing
-      s <- newEmptyMVar
-      return $ ResponseSlot r s stripe
-{-# INLINE acquireSlot #-}
+  case mMailbox of
+    Just mailbox -> do
+      writeIORef (mailboxResult mailbox) Nothing
+      return mailbox
+    Nothing -> newMailbox stripe (mpStripeCaps pool V.! index)
+{-# INLINE acquireMailbox #-}
 
--- | Return a ResponseSlot to the pool for reuse.
-releaseSlot :: SlotPool -> ResponseSlot -> IO ()
-releaseSlot sp slot =
-  let stripe = slotStripe slot
-      ref = spStripes sp V.! stripe
-      cap = spStripeCaps sp V.! stripe
-  in atomicModifyIORef' ref $ \slots ->
-       if length slots < cap
-         then (slot : slots, ())
-         else (slots, ())
-{-# INLINE releaseSlot #-}
+-- | Return a mailbox to its home stripe for reuse, unless the stripe is full.
+releaseMailbox :: ResponseMailbox -> IO ()
+releaseMailbox mailbox =
+  atomicModifyIORef' (mailboxStripe mailbox) $ \mailboxes ->
+    if length mailboxes < mailboxStripeCap mailbox
+      then (mailbox : mailboxes, ())
+      else (mailboxes, ())
+{-# INLINE releaseMailbox #-}
 
--- | Number of idle slots currently retained for reuse.
-slotPoolRetainedSlots :: SlotPool -> IO Int
-slotPoolRetainedSlots sp =
-  sum <$> mapM (fmap length . readIORef) (V.toList $ spStripes sp)
+-- | Number of idle mailboxes currently retained for reuse.
+retainedMailboxCount :: MailboxPool -> IO Int
+retainedMailboxCount pool =
+  sum <$> mapM (fmap length . readIORef) (V.toList $ mpStripes pool)
 
--- | Configured maximum number of idle slots retained across all stripes.
-slotPoolRetentionCap :: SlotPool -> Int
-slotPoolRetentionCap = spRetentionCap
-
--- | A command waiting to be sent, paired with a response slot.
+-- | A command waiting to be sent, paired with a response mailbox.
 data PendingCommand = PendingCommand
   { pcBuilder :: !Builder.Builder
-  , pcSlot    :: !ResponseSlot
+  , pcMailbox :: !ResponseMailbox
   }
 
 data AdmissionControl = AdmissionControl
@@ -367,7 +366,7 @@ removeAdmissionWaiter waiter = go Seq.empty
 sameAdmissionWaiter :: AdmissionWaiter -> AdmissionWaiter -> Bool
 sameAdmissionWaiter left right = awSignal left == awSignal right
 
--- | SPSC queue for pending response slots.
+-- | SPSC queue for pending response mailboxes.
 -- Writer is sole producer, reader is sole consumer.
 -- Uses IORef + MVar signaling instead of STM TQueue.
 data PendingQueue = PendingQueue
@@ -377,9 +376,9 @@ data PendingQueue = PendingQueue
   }
 
 data PendingQueueState = PendingQueueState
-  { pqsQueued      :: !(Seq ResponseSlot)
+  { pqsQueued      :: !(Seq ResponseMailbox)
   , pqsQueuedCount :: !Int
-  , pqsActive      :: !(Seq ResponseSlot)
+  , pqsActive      :: !(Seq ResponseMailbox)
   , pqsActiveCount :: !Int
   }
 
@@ -390,15 +389,15 @@ newPendingQueue = do
   signal <- newEmptyMVar
   return $ PendingQueue state highWater signal
 
--- | Enqueue a Seq of response slots directly (avoids Seq.fromList conversion).
-pendingEnqueueSeq :: PendingQueue -> Seq ResponseSlot -> IO ()
-pendingEnqueueSeq pq newSlots = do
-  let queuedCount = Seq.length newSlots
+-- | Enqueue a Seq of response mailboxes directly (avoids Seq.fromList conversion).
+pendingEnqueueSeq :: PendingQueue -> Seq ResponseMailbox -> IO ()
+pendingEnqueueSeq pq newMailboxes = do
+  let queuedCount = Seq.length newMailboxes
   current <- atomicModifyIORef' (pqState pq) $ \state ->
     let updatedQueued = pqsQueuedCount state + queuedCount
         currentTotal = updatedQueued + pqsActiveCount state
     in ( state
-           { pqsQueued = pqsQueued state <> newSlots
+           { pqsQueued = pqsQueued state <> newMailboxes
            , pqsQueuedCount = updatedQueued
            }
        , currentTotal
@@ -407,32 +406,32 @@ pendingEnqueueSeq pq newSlots = do
   void $ tryPutMVar (pqSignal pq) ()
 {-# INLINE pendingEnqueueSeq #-}
 
--- | Dequeue one response slot (reader thread only — single consumer).
+-- | Dequeue one response mailbox (reader thread only — single consumer).
 -- Blocks if empty.
-pendingDequeue :: PendingQueue -> IO ResponseSlot
+pendingDequeue :: PendingQueue -> IO ResponseMailbox
 pendingDequeue pq = do
-  mSlot <- atomicModifyIORef' (pqState pq) $ \state ->
+  mMailbox <- atomicModifyIORef' (pqState pq) $ \state ->
     case Seq.viewl (pqsQueued state) of
       Seq.EmptyL -> (state, Nothing)
-      slot Seq.:< rest ->
+      mailbox Seq.:< rest ->
         ( state
             { pqsQueued = rest
             , pqsQueuedCount = pqsQueuedCount state - 1
-            , pqsActive = pqsActive state Seq.|> slot
+            , pqsActive = pqsActive state Seq.|> mailbox
             , pqsActiveCount = pqsActiveCount state + 1
             }
-        , Just slot
+        , Just mailbox
         )
-  case mSlot of
-    Just slot -> return slot
+  case mMailbox of
+    Just mailbox -> return mailbox
     Nothing -> do
       takeMVar (pqSignal pq)
       pendingDequeue pq
 {-# INLINE pendingDequeue #-}
 
--- | Non-blocking dequeue of up to N response slots.
+-- | Non-blocking dequeue of up to N response mailboxes.
 -- Returns empty Seq if none available.
-pendingDequeueUpTo :: PendingQueue -> Int -> IO (Seq ResponseSlot)
+pendingDequeueUpTo :: PendingQueue -> Int -> IO (Seq ResponseMailbox)
 pendingDequeueUpTo pq n = do
   atomicModifyIORef' (pqState pq) $ \state ->
     let (taken, rest) = Seq.splitAt n (pqsQueued state)
@@ -447,7 +446,7 @@ pendingDequeueUpTo pq n = do
        )
 {-# INLINE pendingDequeueUpTo #-}
 
--- | Remove the oldest reader-owned slot after it has been completed.
+-- | Remove the oldest reader-owned mailbox after it has been completed.
 pendingCompleteOne :: PendingQueue -> IO ()
 pendingCompleteOne pq =
   atomicModifyIORef' (pqState pq) $ \state ->
@@ -462,13 +461,13 @@ pendingCompleteOne pq =
         )
 {-# INLINE pendingCompleteOne #-}
 
--- | Drain all queued and reader-owned slots (for error propagation).
-pendingDrainAll :: PendingQueue -> IO [ResponseSlot]
+-- | Drain all queued and reader-owned mailboxes (for error propagation).
+pendingDrainAll :: PendingQueue -> IO [ResponseMailbox]
 pendingDrainAll pq = do
-  slots <- atomicModifyIORef' (pqState pq) $ \state ->
-    let allSlots = pqsActive state <> pqsQueued state
-    in (PendingQueueState Seq.empty 0 Seq.empty 0, allSlots)
-  return $ foldr (:) [] slots
+  mailboxes <- atomicModifyIORef' (pqState pq) $ \state ->
+    let allMailboxes = pqsActive state <> pqsQueued state
+    in (PendingQueueState Seq.empty 0 Seq.empty 0, allMailboxes)
+  return $ foldr (:) [] mailboxes
 
 updateHighWater :: IORef Int -> Int -> IO ()
 updateHighWater highWater current =
@@ -500,16 +499,17 @@ newCommandQueue = do
   signal <- newEmptyMVar
   return $ CommandQueue state highWater signal
 
--- | Enqueue a command (caller thread — multi-producer safe).
--- Returns 'False' once teardown has closed admission.
-commandEnqueue :: CommandQueue -> PendingCommand -> IO Bool
-commandEnqueue cq pc = do
+-- | Enqueue @count@ commands, given in submission order, in a single CAS so
+-- no other command can be interleaved between them (caller thread —
+-- multi-producer safe). Returns 'False' once teardown has closed admission.
+commandEnqueue :: CommandQueue -> Int -> [PendingCommand] -> IO Bool
+commandEnqueue cq count pcs = do
   accepted <- atomicModifyIORef' (cqState cq) $ \state ->
     if cqsOpen state
       then
-        let queuedCount = cqsQueuedCount state + 1
+        let queuedCount = cqsQueuedCount state + count
         in ( state
-               { cqsQueued = pc : cqsQueued state
+               { cqsQueued = prependReversed pcs (cqsQueued state)
                , cqsQueuedCount = queuedCount
                }
            , Just (queuedCount + cqsActiveCount state)
@@ -523,30 +523,11 @@ commandEnqueue cq pc = do
     Nothing -> return False
 {-# INLINE commandEnqueue #-}
 
--- | Enqueue two commands atomically (caller thread — multi-producer safe).
--- Both commands are added in a single CAS so no other command can be
--- interleaved between them. The first command will appear before the second
--- in the pipeline.
-commandEnqueuePair :: CommandQueue -> PendingCommand -> PendingCommand -> IO Bool
-commandEnqueuePair cq pc1 pc2 = do
-  accepted <- atomicModifyIORef' (cqState cq) $ \state ->
-    if cqsOpen state
-      then
-        let queuedCount = cqsQueuedCount state + 2
-        in ( state
-               { cqsQueued = pc2 : pc1 : cqsQueued state
-               , cqsQueuedCount = queuedCount
-               }
-           , Just (queuedCount + cqsActiveCount state)
-           )
-      else (state, Nothing)
-  case accepted of
-    Just queuedTotal -> do
-      updateHighWater (cqHighWater cq) queuedTotal
-      void $ tryPutMVar (cqSignal cq) ()
-      return True
-    Nothing -> return False
-{-# INLINE commandEnqueuePair #-}
+-- | Push commands, given oldest first, onto the newest-first queue.
+prependReversed :: [PendingCommand] -> [PendingCommand] -> [PendingCommand]
+prependReversed [pc] queued = pc : queued
+prependReversed pcs queued  = foldl' (flip (:)) queued pcs
+{-# INLINE prependReversed #-}
 
 -- | Drain up to the configured writer batch size (writer thread only).
 -- Blocks if empty. Stale wakeups are retried while admission remains open;
@@ -636,6 +617,7 @@ commandDrainAll cq =
 -- | A multiplexer wrapping a single Redis connection.
 data Multiplexer = Multiplexer
   { muxConfig       :: !MultiplexerConfig
+  , muxMailboxes    :: !MailboxPool
   , muxAdmission    :: !AdmissionControl
   , muxCommandQueue :: !CommandQueue
   , muxPendingQueue :: !PendingQueue
@@ -706,6 +688,7 @@ createMultiplexerWithConfig config conn recv = mask_ $ do
     `onException` (closeTransport transport `catch` \(_ :: SomeException) -> return ())
   where
     build transport = do
+      mailboxes    <- newMailboxPool (multiplexerMailboxRetention config)
       admission    <- newAdmissionControl (multiplexerAdmissionLimit config)
       cmdQueue     <- newCommandQueue
       pendingQueue <- newPendingQueue
@@ -735,7 +718,7 @@ createMultiplexerWithConfig config conn recv = mask_ $ do
           readMVar readerDone
 
       return $ Multiplexer
-        config admission cmdQueue pendingQueue writerId readerId writerDone readerDone
+        config mailboxes admission cmdQueue pendingQueue writerId readerId writerDone readerDone
         alive lifecycle destroyLock transport
 
 -- | Acquire a connected transport and transfer it to a multiplexer without an
@@ -771,10 +754,13 @@ readMultiplexerStats mux = do
   pendingState <- readIORef (pqState $ muxPendingQueue mux)
   queueHighWater <- readIORef (cqHighWater $ muxCommandQueue mux)
   inFlightHighWater <- readIORef (pqHighWater $ muxPendingQueue mux)
+  retained <- retainedMailboxCount (muxMailboxes mux)
   return $
     MultiplexerStats
       { muxStatsAdmissionLimit = multiplexerAdmissionLimit (muxConfig mux)
       , muxStatsWriterBatchLimit = multiplexerWriterBatchLimit (muxConfig mux)
+      , muxStatsMailboxRetention = multiplexerMailboxRetention (muxConfig mux)
+      , muxStatsRetainedMailboxes = retained
       , muxStatsOutstanding =
           outstanding
       , muxStatsPeakOutstanding =
@@ -792,133 +778,114 @@ readMultiplexerStats mux = do
 multiplexerDestroyed :: SomeException
 multiplexerDestroyed = toException $ MultiplexerDead "Multiplexer destroyed"
 
-admitCommands :: Multiplexer -> Int -> IO Bool
-admitCommands mux commandCount =
-  admissionAcquire (muxAdmission mux) commandCount
-
 releaseAdmission :: Multiplexer -> Int -> IO ()
 releaseAdmission mux = admissionRelease (muxAdmission mux)
 
--- | Submit a pre-encoded RESP command as a Builder and block until the response arrives.
+-- | Admit, acquire mailboxes for, and atomically enqueue a non-empty list of
+-- commands. Every submit path goes through here. Must run masked; @restore@
+-- unmasks only the wait for admission. On failure all admission and
+-- mailboxes are given back before the exception propagates. Returns the
+-- mailboxes in submission order.
+enqueueCommands
+  :: (forall a. IO a -> IO a)
+  -> Multiplexer
+  -> Int
+  -> [Builder.Builder]
+  -> IO [ResponseMailbox]
+enqueueCommands restore mux commandCount builders = do
+  admitted <- restore $ admissionAcquire (muxAdmission mux) commandCount
+  unless admitted $ throwIO multiplexerDestroyed
+  (pending, mailboxes) <- pairWithMailboxes (muxMailboxes mux) builders
+    `onException` releaseAdmission mux commandCount
+  let giveBack = do
+        mapM_ releaseMailbox mailboxes
+        releaseAdmission mux commandCount
+  accepted <- commandEnqueue (muxCommandQueue mux) commandCount pending
+    `onException` giveBack
+  unless accepted $ do
+    giveBack
+    throwIO multiplexerDestroyed
+  return mailboxes
+{-# INLINE enqueueCommands #-}
+
+-- | Give each command a mailbox, returning those already acquired if one
+-- acquisition fails. The single-command case skips the list bookkeeping.
+pairWithMailboxes
+  :: MailboxPool
+  -> [Builder.Builder]
+  -> IO ([PendingCommand], [ResponseMailbox])
+pairWithMailboxes pool [builder] = do
+  mailbox <- acquireMailbox pool
+  return ([PendingCommand builder mailbox], [mailbox])
+pairWithMailboxes pool builders = go [] builders
+  where
+    go acquired [] =
+      let pending = reverse acquired
+      in return (pending, map pcMailbox pending)
+    go acquired (builder : rest) = do
+      mailbox <- acquireMailbox pool
+        `onException` mapM_ (releaseMailbox . pcMailbox) acquired
+      go (PendingCommand builder mailbox : acquired) rest
+{-# INLINE pairWithMailboxes #-}
+
+-- | Submit a pre-encoded RESP command and block until its response arrives.
 submitCommand :: Multiplexer -> Builder.Builder -> IO RespData
 submitCommand mux cmdBuilder = mask $ \restore -> do
-  admitted <- restore $ admitCommands mux 1
-  if admitted
-    then do
-      resultRef <- newIORef Nothing
-      signal <- newEmptyMVar
-      let slot = ResponseSlot resultRef signal 0
-          pending = PendingCommand cmdBuilder slot
-      accepted <- commandEnqueue (muxCommandQueue mux) pending
-        `onException` releaseAdmission mux 1
-      if accepted
-        then do
-          restore (takeMVar signal)
-          mResult <- readIORef resultRef
-          case mResult of
-            Just (Right resp) -> return resp
-            Just (Left e)     -> throwIO e
-            Nothing           -> throwIO $ MultiplexerDead "Response slot empty after signal"
-        else do
-          releaseAdmission mux 1
-          throwIO multiplexerDestroyed
-    else throwIO multiplexerDestroyed
+  mailboxes <- enqueueCommands restore mux 1 [cmdBuilder]
+  case mailboxes of
+    [mailbox] -> restore $ awaitResponse mailbox
+    _         -> throwIO $ MultiplexerDead "Expected one response mailbox"
+{-# INLINE submitCommand #-}
 
--- | Like 'submitCommand', but acquires a 'ResponseSlot' from the pool
--- instead of allocating a fresh IORef+MVar per call.
-submitCommandPooled :: SlotPool -> Multiplexer -> Builder.Builder -> IO RespData
-submitCommandPooled pool mux cmdBuilder = mask $ \restore -> do
-  admitted <- restore $ admitCommands mux 1
-  if not admitted
-    then throwIO multiplexerDestroyed
-    else do
-      slot <- acquireSlot pool `onException` releaseAdmission mux 1
-      let pending = PendingCommand cmdBuilder slot
-      accepted <- commandEnqueue (muxCommandQueue mux) pending
-        `onException` (releaseSlot pool slot >> releaseAdmission mux 1)
-      if accepted
-        then restore $ awaitSlotResult pool slot
-        else do
-          releaseSlot pool slot
-          releaseAdmission mux 1
-          throwIO multiplexerDestroyed
-{-# INLINE submitCommandPooled #-}
+-- | Submit several commands as one batch and block until every response
+-- arrives. The batch is admitted as a single request and enqueued atomically,
+-- so its commands go out adjacent and in order on one connection; cluster
+-- redirects use this to send @ASKING@ immediately before its command.
+-- Responses come back in submission order. An empty batch returns @[]@
+-- without touching the multiplexer; a batch longer than the admission limit
+-- is a programming error.
+submitCommandBatch :: Multiplexer -> [Builder.Builder] -> IO [RespData]
+submitCommandBatch _ [] = return []
+submitCommandBatch mux builders = mask $ \restore -> do
+  mailboxes <- enqueueCommands restore mux (length builders) builders
+  awaitAll restore mailboxes
+  where
+    awaitAll _ [] = return []
+    awaitAll restore (mailbox : rest) = do
+      resp <- restore (awaitResponse mailbox)
+        `onException` mapM_ releaseAfterSignal rest
+      (resp :) <$> awaitAll restore rest
 
--- | Submit two commands atomically as a pair. Both are enqueued in a single
--- atomic operation so no other command can be interleaved between them.
--- Returns only the second command's response; the first response is discarded.
--- Used for ASKING + command sequences where ASKING must immediately precede
--- the target command on the same connection.
-submitCommandPairPooled :: SlotPool -> Multiplexer -> Builder.Builder -> Builder.Builder -> IO RespData
-submitCommandPairPooled pool mux firstBuilder secondBuilder = mask $ \restore -> do
-  admitted <- restore $ admitCommands mux 2
-  if not admitted
-    then throwIO multiplexerDestroyed
-    else do
-      slot1 <- acquireSlot pool `onException` releaseAdmission mux 2
-      slot2 <- acquireSlot pool
-        `onException` (releaseSlot pool slot1 >> releaseAdmission mux 2)
-      let pending1 = PendingCommand firstBuilder slot1
-          pending2 = PendingCommand secondBuilder slot2
-      accepted <- commandEnqueuePair (muxCommandQueue mux) pending1 pending2
-        `onException`
-          (releaseSlot pool slot1 >> releaseSlot pool slot2 >> releaseAdmission mux 2)
-      if accepted
-        then do
-          -- Wait for and discard the first response (ASKING → +OK)
-          void (restore $ awaitSlotResult pool slot1)
-            `onException` releaseAfterSignal pool slot2
-          -- Wait for the actual command response
-          restore $ awaitSlotResult pool slot2
-        else do
-          releaseSlot pool slot1
-          releaseSlot pool slot2
-          releaseAdmission mux 2
-          throwIO multiplexerDestroyed
-{-# INLINE submitCommandPairPooled #-}
-
--- | Submit a command asynchronously: enqueue it and return the ResponseSlot.
--- The caller must later call 'waitSlot' to get the result, then 'releaseSlot'.
-submitCommandAsync :: SlotPool -> Multiplexer -> Builder.Builder -> IO ResponseSlot
-submitCommandAsync pool mux cmdBuilder = mask $ \restore -> do
-  admitted <- restore $ admitCommands mux 1
-  if not admitted
-    then throwIO multiplexerDestroyed
-    else do
-      slot <- acquireSlot pool `onException` releaseAdmission mux 1
-      let pending = PendingCommand cmdBuilder slot
-      accepted <- commandEnqueue (muxCommandQueue mux) pending
-        `onException` (releaseSlot pool slot >> releaseAdmission mux 1)
-      if accepted
-        then return slot
-        else do
-          releaseSlot pool slot
-          releaseAdmission mux 1
-          throwIO multiplexerDestroyed
+-- | Submit a command without waiting: enqueue it and return its mailbox.
+-- The caller must later call 'awaitResponse' on the mailbox.
+submitCommandAsync :: Multiplexer -> Builder.Builder -> IO ResponseMailbox
+submitCommandAsync mux cmdBuilder = mask $ \restore -> do
+  mailboxes <- enqueueCommands restore mux 1 [cmdBuilder]
+  case mailboxes of
+    [mailbox] -> return mailbox
+    _         -> throwIO $ MultiplexerDead "Expected one response mailbox"
 {-# INLINE submitCommandAsync #-}
 
--- | Wait for an async submission's result and release the slot back to the pool.
-waitSlot :: SlotPool -> ResponseSlot -> IO RespData
-waitSlot = awaitSlotResult
-{-# INLINE waitSlot #-}
-
--- | The synchronous callers own their slot for the whole request. Cancellation
--- leaves a reaper responsible for returning it only after its completion.
-awaitSlotResult :: SlotPool -> ResponseSlot -> IO RespData
-awaitSlotResult pool slot = mask $ \restore -> do
-  restore (takeMVar (slotSignal slot)) `onException` releaseAfterSignal pool slot
-  mResult <- readIORef (slotResult slot)
-  releaseSlot pool slot
+-- | Wait for a submitted command's response and return the mailbox to its
+-- multiplexer's pool. If the wait is interrupted, a reaper thread returns the
+-- mailbox only after its response or failure arrives, so it is never reused
+-- early.
+awaitResponse :: ResponseMailbox -> IO RespData
+awaitResponse mailbox = mask $ \restore -> do
+  restore (takeMVar (mailboxSignal mailbox))
+    `onException` releaseAfterSignal mailbox
+  mResult <- readIORef (mailboxResult mailbox)
+  releaseMailbox mailbox
   case mResult of
     Just (Right resp) -> return resp
     Just (Left e)     -> throwIO e
-    Nothing           -> throwIO $ MultiplexerDead "Response slot empty after signal"
+    Nothing           -> throwIO $ MultiplexerDead "Response mailbox empty after signal"
 
-releaseAfterSignal :: SlotPool -> ResponseSlot -> IO ()
-releaseAfterSignal pool slot = do
+releaseAfterSignal :: ResponseMailbox -> IO ()
+releaseAfterSignal mailbox = do
   _ <- forkIO $ mask_ $ do
-    takeMVar (slotSignal slot)
-    releaseSlot pool slot
+    takeMVar (mailboxSignal mailbox)
+    releaseMailbox mailbox
   return ()
 
 -- | Tear down the multiplexer: kill both threads and fail all pending commands.
@@ -943,14 +910,14 @@ destroyMultiplexer mux =
       readMVar (muxReaderDone mux)
       transportResult <- readMVar transportDone
 
-      -- Queue drains and slot completion are bounded, non-blocking operations.
+      -- Queue drains and mailbox completion are bounded, non-blocking operations.
       -- Keeping this tail uninterruptible prevents ownership from being lost
-      -- between removing a slot from lifecycle tracking and signaling it.
+      -- between removing a mailbox from lifecycle tracking and signaling it.
       uninterruptibleMask_ $ do
         commands <- commandDrainAll (muxCommandQueue mux)
         pending <- pendingDrainAll (muxPendingQueue mux)
-        forM_ commands $ \pc -> failSlot (muxAdmission mux) (pcSlot pc) multiplexerDestroyed
-        forM_ pending $ \slot -> failSlot (muxAdmission mux) slot multiplexerDestroyed
+        forM_ commands $ \pc -> failMailbox (muxAdmission mux) (pcMailbox pc) multiplexerDestroyed
+        forM_ pending $ \mailbox -> failMailbox (muxAdmission mux) mailbox multiplexerDestroyed
         writeIORef (muxLifecycle mux) MultiplexerDestroyed
 
       either throwIO return transportResult
@@ -959,10 +926,7 @@ destroyMultiplexer mux =
 isMultiplexerAlive :: Multiplexer -> IO Bool
 isMultiplexerAlive = readIORef . muxAlive
 
-getMultiplexerStats :: Multiplexer -> IO MultiplexerStats
-getMultiplexerStats = readMultiplexerStats
-
--- Writer thread: drains command queue, pushes response slots onto pending
+-- Writer thread: drains command queue, pushes response mailboxes onto pending
 -- queue (in IO, not STM), and sends batched bytes over the wire.
 writerLoop
   :: (Client client)
@@ -992,9 +956,9 @@ writerLoop transferLock batchLimit cmdQueue pendingQueue conn admission alive = 
                     extra <- commandTopUpActiveBatch cmdQueue (max 1 batchLimit - length batch0)
                     return (batch0 <> extra)
                   else return batch0
-              -- Single-pass: extract slots (as Seq) and build the combined Builder
-              let (!slots, !builder) = foldl'
-                    (\(!sAcc, !bAcc) pc -> (sAcc Seq.|> pcSlot pc, bAcc <> pcBuilder pc))
+              -- Single-pass: extract mailboxes (as Seq) and build the combined Builder
+              let (!mailboxes, !builder) = foldl'
+                    (\(!sAcc, !bAcc) pc -> (sAcc Seq.|> pcMailbox pc, bAcc <> pcBuilder pc))
                     (Seq.empty, mempty)
                     batch
 
@@ -1011,16 +975,16 @@ writerLoop transferLock batchLimit cmdQueue pendingQueue conn admission alive = 
                   transferred <- withMVar transferLock $ \() -> mask_ $ do
                     stillAlive <- readIORef alive
                     when stillAlive $ do
-                      pendingEnqueueSeq pendingQueue slots
+                      pendingEnqueueSeq pendingQueue mailboxes
                       commandBatchTransferred cmdQueue
                     return stillAlive
                   when transferred go
                 Left (e :: SomeException) ->
                   failMultiplexerQueues transferLock admission cmdQueue pendingQueue alive e
 
--- Reader thread: pops response slots from the pending queue and fills
+-- Reader thread: pops response mailboxes from the pending queue and fills
 -- them with decoded RESP responses. When the buffer contains additional
--- data after decoding, batch-dequeues more slots and decodes in a tight
+-- data after decoding, batch-dequeues more mailboxes and decodes in a tight
 -- inner loop to reduce per-response dequeue overhead.
 readerLoop
   :: MVar ()
@@ -1039,64 +1003,64 @@ readerLoop transferLock admission cmdQueue pendingQueue recv alive = go BS.empty
       if not isAlive
         then return ()
         else do
-          slot <- pendingDequeue pendingQueue
-          feed slot Seq.empty (decode buffer)
+          mailbox <- pendingDequeue pendingQueue
+          feed mailbox Seq.empty (decode buffer)
 
-    -- Tight inner loop: buffer has data, grab available slots and decode
+    -- Tight inner loop: buffer has data, grab available mailboxes and decode
     -- without blocking on empty queue. Falls back to outer loop when
-    -- no more slots are available or buffer is exhausted.
+    -- no more mailboxes are available or buffer is exhausted.
     drainBuffer !buffer = do
       isAlive <- readIORef alive
       if not isAlive
         then return ()
         else do
-          extraSlots <- pendingDequeueUpTo pendingQueue 128
-          case Seq.viewl extraSlots of
-            Seq.EmptyL -> go buffer  -- no slots ready, back to outer loop
-            firstSlot Seq.:< restSlots ->
-              feed firstSlot restSlots (decode buffer)
+          extraMailboxes <- pendingDequeueUpTo pendingQueue 128
+          case Seq.viewl extraMailboxes of
+            Seq.EmptyL -> go buffer  -- no mailboxes ready, back to outer loop
+            firstMailbox Seq.:< restMailboxes ->
+              feed firstMailbox restMailboxes (decode buffer)
 
-    -- Fill one slot, reading more bytes until its frame is complete, then
-    -- move on to the remaining dequeued slots.
-    feed !slot !remaining (DecodeDone !resp !remainder) = do
-      completePendingSlot admission pendingQueue slot (Right resp)
+    -- Fill one mailbox, reading more bytes until its frame is complete, then
+    -- move on to the remaining dequeued mailboxes.
+    feed !mailbox !remaining (DecodeDone !resp !remainder) = do
+      completePendingMailbox admission pendingQueue mailbox (Right resp)
       case Seq.viewl remaining of
         Seq.EmptyL ->
           if BS.null remainder
             then go remainder
             else drainBuffer remainder
-        nextSlot Seq.:< restSlots ->
-          feed nextSlot restSlots (decode remainder)
-    feed !slot !remaining (DecodeMore continue) = do
+        nextMailbox Seq.:< restMailboxes ->
+          feed nextMailbox restMailboxes (decode remainder)
+    feed !mailbox !remaining (DecodeMore continue) = do
       moreResult <- try recv
       case moreResult of
         Left (e :: SomeException) ->
           failMultiplexerQueues transferLock admission cmdQueue pendingQueue alive e
-        Right moreData -> feed slot remaining (continue moreData)
-    feed !_slot !_remaining (DecodeFailed DecodeEndOfInput) = do
+        Right moreData -> feed mailbox remaining (continue moreData)
+    feed !_mailbox !_remaining (DecodeFailed DecodeEndOfInput) = do
       let !e = toException MultiplexerConnectionClosed
       failMultiplexerQueues transferLock admission cmdQueue pendingQueue alive e
-    feed !_slot !_remaining (DecodeFailed err) = do
+    feed !_mailbox !_remaining (DecodeFailed err) = do
       let !e = toException $ MultiplexerParseError (renderDecodeError err)
       failMultiplexerQueues transferLock admission cmdQueue pendingQueue alive e
 
--- | Remove a reader-owned slot from lifecycle tracking and complete it without
+-- | Remove a reader-owned mailbox from lifecycle tracking and complete it without
 -- allowing teardown to interrupt the handoff between those two operations.
-completePendingSlot
+completePendingMailbox
   :: AdmissionControl
   -> PendingQueue
-  -> ResponseSlot
+  -> ResponseMailbox
   -> Either SomeException RespData
   -> IO ()
-completePendingSlot admission pendingQueue slot result = mask_ $ do
+completePendingMailbox admission pendingQueue mailbox result = mask_ $ do
   pendingCompleteOne pendingQueue
-  completed <- storeSlotResult slot result
+  completed <- storeMailboxResult mailbox result
   when completed $ do
     admissionRelease admission 1
-    signalSlotCompletion slot
-{-# INLINE completePendingSlot #-}
+    signalMailboxCompletion mailbox
+{-# INLINE completePendingMailbox #-}
 
--- | Close admission and fail every slot still owned by either worker queue.
+-- | Close admission and fail every mailbox still owned by either worker queue.
 failMultiplexerQueues
   :: MVar ()
   -> AdmissionControl
@@ -1114,29 +1078,29 @@ failMultiplexerQueues transferLock admission cmdQueue pendingQueue alive e =
     void $ admissionClose admission
     commands <- commandDrainAll cmdQueue
     pending <- pendingDrainAll pendingQueue
-    forM_ commands $ \pc -> failSlot admission (pcSlot pc) failure
-    forM_ pending $ \slot -> failSlot admission slot failure
+    forM_ commands $ \pc -> failMailbox admission (pcMailbox pc) failure
+    forM_ pending $ \mailbox -> failMailbox admission mailbox failure
 
--- | Store a response slot result at most once.
-storeSlotResult :: ResponseSlot -> Either SomeException RespData -> IO Bool
-storeSlotResult slot result = do
-  completed <- atomicModifyIORef' (slotResult slot) $ \current ->
+-- | Store a response mailbox result at most once.
+storeMailboxResult :: ResponseMailbox -> Either SomeException RespData -> IO Bool
+storeMailboxResult mailbox result = do
+  completed <- atomicModifyIORef' (mailboxResult mailbox) $ \current ->
     case current of
       Nothing -> (Just result, True)
       Just _  -> (current, False)
   return completed
-{-# INLINE storeSlotResult #-}
+{-# INLINE storeMailboxResult #-}
 
--- | Signal a response slot once its bookkeeping is fully committed.
-signalSlotCompletion :: ResponseSlot -> IO ()
-signalSlotCompletion slot = void $ tryPutMVar (slotSignal slot) ()
-{-# INLINE signalSlotCompletion #-}
+-- | Signal a response mailbox once its bookkeeping is fully committed.
+signalMailboxCompletion :: ResponseMailbox -> IO ()
+signalMailboxCompletion mailbox = void $ tryPutMVar (mailboxSignal mailbox) ()
+{-# INLINE signalMailboxCompletion #-}
 
--- | Fail a response slot with an exception.
-failSlot :: AdmissionControl -> ResponseSlot -> SomeException -> IO ()
-failSlot admission slot e = do
-  completed <- storeSlotResult slot (Left e)
+-- | Fail a response mailbox with an exception.
+failMailbox :: AdmissionControl -> ResponseMailbox -> SomeException -> IO ()
+failMailbox admission mailbox e = do
+  completed <- storeMailboxResult mailbox (Left e)
   when completed $ do
     admissionRelease admission 1
-    signalSlotCompletion slot
-{-# INLINE failSlot #-}
+    signalMailboxCompletion mailbox
+{-# INLINE failMailbox #-}

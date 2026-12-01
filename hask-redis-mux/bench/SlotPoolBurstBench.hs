@@ -49,42 +49,47 @@ main = do
 
 runBurst :: Int -> Int -> IO ()
 runBurst cap concurrency = do
-  pool <- createSlotPool cap
   responses <- newEmptyMVar
-  mux <- createMultiplexer (BenchConnected responses) (receive $ BenchConnected responses)
+  mux <- createBenchMultiplexer cap responses
   before <- getRTSStats
   started <- getMonotonicTimeNSec
-  slots <- replicateM concurrency $ submitCommandAsync pool mux ping
+  mailboxes <- replicateM concurrency $ submitCommandAsync mux ping
   putMVar responses $ mconcat $ replicate concurrency okResponse
-  latencies <- forM slots $ \slot -> do
+  latencies <- forM mailboxes $ \mailbox -> do
     waitStarted <- getMonotonicTimeNSec
-    _ <- waitSlot pool slot
+    _ <- awaitResponse mailbox
     waitEnded <- getMonotonicTimeNSec
     return $ waitEnded - waitStarted
   finished <- getMonotonicTimeNSec
   performGC
   after <- getRTSStats
-  retained <- slotPoolRetainedSlots pool
+  retained <- muxStatsRetainedMailboxes <$> readMultiplexerStats mux
   printMetrics "burst" cap concurrency retained before after started finished latencies
   destroyMultiplexer mux
 
 runCancellation :: Int -> Int -> IO ()
 runCancellation cap concurrency = do
-  pool <- createSlotPool cap
   responses <- newEmptyMVar
-  mux <- createMultiplexer (BenchConnected responses) (receive $ BenchConnected responses)
+  mux <- createBenchMultiplexer cap responses
   before <- getRTSStats
   started <- getMonotonicTimeNSec
-  slots <- replicateM concurrency $ submitCommandAsync pool mux ping
-  waiters <- mapM (async . waitSlot pool) (take 64 slots)
+  mailboxes <- replicateM concurrency $ submitCommandAsync mux ping
+  waiters <- mapM (async . awaitResponse) (take 64 mailboxes)
   mapM_ cancel waiters
   mapM_ (void . waitCatch) waiters
   destroyMultiplexer mux
   finished <- getMonotonicTimeNSec
   performGC
   after <- getRTSStats
-  retained <- slotPoolRetainedSlots pool
+  retained <- muxStatsRetainedMailboxes <$> readMultiplexerStats mux
   printMetrics "cancellation" cap concurrency retained before after started finished []
+
+createBenchMultiplexer :: Int -> MVar ByteString -> IO Multiplexer
+createBenchMultiplexer cap responses =
+  createMultiplexerWithConfig
+    defaultMultiplexerConfig { multiplexerMailboxRetention = cap }
+    (BenchConnected responses)
+    (receive $ BenchConnected responses)
 
 ping :: Builder.Builder
 ping = Builder.stringUtf8 "*1\r\n$4\r\nPING\r\n"
