@@ -5,9 +5,7 @@ module Main where
 
 import qualified Data.ByteString          as BS
 import           Data.List                (isInfixOf)
-import qualified Data.Map.Strict          as Map
 import           Data.Time.Clock.POSIX    (posixSecondsToUTCTime)
-import qualified Data.Vector              as V
 import           Data.Word                (Word16)
 import           Database.Redis.Cluster
 import           LibraryE2E.NodeLifecycle (NodeTarget (..))
@@ -55,24 +53,27 @@ main = hspec $ describe "LibraryE2E node targeting" $ do
   it "rejects ambiguous advertised node mappings" $ do
     let duplicate = stoppedNode
           { nodeId = "duplicate"
-          , nodeSlotsServed = [SlotRange 10001 10001 "duplicate" []]
+          , nodeSlotsServed = []
           }
-        topology = fixtureTopology
-          { topologyNodes = Map.insert "duplicate" duplicate $
-              topologyNodes fixtureTopology
-          }
+        topology =
+          topologyOf [stoppedNode, otherNode, healthyNode, duplicate]
     resolveNodeOutageScenario 1000 target topology
       `shouldBe` Left
         "Multiple cluster nodes advertise Docker target redis3.local:6381"
 
   it "rejects a target with replicas because failure is not deterministic" $ do
     let replicated = stoppedNode
-          { nodeReplicas = ["replica"]
+          { nodeSlotsServed = [stoppedRange {slotReplicas = ["replica"]}]
           }
-        topology = fixtureTopology
-          { topologyNodes = Map.insert "stopped" replicated $
-              topologyNodes fixtureTopology
+        replica = ClusterNode
+          { nodeId = "replica"
+          , nodeAddress = NodeAddress "redis4.local" 6382
+          , nodeRole = Replica
+          , nodeSlotsServed = []
+          , nodeReplicas = []
           }
+        topology =
+          topologyOf [replicated, otherNode, healthyNode, replica]
     resolveNodeOutageScenario 1000 target topology `shouldSatisfy` \case
       Left err -> "has replicas" `isInfixOf` err
       Right _  -> False
@@ -119,25 +120,19 @@ otherNode = ClusterNode
   }
 
 fixtureTopology :: ClusterTopology
-fixtureTopology = ClusterTopology
-  { topologySlots = V.generate 16384 slotOwner
-  , topologyAddresses = V.generate 16384 slotAddress
-  , topologyNodes = Map.fromList
-      [ ("stopped", stoppedNode)
-      , ("other", otherNode)
-      , ("healthy", healthyNode)
+fixtureTopology = topologyOf [stoppedNode, otherNode, healthyNode]
+
+topologyOf :: [ClusterNode] -> ClusterTopology
+topologyOf nodes =
+  either error id $
+    fromSlotRanges
+      (posixSecondsToUTCTime 0)
+      [(nodeId node, nodeAddress node) | node <- nodes]
+      [ range
+      | node <- nodes
+      , nodeRole node == Master
+      , range <- nodeSlotsServed node
       ]
-  , topologyUpdateTime = posixSecondsToUTCTime 0
-  }
-  where
-    slotOwner slot
-      | slot <= 5000 = "healthy"
-      | slot <= 10000 = "stopped"
-      | otherwise = "other"
-    slotAddress slot
-      | slot <= 5000 = nodeAddress healthyNode
-      | slot <= 10000 = nodeAddress stoppedNode
-      | otherwise = nodeAddress otherNode
 
 inRange :: SlotRange -> Word16 -> Bool
 inRange range slot =

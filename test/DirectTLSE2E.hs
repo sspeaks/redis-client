@@ -22,8 +22,9 @@ import           Database.Redis.Client                 (Client (..),
                                                         PlainTextClient,
                                                         TLSClient)
 import           Database.Redis.Cluster                (ClusterNode (..),
-                                                        ClusterTopology (..),
-                                                        NodeAddress (..))
+                                                        NodeAddress (..),
+                                                        topologyNodes,
+                                                        topologyUpdateTime)
 import           Database.Redis.Cluster.Client         (ClusterClient,
                                                         ClusterCommandClient,
                                                         ClusterConfig (..),

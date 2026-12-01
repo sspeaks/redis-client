@@ -57,11 +57,11 @@ import           Data.Word                                            (Word64,
                                                                        Word8)
 import           Database.Redis.Client                                (Client)
 import           Database.Redis.Cluster                               (ClusterNode (..),
-                                                                       ClusterTopology (..),
                                                                        NodeAddress (..),
                                                                        NodeRole (..),
                                                                        calculateSlot,
-                                                                       findNodeAddressForSlot)
+                                                                       findNodeAddressForSlot,
+                                                                       topologyNodes)
 import           Database.Redis.Cluster.Client                        (ClusterClient,
                                                                        closeClusterClient,
                                                                        clusterTopologySnapshot)

@@ -12,10 +12,10 @@ import qualified Data.Map.Strict               as Map
 import           Database.Redis.Client         (PlainTextClient (NotConnectedPlainTextClient),
                                                 close, connect)
 import           Database.Redis.Cluster        (ClusterNode (..),
-                                                ClusterTopology (..),
+                                                ClusterTopology,
                                                 NodeAddress (..), NodeRole (..),
                                                 SlotRange (..), calculateSlot,
-                                                findNodeForSlot)
+                                                findNodeForSlot, topologyNodes)
 import           Database.Redis.Cluster.Client (closeClusterClient,
                                                 clusterTopologySnapshot)
 import           Database.Redis.Command        (RedisCommands (..))

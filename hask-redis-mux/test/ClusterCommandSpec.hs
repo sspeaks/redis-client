@@ -46,17 +46,16 @@ import           Data.IORef                                           (IORef,
 import           Data.List                                            (isInfixOf)
 import qualified Data.Map.Strict                                      as Map
 import           Data.Time.Clock                                      (getCurrentTime)
-import qualified Data.Vector                                          as V
 import           Data.Word                                            (Word16)
 import           Database.Redis.Client                                (Client (..),
                                                                        ConnectionStatus (..))
 import           Database.Redis.Cluster                               (ClusterNode (..),
-                                                                       ClusterTopology (..),
+                                                                       ClusterTopology,
                                                                        NodeAddress (..),
-                                                                       NodeRole (..),
                                                                        SlotRange (..),
                                                                        calculateSlot,
-                                                                       findNodeAddressForSlot)
+                                                                       findNodeAddressForSlot,
+                                                                       topologyNodes)
 import           Database.Redis.Cluster.Client
 import           Database.Redis.Cluster.ConnectionPool                (PoolConfig (..),
                                                                        createPool)
@@ -67,10 +66,10 @@ import           Database.Redis.Cluster.Internal.ClientImplementation (ClusterCl
                                                                        executeRawClusterCommandUsingDelay,
                                                                        forwardClusterFrameWith,
                                                                        runClusterCommandClientUsingDelay)
-import           Database.Redis.Cluster.Internal.Topology             (commitRefreshedTopology,
-                                                                       mergeRefreshedTopology,
-                                                                       patchMovedSlot,
-                                                                       provisionalMovedPatches)
+import           Database.Redis.Cluster.Internal.Topology             (applyMoved,
+                                                                       commitRefresh,
+                                                                       findNodeForSlot,
+                                                                       fromSlotRanges)
 import           Database.Redis.Command                               (ClientReplyValues (..),
                                                                        GeoRadiusFlag (..),
                                                                        GeoUnit (..))
@@ -380,37 +379,30 @@ encodeResp = LBS.toStrict . Builder.toLazyByteString . encode
 
 -- | Build a test topology where all 16384 slots map to a single node.
 mkTopology :: NodeAddress -> IO ClusterTopology
-mkTopology addr = do
+mkTopology addr =
+  topologyFromRanges
+    [("test-node-id-1", addr)]
+    [SlotRange 0 16383 "test-node-id-1" []]
+
+-- | Build a test topology from node addresses and slot ranges.
+topologyFromRanges
+  :: [(ByteString, NodeAddress)]
+  -> [SlotRange]
+  -> IO ClusterTopology
+topologyFromRanges addresses ranges = do
   now <- getCurrentTime
-  let nodeIdBS = "test-node-id-1"
-      node = ClusterNode nodeIdBS addr Master [SlotRange 0 16383 nodeIdBS []] []
-      slotVec = V.replicate 16384 nodeIdBS
-      addrVec = V.replicate 16384 addr
-      nodeMap = Map.singleton nodeIdBS node
-  return $ ClusterTopology slotVec addrVec nodeMap now
+  either fail return $ fromSlotRanges now addresses ranges
 
 mkTwoMasterTopology
   :: NodeAddress
   -> NodeAddress
   -> IO ClusterTopology
-mkTwoMasterTopology firstAddress secondAddress = do
-  now <- getCurrentTime
-  let firstId = "test-node-id-1"
-      secondId = "test-node-id-2"
-      firstRange = SlotRange 0 8191 firstId []
-      secondRange = SlotRange 8192 16383 secondId []
-      firstNode =
-        ClusterNode firstId firstAddress Master [firstRange] []
-      secondNode =
-        ClusterNode secondId secondAddress Master [secondRange] []
-      slotVec =
-        V.replicate 8192 firstId <> V.replicate 8192 secondId
-      addrVec =
-        V.replicate 8192 firstAddress
-          <> V.replicate 8192 secondAddress
-      nodeMap = Map.fromList
-        [(firstId, firstNode), (secondId, secondNode)]
-  return $ ClusterTopology slotVec addrVec nodeMap now
+mkTwoMasterTopology firstAddress secondAddress =
+  topologyFromRanges
+    [("test-node-id-1", firstAddress), ("test-node-id-2", secondAddress)]
+    [ SlotRange 0 8191 "test-node-id-1" []
+    , SlotRange 8192 16383 "test-node-id-2" []
+    ]
 
 validClusterSlots :: RespData
 validClusterSlots =
@@ -1502,9 +1494,7 @@ movedRedirectSpec =
             `shouldReturn` Right (RespBulkString "first-value")
           updated <- readTVarIO $ clusterTopology client
           findNodeAddressForSlot updated slot `shouldBe` Just node2
-          let patchedNodeId = topologySlots updated V.! fromIntegral slot
-          nodeAddress <$> Map.lookup patchedNodeId (topologyNodes updated)
-            `shouldBe` Just node2
+          findNodeForSlot updated slot `shouldBe` Just "node-2"
           Map.size (topologyNodes updated) `shouldBe` 1
           length
             [ ()
@@ -1597,57 +1587,17 @@ movedRedirectSpec =
           finalTopology <- readTVarIO $ clusterTopology client
           findNodeAddressForSlot finalTopology slot `shouldBe` Just node2
 
-    it "merges provisional MOVED patches into a stale snapshot" $ do
+    it "keeps MOVED routes learned while a stale snapshot was fetched" $ do
       let firstKey = "concurrent-moved-one"
           firstSlot = calculateSlot firstKey
           secondKey = nextDifferentSlotKey firstSlot 0
           secondSlot = calculateSlot secondKey
       staleTopology <- mkTopology node1
-      let committed = mergeRefreshedTopology staleTopology
-            [(firstSlot, node2), (secondSlot, node3)]
+      let current =
+            applyMoved secondSlot node3 $ applyMoved firstSlot node2 staleTopology
+          committed = commitRefresh [] staleTopology current
       findNodeAddressForSlot committed firstSlot `shouldBe` Just node2
       findNodeAddressForSlot committed secondSlot `shouldBe` Just node3
-
-    it "commits a stale refresh without losing concurrent MOVED patches" $ do
-      let firstKey = "concurrent-moved-one"
-          firstSlot = calculateSlot firstKey
-          secondKey = nextDifferentSlotKey firstSlot 0
-          secondSlot = calculateSlot secondKey
-      staleTopology <- mkTopology node1
-      topologyVar <- newTVarIO staleTopology
-      snapshotReady <- newEmptyMVar
-      allowCommit <- newEmptyMVar
-      commitComplete <- newEmptyMVar
-      _ <- forkIO $ do
-        putMVar snapshotReady ()
-        takeMVar allowCommit
-        atomically $ commitRefreshedTopology topologyVar [] staleTopology
-        putMVar commitComplete ()
-
-      timeout 5000000 (takeMVar snapshotReady) `shouldReturn` Just ()
-      atomically $ do
-        patchMovedSlot topologyVar firstSlot node2
-        patchMovedSlot topologyVar secondSlot node3
-      putMVar allowCommit ()
-      timeout 5000000 (takeMVar commitComplete) `shouldReturn` Just ()
-
-      committed <- readTVarIO topologyVar
-      findNodeAddressForSlot committed firstSlot `shouldBe` Just node2
-      findNodeAddressForSlot committed secondSlot `shouldBe` Just node3
-
-    it "clears a confirmed provisional MOVED patch after refresh" $ do
-      let key = "confirmed-moved-key"
-          slot = calculateSlot key
-      staleTopology <- mkTopology node1
-      confirmedTopology <- mkTopology node2
-      topologyVar <- newTVarIO staleTopology
-      atomically $ do
-        patchMovedSlot topologyVar slot node2
-        commitRefreshedTopology topologyVar [] confirmedTopology
-
-      committed <- readTVarIO topologyVar
-      findNodeAddressForSlot committed slot `shouldBe` Just node2
-      provisionalMovedPatches committed `shouldBe` []
 
 movedResponse :: Word16 -> NodeAddress -> RespData
 movedResponse slot address =
@@ -3052,22 +3002,14 @@ incompleteClusterSlots =
 -- addresses) and a replica at node2.
 fanOutTopology :: IO ClusterTopology
 fanOutTopology = do
-  now <- getCurrentTime
   let firstId = "a-master-at-node3"
       secondId = "b-master-at-node1"
       replicaId = "c-replica-at-node2"
-      firstRange = SlotRange 0 8191 firstId []
-      secondRange = SlotRange 8192 16383 secondId []
-      nodes = Map.fromList
-        [ (firstId, ClusterNode firstId node3 Master [firstRange] [])
-        , (secondId, ClusterNode secondId node1 Master [secondRange] [])
-        , (replicaId, ClusterNode replicaId node2 Replica [] [])
-        ]
-  return $ ClusterTopology
-    (V.replicate 8192 firstId <> V.replicate 8192 secondId)
-    (V.replicate 8192 node3 <> V.replicate 8192 node1)
-    nodes
-    now
+  topologyFromRanges
+    [(firstId, node3), (secondId, node1), (replicaId, node2)]
+    [ SlotRange 0 8191 firstId [replicaId]
+    , SlotRange 8192 16383 secondId []
+    ]
 
 masterFanOutSpec :: Spec
 masterFanOutSpec = describe "forEachMaster" $ do
@@ -3116,13 +3058,8 @@ masterFanOutSpec = describe "forEachMaster" $ do
         callArguments calls `shouldBe` [["PING"], ["PING"]]
 
   it "returns no results when the topology has no masters" $ do
-    let replicaOnly = do
-          topology <- fanOutTopology
-          return topology
-            { topologyNodes =
-                Map.filter ((== Replica) . nodeRole) (topologyNodes topology)
-            }
-    withFakeCluster testClusterConfig replicaOnly [] $ \fake client -> do
+    let noMasters = topologyFromRanges [] []
+    withFakeCluster testClusterConfig noMasters [] $ \fake client -> do
       forEachMaster client ["PING"] `shouldReturn` []
       fakeCalls fake `shouldReturn` []
 

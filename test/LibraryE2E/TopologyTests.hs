@@ -10,11 +10,10 @@ import           Control.Exception             (SomeException, try)
 import           Data.ByteString               (ByteString)
 import qualified Data.Map.Strict               as Map
 import           Data.Time.Clock               (diffUTCTime)
-import qualified Data.Vector                   as V
 import           Database.Redis.Client         (PlainTextClient)
-import           Database.Redis.Cluster        (ClusterNode (..),
-                                                ClusterTopology (..),
-                                                NodeRole (..))
+import           Database.Redis.Cluster        (ClusterNode (..), NodeRole (..),
+                                                findNodeForSlot, topologyNodes,
+                                                topologyUpdateTime)
 import           Database.Redis.Cluster.Client (ClusterClient, ClusterError,
                                                 closeClusterClient,
                                                 clusterTopologySnapshot,
@@ -39,11 +38,14 @@ spec = describe "Topology Refresh" $ do
       let masters = [n | n <- Map.elems (topologyNodes topology), nodeRole n == Master]
       length masters `shouldSatisfy` (>= 3)
 
-      -- Every slot should be assigned to a non-empty node ID
-      let slots = topologySlots topology
-      V.length slots `shouldBe` 16384
-      let unassigned = V.length $ V.filter (== "") slots
-      unassigned `shouldBe` 0
+      -- Every slot should be assigned to a known node
+      let unassigned =
+            [ slot
+            | slot <- [0 .. 16383]
+            , maybe True (`Map.notMember` topologyNodes topology)
+                (findNodeForSlot topology slot)
+            ]
+      unassigned `shouldBe` []
 
       closeClusterClient client
 

@@ -102,10 +102,12 @@ import           Database.Redis.Client                 (Client (..),
                                                         PlainTextClient (..),
                                                         TLSClient (..))
 import           Database.Redis.Cluster                (ClusterNode (..),
-                                                        ClusterTopology (..),
+                                                        ClusterTopology,
                                                         NodeAddress (..),
                                                         NodeRole (..),
-                                                        SlotRange (..))
+                                                        SlotRange (..),
+                                                        topologyNodes,
+                                                        topologyUpdateTime)
 import           Database.Redis.Cluster.Client         (ClusterAuthentication (..),
                                                         ClusterAuthenticationException (..),
                                                         ClusterClient,
