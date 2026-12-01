@@ -288,15 +288,20 @@ The standalone multiplexed client gives you pipelined throughput for a single (n
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
-import Database.Redis
+import Database.Redis ( ByteString
+                      , RedisClientError (..)
+                      , defaultStandaloneConfig
+                      , runStandaloneClient
+                      , withStandaloneClient )
+import qualified Database.Redis as Redis
 
 main :: IO ()
 main = do
   result <-
     withStandaloneClient defaultStandaloneConfig $ \client ->
       runStandaloneClient client $ do
-        (_ :: Bool) <- set "mykey" "myvalue"
-        get "mykey"
+        (_ :: Bool) <- Redis.set "mykey" "myvalue"
+        Redis.get "mykey"
   print (result :: Either RedisClientError ByteString)
 ```
 
@@ -315,15 +320,23 @@ Cluster mode uses multiplexing for command routing and pipelining.
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
-import Database.Redis
+import Database.Redis ( ByteString
+                      , ClusterConfig (..)
+                      , NodeAddress (..)
+                      , PoolConfig (..)
+                      , RedisClientError (..)
+                      , clusterPlaintextConnector
+                      , runClusterCommandClient
+                      , withClusterClient )
+import qualified Database.Redis as Redis
 
 main :: IO ()
 main = do
   result <-
     withClusterClient config clusterPlaintextConnector $ \client ->
       runClusterCommandClient client $ do
-        (_ :: Bool) <- set "{example}:key" "myvalue"
-        get "{example}:key"
+        (_ :: Bool) <- Redis.set "{example}:key" "myvalue"
+        Redis.get "{example}:key"
   print (result :: Either RedisClientError ByteString)
   where
     config = ClusterConfig

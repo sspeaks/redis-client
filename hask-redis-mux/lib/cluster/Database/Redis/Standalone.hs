@@ -12,14 +12,19 @@
 -- {-# LANGUAGE OverloadedStrings #-}
 -- {-# LANGUAGE ScopedTypeVariables #-}
 --
--- import Database.Redis
+-- import Database.Redis ( ByteString
+--                       , RedisClientError (..)
+--                       , defaultStandaloneConfig
+--                       , runStandaloneClient
+--                       , withStandaloneClient )
+-- import qualified Database.Redis as Redis
 --
 -- main :: IO ()
 -- main =
 --   withStandaloneClient defaultStandaloneConfig $ \\client -> do
 --     result <- runStandaloneClient client $ do
---       (_ :: Bool) <- set \"key\" \"value\"
---       get \"key\"
+--       (_ :: Bool) <- Redis.set \"key\" \"value\"
+--       Redis.get \"key\"
 --     print (result :: Either RedisClientError ByteString)
 -- @
 --
@@ -82,13 +87,17 @@ data StandaloneConfig client = StandaloneConfig
 -- {-# LANGUAGE OverloadedStrings #-}
 -- {-# LANGUAGE ScopedTypeVariables #-}
 --
--- import Database.Redis
+-- import Database.Redis ( ByteString
+--                       , RedisClientError (..)
+--                       , defaultStandaloneConfig
+--                       , runRedis )
+-- import qualified Database.Redis as Redis
 --
 -- defaultExample :: IO (Either RedisClientError ByteString)
 -- defaultExample =
 --   runRedis defaultStandaloneConfig $ do
---     (_ :: Bool) <- set \"key\" \"value\"
---     get \"key\"
+--     (_ :: Bool) <- Redis.set \"key\" \"value\"
+--     Redis.get \"key\"
 -- @
 defaultStandaloneConfig :: StandaloneConfig PlainTextClient
 defaultStandaloneConfig = StandaloneConfig
@@ -159,14 +168,19 @@ closeStandaloneMux = destroyMultiplexer
 -- {-# LANGUAGE OverloadedStrings #-}
 -- {-# LANGUAGE ScopedTypeVariables #-}
 --
--- import Database.Redis
+-- import Database.Redis ( ByteString
+--                       , RedisClientError (..)
+--                       , defaultStandaloneConfig
+--                       , runStandaloneClient
+--                       , withStandaloneClient )
+-- import qualified Database.Redis as Redis
 --
 -- bracketExample :: IO (Either RedisClientError ByteString)
 -- bracketExample =
 --   withStandaloneClient defaultStandaloneConfig $ \\client ->
 --     runStandaloneClient client $ do
---       (_ :: Bool) <- set \"key\" \"value\"
---       get \"key\"
+--       (_ :: Bool) <- Redis.set \"key\" \"value\"
+--       Redis.get \"key\"
 -- @
 withStandaloneClient
   :: (Client client)
@@ -183,13 +197,17 @@ withStandaloneClient config =
 -- {-# LANGUAGE OverloadedStrings #-}
 -- {-# LANGUAGE ScopedTypeVariables #-}
 --
--- import Database.Redis
+-- import Database.Redis ( ByteString
+--                       , RedisClientError (..)
+--                       , defaultStandaloneConfig
+--                       , runRedis )
+-- import qualified Database.Redis as Redis
 --
 -- runRedisExample :: IO (Either RedisClientError ByteString)
 -- runRedisExample =
 --   runRedis defaultStandaloneConfig $ do
---     (_ :: Bool) <- set \"key\" \"value\"
---     get \"key\"
+--     (_ :: Bool) <- Redis.set \"key\" \"value\"
+--     Redis.get \"key\"
 -- @
 runRedis
   :: (Client client)

@@ -5,6 +5,11 @@
 -- recommended starting point for application code. Advanced connection,
 -- pooling, and raw-command APIs remain available from their named modules.
 --
+-- Import the names you use unqualified and this module again qualified,
+-- @import qualified Database.Redis as Redis@, for the commands. Command
+-- functions are named after Redis commands, so @get@ would otherwise clash
+-- with @get@ from "Control.Monad.State"; @Redis.get@ keeps the Redis name.
+--
 -- The legacy top-level package library still exposes the internal multiplexing
 -- modules for source compatibility, but this facade does not re-export them.
 --
@@ -14,13 +19,16 @@
 -- {-# LANGUAGE OverloadedStrings #-}
 -- {-# LANGUAGE ScopedTypeVariables #-}
 --
--- import Database.Redis
+-- import Database.Redis ( ByteString
+--                       , defaultStandaloneConfig
+--                       , runRedis )
+-- import qualified Database.Redis as Redis
 --
 -- main :: IO ()
 -- main = do
 --   result <- runRedis defaultStandaloneConfig $ do
---     (_ :: Bool) <- set \"mykey\" \"myvalue\"
---     (val :: ByteString) <- get \"mykey\"
+--     (_ :: Bool) <- Redis.set \"mykey\" \"myvalue\"
+--     (val :: ByteString) <- Redis.get \"mykey\"
 --     return val
 --   print result
 -- @
@@ -32,15 +40,19 @@
 -- {-# LANGUAGE ScopedTypeVariables #-}
 --
 -- import Data.Text (Text)
--- import Database.Redis
+-- import Database.Redis ( ByteString
+--                       , RedisClientError (..)
+--                       , defaultStandaloneConfig
+--                       , runRedis )
+-- import qualified Database.Redis as Redis
 --
 -- typedReturns :: IO (Either RedisClientError (Integer, ByteString, Maybe Text))
 -- typedReturns =
 --   runRedis defaultStandaloneConfig $ do
---     (_ :: Bool) <- set \"counter\" \"42\"
---     (n :: Integer) <- get \"counter\"
---     (bs :: ByteString) <- get \"counter\"
---     (mt :: Maybe Text) <- get \"missing\"
+--     (_ :: Bool) <- Redis.set \"counter\" \"42\"
+--     (n :: Integer) <- Redis.get \"counter\"
+--     (bs :: ByteString) <- Redis.get \"counter\"
+--     (mt :: Maybe Text) <- Redis.get \"missing\"
 --     return (n, bs, mt)
 -- @
 --
@@ -50,14 +62,22 @@
 -- {-# LANGUAGE OverloadedStrings #-}
 -- {-# LANGUAGE ScopedTypeVariables #-}
 --
--- import Database.Redis
+-- import Database.Redis ( ByteString
+--                       , ClusterConfig (..)
+--                       , NodeAddress (..)
+--                       , PoolConfig (..)
+--                       , RedisClientError (..)
+--                       , clusterPlaintextConnector
+--                       , runClusterCommandClient
+--                       , withClusterClient )
+-- import qualified Database.Redis as Redis
 --
 -- clusterExample :: IO (Either RedisClientError ByteString)
 -- clusterExample =
 --   withClusterClient exampleClusterConfig clusterPlaintextConnector $ \\client ->
 --     runClusterCommandClient client $ do
---       (_ :: Bool) <- set \"{example}:key\" \"myvalue\"
---       get \"{example}:key\"
+--       (_ :: Bool) <- Redis.set \"{example}:key\" \"myvalue\"
+--       Redis.get \"{example}:key\"
 --
 -- exampleClusterConfig :: ClusterConfig
 -- exampleClusterConfig = ClusterConfig
