@@ -6,7 +6,6 @@ module LibraryE2E.TopologyTests (spec) where
 
 import           Control.Concurrent            (threadDelay)
 import           Control.Concurrent.Async      (mapConcurrently)
-import           Control.Concurrent.STM        (readTVarIO)
 import           Control.Exception             (SomeException, try)
 import           Data.ByteString               (ByteString)
 import qualified Data.Map.Strict               as Map
@@ -16,9 +15,9 @@ import           Database.Redis.Client         (PlainTextClient)
 import           Database.Redis.Cluster        (ClusterNode (..),
                                                 ClusterTopology (..),
                                                 NodeRole (..))
-import           Database.Redis.Cluster.Client (ClusterClient (..),
-                                                ClusterError,
+import           Database.Redis.Cluster.Client (ClusterClient, ClusterError,
                                                 closeClusterClient,
+                                                clusterTopologySnapshot,
                                                 executeKeyedClusterCommand,
                                                 pattern MaxRetriesExceeded,
                                                 refreshTopology)
@@ -35,7 +34,7 @@ spec = describe "Topology Refresh" $ do
   describe "Basic topology" $ do
     it "discovers valid topology with 3+ masters covering 0-16383" $ do
       client <- createTestClient
-      topology <- readTVarIO (clusterTopology client)
+      topology <- clusterTopologySnapshot client
 
       let masters = [n | n <- Map.elems (topologyNodes topology), nodeRole n == Master]
       length masters `shouldSatisfy` (>= 3)
@@ -53,7 +52,7 @@ spec = describe "Topology Refresh" $ do
       client <- createTestClient
 
       -- Record topology time before
-      topoBefore <- readTVarIO (clusterTopology client)
+      topoBefore <- clusterTopologySnapshot client
       let timeBefore = topologyUpdateTime topoBefore
 
       -- Small delay to ensure time difference is measurable
@@ -69,7 +68,7 @@ spec = describe "Topology Refresh" $ do
       length failures `shouldBe` 0
 
       -- Topology should have been updated (only once due to dedup lock)
-      topoAfter <- readTVarIO (clusterTopology client)
+      topoAfter <- clusterTopologySnapshot client
       let timeAfter = topologyUpdateTime topoAfter
       diffUTCTime timeAfter timeBefore `shouldSatisfy` (> 0)
 

@@ -8,7 +8,7 @@ import           Control.Exception             (AsyncException (ThreadKilled),
                                                 IOException, displayException,
                                                 fromException, throwIO,
                                                 toException, try)
-import           Control.Monad                 (filterM)
+import           Control.Monad                 (filterM, forM_)
 import           Database.Redis
 import qualified Database.Redis.Cluster.Client as ClusterClient
 import           System.Directory              (doesFileExist)
@@ -179,6 +179,45 @@ main = hspec $ describe "Database.Redis timeout-aware public API" $ do
         connectNode = ClusterClient.connectClusterNode
     forward `seq` masters `seq` connectNode `seq` (pure () :: IO ())
 
+  it "exports master fan-out and topology snapshots for the abstract cluster client" $ do
+    let fanOut
+          :: ClusterClient PlainTextClient
+          -> [ByteString]
+          -> IO [(NodeAddress, Either RedisClientError RespData)]
+        fanOut = forEachMaster
+        snapshot
+          :: ClusterClient PlainTextClient
+          -> IO ClusterTopology
+        snapshot = clusterTopologySnapshot
+        moduleFanOut
+          :: ClusterClient PlainTextClient
+          -> [ByteString]
+          -> IO [(NodeAddress, Either RedisClientError RespData)]
+        moduleFanOut = ClusterClient.forEachMaster
+        moduleSnapshot
+          :: ClusterClient PlainTextClient
+          -> IO ClusterTopology
+        moduleSnapshot = ClusterClient.clusterTopologySnapshot
+    fanOut `seq` snapshot `seq` moduleFanOut `seq` moduleSnapshot
+      `seq` (pure () :: IO ())
+
+  it "keeps the cluster client's fields out of public modules" $ do
+    clientSource <- findSource
+      [ "lib/cluster/Database/Redis/Cluster/Client.hs"
+      , "hask-redis-mux/lib/cluster/Database/Redis/Cluster/Client.hs"
+      ]
+    rootSource <- findSource
+      [ "lib/redis/Database/Redis.hs"
+      , "hask-redis-mux/lib/redis/Database/Redis.hs"
+      ]
+    clientExports <- takeWhile (/= "  ) where") . lines <$> readFile clientSource
+    rootFacade <- readFile rootSource
+    forM_ [unlines clientExports, rootFacade] $ \exports -> do
+      exports `shouldNotContain` "ClusterClient ("
+      exports `shouldNotContain` "ClusterClient(..)"
+      forM_ clusterClientFields $ \field ->
+        exports `shouldNotContain` field
+
   it "exports the unified server error" $ do
     RedisServerError "ERR full server cause"
       `shouldBe` RedisServerError "ERR full server cause"
@@ -317,6 +356,18 @@ assertImmediateTimeout endpoint = \case
     connectionTimeoutSeconds timeoutError `shouldBe` 0
   Right _ ->
     expectationFailure "timeout-aware helper unexpectedly connected"
+
+clusterClientFields :: [String]
+clusterClientFields =
+  [ "clusterTopology\n"
+  , "clusterTopology,"
+  , "clusterTopology "
+  , "clusterConnectionPool"
+  , "clusterConnector"
+  , "clusterRefreshLock"
+  , "clusterMultiplexPool"
+  , "clusterNodeTransport"
+  ]
 
 findSource :: [FilePath] -> IO FilePath
 findSource candidates = do

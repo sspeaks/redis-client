@@ -2,6 +2,20 @@
 
 ## 0.3.0.0 -- Unreleased
 
+*   **Breaking: `ClusterClient` is abstract**
+    *   `Database.Redis` and `Database.Redis.Cluster.Client` export
+        `ClusterClient` with no constructor or fields. Code that read
+        `clusterTopology`, `clusterConnectionPool`, `clusterConfig`,
+        `clusterConnector`, `clusterRefreshLock` or `clusterMultiplexPool`
+        uses the operations below instead.
+    *   Added `clusterTopologySnapshot`, a read-only snapshot of the client's
+        current topology. It replaces `readTVarIO (clusterTopology client)`.
+    *   Added `forEachMaster`, which runs one command on every master in the
+        current topology concurrently and returns each master's result,
+        sorted by address. It does not refresh the topology first, fail fast,
+        retry or follow redirects.
+    *   `connectClusterNode` replaces `clusterConnector`. For a standalone
+        pool, use `Database.Redis.Cluster.ConnectionPool` directly.
 *   **Breaking: cluster test seams removed from `Database.Redis.Cluster.Client`**
     *   Removed `RetryRoute`, `classifyClusterReply`, `detectRedirection` and
         `withRetryAndRefreshUsing`, which existed only for tests; there is no

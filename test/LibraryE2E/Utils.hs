@@ -23,26 +23,22 @@ module LibraryE2E.Utils
   , seedNode
   ) where
 
-import           Control.Concurrent.STM                (readTVarIO)
-import           Control.Exception                     (SomeException, bracket,
-                                                        throwIO, try)
-import           Control.Monad                         (forM_, unless)
+import           Control.Exception                     (bracket, throwIO)
+import           Control.Monad                         (unless, void)
 import           Control.Monad.IO.Class                (liftIO)
 import qualified Control.Monad.State                   as State
 import qualified Data.ByteString                       as BS
 import qualified Data.ByteString.Lazy                  as LBS
-import qualified Data.Map.Strict                       as Map
 import           Database.Redis.Client                 (Client (..),
                                                         ConnectionStatus (Connected),
                                                         PlainTextClient (NotConnectedPlainTextClient))
-import           Database.Redis.Cluster                (ClusterNode (..),
-                                                        ClusterTopology (..),
-                                                        NodeAddress (..),
-                                                        NodeRole (..))
-import           Database.Redis.Cluster.Client         (ClusterClient (..),
+import           Database.Redis.Cluster                (NodeAddress (..))
+import           Database.Redis.Cluster.Client         (ClusterClient,
                                                         ClusterCommandClient,
                                                         ClusterConfig (..),
+                                                        clusterTopologySnapshot,
                                                         createClusterClient,
+                                                        forEachMaster,
                                                         runClusterCommandClient)
 import           Database.Redis.Cluster.ConnectionPool (PoolConfig (..))
 import           Database.Redis.Command                (ClientState (..),
@@ -109,21 +105,9 @@ runCmd :: ClusterClient PlainTextClient -> ClusterCommandClient PlainTextClient 
 runCmd client command =
   runClusterCommandClient client command >>= either throwIO pure
 
--- | Flush all keys on all master nodes
+-- | Flush all keys on every master node, ignoring per-node failures.
 flushAllNodes :: ClusterClient PlainTextClient -> IO ()
-flushAllNodes client = do
-  topology <- readTVarIO (clusterTopology client)
-  let masterNodes = [node | node <- Map.elems (topologyNodes topology), nodeRole node == Master]
-  forM_ masterNodes $ \node -> do
-    let addr = nodeAddress node
-    result <- try $ do
-      conn <- connect (NotConnectedPlainTextClient (nodeHost addr) (Just (nodePort addr)))
-      _ <- State.evalStateT (unRedisCommandClient flushAll)
-        (ClientState conn BS.empty) :: IO RespData
-      close conn
-    case result of
-      Left (_ :: SomeException) -> return ()
-      Right _                   -> return ()
+flushAllNodes client = void $ forEachMaster client ["FLUSHALL"]
 
 withStoppedNode :: Int -> IO a -> IO a
 withStoppedNode node action = do
@@ -140,7 +124,7 @@ nodeOutageScenario
   -> Int
   -> IO NodeOutageScenario
 nodeOutageScenario client node = do
-  topology <- readTVarIO $ clusterTopology client
+  topology <- clusterTopologySnapshot client
   target <- requireNodeTarget node
   either (throwIO . userError) return $
     resolveNodeOutageScenario 100000 target topology

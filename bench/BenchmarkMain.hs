@@ -7,104 +7,127 @@
 
 module Main (main) where
 
-import qualified AppConfig                             as App
-import           ClusterSetup                          (createClusterClientFromStateWithMuxCount,
-                                                        createPlaintextConnector,
-                                                        createTLSConnector)
-import           Control.Concurrent                    (ThreadId, forkIO,
-                                                        killThread, threadDelay)
-import           Control.Concurrent.Async              (forConcurrently)
-import           Control.Concurrent.STM                (readTVarIO)
-import           Control.Exception                     (SomeException, bracket,
-                                                        bracketOnError, finally,
-                                                        try)
-import           Control.Monad                         (forM, forM_, unless,
-                                                        when)
-import qualified Control.Monad.State                   as State
-import           Data.Aeson                            (ToJSON, encodeFile,
-                                                        object, toJSON, (.=))
-import qualified Data.Aeson                            as Aeson
-import qualified Data.Attoparsec.ByteString            as AP
-import qualified Data.ByteString                       as BS
-import qualified Data.ByteString.Builder               as Builder
-import qualified Data.ByteString.Char8                 as BS8
-import qualified Data.ByteString.Lazy                  as LBS
-import           Data.Foldable                         (for_)
-import           Data.IORef                            (IORef,
-                                                        atomicModifyIORef',
-                                                        modifyIORef', newIORef,
-                                                        readIORef, writeIORef)
-import qualified Data.Map.Strict                       as Map
-import           Data.Maybe                            (fromMaybe)
-import           Data.Time.Clock                       (UTCTime, getCurrentTime)
-import           Data.Time.Format.ISO8601              (iso8601Show)
-import qualified Data.Vector                           as V
-import qualified Data.Vector.Unboxed                   as VU
-import qualified Data.Vector.Unboxed.Mutable           as VUM
-import           Data.Version                          (showVersion)
-import           Data.Word                             (Word64, Word8)
-import           Database.Redis.Client                 (Client)
-import           Database.Redis.Cluster                (ClusterNode (..),
-                                                        ClusterTopology (..),
-                                                        NodeAddress (..),
-                                                        NodeRole (..),
-                                                        calculateSlot,
-                                                        findNodeAddressForSlot)
-import           Database.Redis.Cluster.Client         (ClusterClient (..),
-                                                        closeClusterClient)
-import           Database.Redis.Command                (ClientState (..),
-                                                        encodeGetBuilder,
-                                                        encodeSetBuilder,
-                                                        unRedisCommandClient)
-import           Database.Redis.Connector              (Connector)
-import           Database.Redis.Internal.Multiplexer   (Multiplexer,
-                                                        MultiplexerStats (..),
-                                                        ResponseSlot, SlotPool,
-                                                        createMultiplexerFromConnector,
-                                                        createSlotPool,
-                                                        destroyMultiplexer,
-                                                        readMultiplexerStats,
-                                                        submitCommandAsync,
-                                                        waitSlot)
-import           Database.Redis.Internal.MultiplexPool (getMultiplexPoolMuxStats,
-                                                        submitToNodeAsync,
-                                                        waitSlotResult)
-import           Database.Redis.Resp                   (RespData (..),
-                                                        parseRespData)
-import           GHC.Clock                             (getMonotonicTimeNSec)
-import           GHC.Conc                              (getNumCapabilities)
-import           GHC.Generics                          (Generic)
-import           GHC.RTS.Flags                         (GCFlags (..),
-                                                        ParFlags (..),
-                                                        RTSFlags (..),
-                                                        getRTSFlags)
-import           GHC.Stats                             (GCDetails (..),
-                                                        RTSStats (..),
-                                                        getRTSStats,
-                                                        getRTSStatsEnabled)
-import           Network.Socket                        (AddrInfo (..),
-                                                        AddrInfoFlag (AI_PASSIVE),
-                                                        Family (AF_INET),
-                                                        SockAddr (..), Socket,
-                                                        SocketOption (ReuseAddr),
-                                                        SocketType (Stream),
-                                                        accept, bind, close,
-                                                        defaultHints,
-                                                        defaultProtocol,
-                                                        getAddrInfo,
-                                                        getSocketName, listen,
-                                                        setSocketOption, socket)
-import qualified Network.Socket.ByteString             as NSB
-import           System.Console.GetOpt                 (ArgDescr (..),
-                                                        ArgOrder (Permute),
-                                                        OptDescr (Option),
-                                                        getOpt)
-import           System.Environment                    (getArgs, lookupEnv)
-import           System.Info                           (arch, compilerName,
-                                                        compilerVersion, os)
-import           System.Mem                            (performGC)
-import           System.Timeout                        (timeout)
-import           Text.Read                             (readMaybe)
+import qualified AppConfig                                            as App
+import           ClusterSetup                                         (createClusterClientFromStateWithMuxCount,
+                                                                       createPlaintextConnector,
+                                                                       createTLSConnector)
+import           Control.Concurrent                                   (ThreadId,
+                                                                       forkIO,
+                                                                       killThread,
+                                                                       threadDelay)
+import           Control.Concurrent.Async                             (forConcurrently)
+import           Control.Exception                                    (SomeException,
+                                                                       bracket,
+                                                                       bracketOnError,
+                                                                       finally,
+                                                                       try)
+import           Control.Monad                                        (forM,
+                                                                       forM_,
+                                                                       unless,
+                                                                       when)
+import qualified Control.Monad.State                                  as State
+import           Data.Aeson                                           (ToJSON,
+                                                                       encodeFile,
+                                                                       object,
+                                                                       toJSON,
+                                                                       (.=))
+import qualified Data.Aeson                                           as Aeson
+import qualified Data.Attoparsec.ByteString                           as AP
+import qualified Data.ByteString                                      as BS
+import qualified Data.ByteString.Builder                              as Builder
+import qualified Data.ByteString.Char8                                as BS8
+import qualified Data.ByteString.Lazy                                 as LBS
+import           Data.Foldable                                        (for_)
+import           Data.IORef                                           (IORef,
+                                                                       atomicModifyIORef',
+                                                                       modifyIORef',
+                                                                       newIORef,
+                                                                       readIORef,
+                                                                       writeIORef)
+import qualified Data.Map.Strict                                      as Map
+import           Data.Maybe                                           (fromMaybe)
+import           Data.Time.Clock                                      (UTCTime,
+                                                                       getCurrentTime)
+import           Data.Time.Format.ISO8601                             (iso8601Show)
+import qualified Data.Vector                                          as V
+import qualified Data.Vector.Unboxed                                  as VU
+import qualified Data.Vector.Unboxed.Mutable                          as VUM
+import           Data.Version                                         (showVersion)
+import           Data.Word                                            (Word64,
+                                                                       Word8)
+import           Database.Redis.Client                                (Client)
+import           Database.Redis.Cluster                               (ClusterNode (..),
+                                                                       ClusterTopology (..),
+                                                                       NodeAddress (..),
+                                                                       NodeRole (..),
+                                                                       calculateSlot,
+                                                                       findNodeAddressForSlot)
+import           Database.Redis.Cluster.Client                        (ClusterClient,
+                                                                       closeClusterClient,
+                                                                       clusterTopologySnapshot)
+import           Database.Redis.Cluster.Internal.ClientImplementation (ClusterClient (clusterMultiplexPool))
+import           Database.Redis.Command                               (ClientState (..),
+                                                                       encodeGetBuilder,
+                                                                       encodeSetBuilder,
+                                                                       unRedisCommandClient)
+import           Database.Redis.Connector                             (Connector)
+import           Database.Redis.Internal.Multiplexer                  (Multiplexer,
+                                                                       MultiplexerStats (..),
+                                                                       ResponseSlot,
+                                                                       SlotPool,
+                                                                       createMultiplexerFromConnector,
+                                                                       createSlotPool,
+                                                                       destroyMultiplexer,
+                                                                       readMultiplexerStats,
+                                                                       submitCommandAsync,
+                                                                       waitSlot)
+import           Database.Redis.Internal.MultiplexPool                (getMultiplexPoolMuxStats,
+                                                                       submitToNodeAsync,
+                                                                       waitSlotResult)
+import           Database.Redis.Resp                                  (RespData (..),
+                                                                       parseRespData)
+import           GHC.Clock                                            (getMonotonicTimeNSec)
+import           GHC.Conc                                             (getNumCapabilities)
+import           GHC.Generics                                         (Generic)
+import           GHC.RTS.Flags                                        (GCFlags (..),
+                                                                       ParFlags (..),
+                                                                       RTSFlags (..),
+                                                                       getRTSFlags)
+import           GHC.Stats                                            (GCDetails (..),
+                                                                       RTSStats (..),
+                                                                       getRTSStats,
+                                                                       getRTSStatsEnabled)
+import           Network.Socket                                       (AddrInfo (..),
+                                                                       AddrInfoFlag (AI_PASSIVE),
+                                                                       Family (AF_INET),
+                                                                       SockAddr (..),
+                                                                       Socket,
+                                                                       SocketOption (ReuseAddr),
+                                                                       SocketType (Stream),
+                                                                       accept,
+                                                                       bind,
+                                                                       close,
+                                                                       defaultHints,
+                                                                       defaultProtocol,
+                                                                       getAddrInfo,
+                                                                       getSocketName,
+                                                                       listen,
+                                                                       setSocketOption,
+                                                                       socket)
+import qualified Network.Socket.ByteString                            as NSB
+import           System.Console.GetOpt                                (ArgDescr (..),
+                                                                       ArgOrder (Permute),
+                                                                       OptDescr (Option),
+                                                                       getOpt)
+import           System.Environment                                   (getArgs,
+                                                                       lookupEnv)
+import           System.Info                                          (arch,
+                                                                       compilerName,
+                                                                       compilerVersion,
+                                                                       os)
+import           System.Mem                                           (performGC)
+import           System.Timeout                                       (timeout)
+import           Text.Read                                            (readMaybe)
 
 data Scenario
   = ScenarioStandalone
@@ -665,7 +688,7 @@ clusterRuntime :: forall client. (Client client) => BenchOptions -> ClusterClien
 clusterRuntime options client =
   Runtime
     { runtimeSubmitAsync = \request -> do
-        topology <- readTVarIO (clusterTopology client)
+        topology <- clusterTopologySnapshot client
         let slotId = calculateSlot (requestKey request)
         case findNodeAddressForSlot topology slotId of
           Nothing ->
@@ -676,7 +699,7 @@ clusterRuntime options client =
     , runtimeSnapshotStats =
         getMultiplexPoolMuxStats (clusterMultiplexPool client)
     , runtimePrepopulate = \pairs -> do
-        topology <- readTVarIO (clusterTopology client)
+        topology <- clusterTopologySnapshot client
         let masters =
               [ node
               | node <- Map.elems (topologyNodes topology)

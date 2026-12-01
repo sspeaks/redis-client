@@ -2,6 +2,10 @@
 
 ## 0.6.0.0 -- Unreleased
 
+*   **Cluster flush reports every master**
+    *   Flushing a cluster sends `FLUSHALL` to every master at once. A master
+        that fails no longer stops the others: each master's result is
+        printed, and the command then fails if any master did.
 *   **Tunnel replies are no longer mangled**
     *   Smart proxy mode forwards Redis error replies byte-for-byte, so
         `WRONGTYPE …` no longer arrives as `-ERR Redis server error: …`, and a

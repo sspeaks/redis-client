@@ -52,7 +52,7 @@ import           Database.Redis.Cluster                               (ClusterNo
                                                                        NodeAddress (..),
                                                                        NodeRole (..),
                                                                        SlotRange (..))
-import           Database.Redis.Cluster.Client                        (ClusterClient (..),
+import           Database.Redis.Cluster.Client                        (ClusterClient,
                                                                        ClusterConfig (..))
 import           Database.Redis.Cluster.ConnectionPool                (PoolConfig (..))
 import qualified Database.Redis.Cluster.ConnectionPool                as CP

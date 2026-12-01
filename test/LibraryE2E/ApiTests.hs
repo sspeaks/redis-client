@@ -3,15 +3,15 @@
 
 module LibraryE2E.ApiTests (spec) where
 
-import           Control.Concurrent.STM        (readTVarIO)
 import qualified Data.Map.Strict               as Map
 import           Database.Redis.Client         (PlainTextClient)
 import           Database.Redis.Cluster        (ClusterNode (..),
                                                 ClusterTopology (..),
                                                 NodeRole (..))
-import           Database.Redis.Cluster.Client (ClusterClient (clusterTopology),
+import           Database.Redis.Cluster.Client (ClusterClient,
                                                 ClusterCommandClient,
                                                 closeClusterClient,
+                                                clusterTopologySnapshot,
                                                 createClusterClient,
                                                 executeKeylessClusterCommand,
                                                 refreshTopology)
@@ -70,7 +70,7 @@ spec = describe "API Surface" $ do
   describe "Topology inspection" $ do
     it "exposes valid topology with masters covering all slots" $ do
       client <- createTestClient
-      topology <- readTVarIO (clusterTopology client)
+      topology <- clusterTopologySnapshot client
 
       -- Should have master nodes
       let masters = [n | n <- Map.elems (topologyNodes topology), nodeRole n == Master]

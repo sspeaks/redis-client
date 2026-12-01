@@ -5,7 +5,6 @@
 module Main where
 
 import           Control.Concurrent     (threadDelay)
-import           Control.Concurrent.STM (readTVarIO)
 import           Control.Exception      (SomeException, bracket, throwIO, try)
 import           Control.Monad.IO.Class (liftIO)
 import qualified Control.Monad.State    as State
@@ -147,7 +146,7 @@ keysOnTwoMasters
   :: ClusterClient PlainTextClient
   -> IO (NodeAddress, ByteString, NodeAddress, ByteString)
 keysOnTwoMasters client = do
-  topology <- readTVarIO $ clusterTopology client
+  topology <- clusterTopologySnapshot client
   let masters =
         [ nodeAddress node
         | node <- Map.elems $ topologyNodes topology

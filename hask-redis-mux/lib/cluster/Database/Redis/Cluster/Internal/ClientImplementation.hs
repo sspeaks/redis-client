@@ -91,8 +91,6 @@ module Database.Redis.Cluster.Internal.ClientImplementation
     forwardClusterFrame,
     forwardClusterFrameWith,
     renderClusterErrorReply,
-    clusterMasterAddresses,
-    connectClusterNode,
     -- * Re-export RedisCommands for convenience
     module RedisCommandClient,
     -- * Redirection parsing (protocol adapters)
@@ -104,6 +102,8 @@ module Database.Redis.Cluster.Internal.ClientImplementation
     newClusterClientWithTransport,
     NodeTransport (..),
     Asking (..),
+    masterNodes,
+    classifyExecutedResult,
   )
 where
 
@@ -904,8 +904,8 @@ multiplexedNodeTransport pool connector muxPool =
 askingFrame :: Builder.Builder
 askingFrame = encodeCommandBuilder ["ASKING"]
 
--- | Masters in the topology, in 'NodeAddress' order. Every master selection
--- in the client derives from this list.
+-- | Masters in the topology, in node-ID order. Every master selection in
+-- the client derives from this list.
 masterNodes :: ClusterTopology -> [ClusterNode]
 masterNodes topology =
   [ node
@@ -1007,6 +1007,8 @@ executeKeylessSessionUsingDelay delayAction client action =
   runClusterAttempts delayAction client TargetKeyless $ \transport address _ ->
     withNodeSession transport address action
 
+-- | Classify a node's reply, or the transport failure that replaced it, the
+-- same way for every path that reaches a node.
 classifyExecutedResult
   :: Either RedisClientError RespData
   -> Either RedisClientError RespData
@@ -1486,20 +1488,6 @@ renderClusterErrorReply = RespError . renderMessage
     singleLine character
       | character == '\r' || character == '\n' = ' '
       | otherwise = character
-
--- | Addresses of the master nodes in the client's current topology.
-clusterMasterAddresses :: ClusterClient client -> IO [NodeAddress]
-clusterMasterAddresses client =
-  map nodeAddress . masterNodes <$> readTVarIO (clusterTopology client)
-
--- | Open a dedicated connection to one cluster node, using the same connector
--- and authentication as the client's pooled connections.  The caller owns the
--- connection and must close it.
-connectClusterNode ::
-  ClusterClient client ->
-  NodeAddress ->
-  IO (client 'Connected)
-connectClusterNode = clusterConnector
 
 instance (Client client) => RedisCommands (ClusterCommandClient client) where
   auth _ _ = liftIO $ throwIO $ RedisLifecycleError $
