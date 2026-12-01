@@ -20,12 +20,17 @@ errors, verbatim strings, or arbitrary module replies. The client also does not
 negotiate RESP3 session semantics; authenticated connections explicitly retain
 RESP2 with `HELLO 2`.
 
-The pinned cluster tunnel has a separate opaque fallback that forwards complete
-RESP3 frames outside `RespData`, including streamed values, byte-for-byte.
-Replies that are not topology replies, including RESP3-shaped maps and sets,
-keep their original bytes. Opaque forwarding is transport framing
-compatibility only and does not make those RESP3 types available to command
-APIs.
+`Database.Redis.Resp` also owns incremental decoding. `decodeStep` decodes one
+frame and a `Decoder` drains every complete frame from a stream of chunks; both
+take an explicit `DecodeLimit` (`NoDecodeLimit` or `MaxFrameBytes`), report the
+end of input explicitly, and fail with a single `DecodeError` that callers map
+into their own errors. One grammar frames every RESP3 type: `respValueGrammar`
+decodes the `RespData` subset and rejects everything else, while
+`respFrameGrammar` frames any complete RESP3 value, including streamed values,
+and returns its original bytes with a `RespData` only when the value is inside
+the subset. The pinned cluster tunnel uses it to forward values it does not
+rewrite byte-for-byte. Framing is transport compatibility only and does not
+make those RESP3 types available to command APIs.
 
 ## Features
 

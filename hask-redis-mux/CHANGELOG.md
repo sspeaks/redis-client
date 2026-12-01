@@ -2,6 +2,21 @@
 
 ## 0.3.0.0 -- Unreleased
 
+*   **Shared incremental RESP decoder**
+    *   `Database.Redis.Resp` adds incremental decoding: `decodeStep` decodes
+        one frame, and `Decoder` (`newDecoder`, `feedDecoder`,
+        `finishDecoder`) drains every complete frame from a stream of chunks.
+        Each takes an explicit `DecodeLimit` and fails with one `DecodeError`
+        (`DecodeMalformed`, `DecodeUnknownType`, `DecodeLimitExceeded`,
+        `DecodeEndOfInput`).
+    *   `respValueGrammar` decodes `RespData`; `respFrameGrammar` frames every
+        RESP3 value and returns its original bytes as a `RespFrame`, with a
+        `RespData` when the value is inside the subset.
+    *   `parseManyWith` and the multiplexer reader use the shared decoder.
+        Protocol, parse and connection-closed errors are unchanged in kind;
+        parse failure messages now come from `renderDecodeError`.
+    *   `parseRespData` now fails immediately on an unknown type byte instead
+        of waiting for the rest of the input.
 *   **Breaking: `ClusterClient` is abstract**
     *   `Database.Redis` and `Database.Redis.Cluster.Client` export
         `ClusterClient` with no constructor or fields. Code that read

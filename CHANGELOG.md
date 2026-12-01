@@ -2,6 +2,16 @@
 
 ## 0.6.0.0 -- Unreleased
 
+*   **Tunnels decode RESP with the library's shared decoder**
+    *   Smart and pinned proxy modes keep a decoder across socket reads
+        instead of re-parsing retained bytes on every read.
+    *   Pinned mode no longer stalls on an array that holds a RESP3 value
+        such as a boolean, and it now closes the connection on any malformed
+        RESP frame rather than only on a malformed streamed value. A line that
+        does not start with a RESP type is still forwarded up to its newline.
+    *   The pinned 512 MiB limit now applies to the whole frame plus the
+        largest bulk header, so an oversized bulk reply is rejected once its
+        bytes exceed that bound rather than as soon as its header arrives.
 *   **Cluster flush reports every master**
     *   Flushing a cluster sends `FLUSHALL` to every master at once. A master
         that fails no longer stops the others: each master's result is

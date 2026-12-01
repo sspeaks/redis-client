@@ -1,7 +1,9 @@
+{-# LANGUAGE LambdaCase        #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 module Main where
 
+import           Control.Monad                    (forM_)
 import qualified Data.Attoparsec.ByteString       as StrictParse
 import           Data.Attoparsec.ByteString.Char8 (parseOnly)
 import qualified Data.ByteString.Builder          as Builder
@@ -288,6 +290,8 @@ main = hspec $ do
 
     it "fails immediately when an invalid delimiter byte is available" $ do
       assertImmediateFailure "+OK\n"
+      assertImmediateFailure "?unknown type"
+      assertImmediateFailure "#t\r\n"
       assertImmediateFailure ":1\rX"
       assertImmediateFailure "$3\r\nfoo\rX"
 
@@ -300,6 +304,170 @@ main = hspec $ do
               value `shouldBe` RespSimpleString "OK"
             _ -> expectationFailure "valid CRLF continuation did not complete"
         _ -> expectationFailure "truncated CRLF was not treated as partial input"
+
+  describe "Incremental decoding" $ do
+    it "decodes every RespData frame type split at every byte" $
+      assertEverySplit respValueGrammar NoDecodeLimit valueWire (map snd valueSamples)
+
+    it "decodes every RespData frame type fed one byte at a time" $
+      feedChunks respValueGrammar NoDecodeLimit (map BS8.singleton (BS8.unpack valueWire))
+        `shouldBe` (map snd valueSamples, Right ())
+
+    it "frames every RESP3 type split at every byte with its exact bytes" $
+      assertEverySplit respFrameGrammar NoDecodeLimit frameWire frameSamples
+
+    it "rejects RESP3 values outside RespData in the value grammar without waiting" $
+      forM_ resp3OnlySamples $ \wire ->
+        case decodeStep respValueGrammar NoDecodeLimit wire of
+          DecodeFailed (DecodeMalformed _) -> pure ()
+          DecodeFailed err -> expectationFailure (show wire <> " failed with " <> show err)
+          DecodeDone value _ -> expectationFailure (show wire <> " decoded as " <> show value)
+          DecodeMore _ -> expectationFailure (show wire <> " waited for more input")
+
+    it "reports an unknown type byte with the bytes from it on, after earlier frames" $ do
+      let wire = "+OK\r\n?bad\r\n+later\r\n"
+      feedChunks respValueGrammar NoDecodeLimit [wire]
+        `shouldBe` ([RespSimpleString "OK"], Left (DecodeUnknownType "?bad\r\n+later\r\n"))
+      forM_ [1 .. BS8.length wire - 1] $ \splitAt' -> do
+        let (frames, result) = feedChunks respFrameGrammar NoDecodeLimit [BS8.take splitAt' wire, BS8.drop splitAt' wire]
+        map respFrameBytes frames `shouldBe` ["+OK\r\n"]
+        result `shouldSatisfy` either isUnknownType (const False)
+
+    it "reports an unknown type byte inside an aggregate as malformed" $
+      snd (feedChunks respFrameGrammar NoDecodeLimit ["*2\r\n:1\r\n?x\r\n"])
+        `shouldSatisfy` either isMalformed (const False)
+
+    it "accepts a frame of exactly the limit and rejects one byte more at every split" $
+      forM_ (map fst valueSamples <> resp3OnlySamples) $ \wire -> do
+        let size = BS8.length wire
+        forM_ [0 .. size] $ \splitAt' -> do
+          let chunks = [BS8.take splitAt' wire, BS8.drop splitAt' wire]
+          snd (feedChunks respFrameGrammar (MaxFrameBytes size) chunks)
+            `shouldBe` Right ()
+          snd (feedChunks respFrameGrammar (MaxFrameBytes (size - 1)) chunks)
+            `shouldBe` Left (DecodeLimitExceeded (size - 1))
+
+    it "rejects an incomplete frame as soon as it holds more than the limit" $ do
+      let decoder = newDecoder respValueGrammar (MaxFrameBytes 8)
+          wire = "$10\r\n0123456789\r\n"
+      either Just (const Nothing) (snd (feedDecoder decoder (BS8.take 8 wire)))
+        `shouldBe` Nothing
+      either Just (const Nothing) (snd (feedDecoder decoder (BS8.take 9 wire)))
+        `shouldBe` Just (DecodeLimitExceeded 8)
+
+    it "reports end of input inside every frame type and accepts it between frames" $
+      forM_ (map fst valueSamples <> resp3OnlySamples) $ \wire ->
+        forM_ [0 .. BS8.length wire] $ \splitAt' -> do
+          let expected
+                | splitAt' == 0 || splitAt' == BS8.length wire = Right ()
+                | otherwise = Left DecodeEndOfInput
+          snd (feedChunks respFrameGrammar NoDecodeLimit [BS8.take splitAt' wire])
+            `shouldBe` expected
+
+    it "reports end of input to a single-frame step fed an empty chunk" $ do
+      endOfInput (decodeStep respValueGrammar NoDecodeLimit "")
+      endOfInput (decodeStep respValueGrammar NoDecodeLimit "*2\r\n+a\r\n")
+
+    it "returns the frames before a malformed frame and stops there" $ do
+      let (frames, result) =
+            feedChunks respValueGrammar NoDecodeLimit ["+OK\r\n:1\r\n$3\r\nabcd\r\n+never\r\n"]
+      frames `shouldBe` [RespSimpleString "OK", RespInteger 1]
+      result `shouldSatisfy` either isMalformed (const False)
+
+    it "keeps a partial frame across an empty chunk" $ do
+      let (_, first) = feedDecoder (newDecoder respValueGrammar NoDecodeLimit) "$3\r\nab"
+      case first of
+        Left err -> expectationFailure (show err)
+        Right decoder -> do
+          let (none, second) = feedDecoder decoder ""
+          none `shouldBe` []
+          case second of
+            Left err -> expectationFailure (show err)
+            Right decoder' ->
+              fst (feedDecoder decoder' "c\r\n") `shouldBe` [RespBulkString "abc"]
+
+-- | Wire samples for every 'RespData' constructor.
+valueSamples :: [(BS8.ByteString, RespData)]
+valueSamples =
+  [ ("+OK\r\n", RespSimpleString "OK")
+  , ("+\r\n", RespSimpleString "")
+  , ("-ERR boom\r\n", RespError "ERR boom")
+  , (":-42\r\n", RespInteger (-42))
+  , (":12345678901234567890123\r\n", RespInteger 12345678901234567890123)
+  , ("$7\r\nfoo\r\n\NUL\255\r\n", RespBulkString "foo\r\n\NUL\255")
+  , ("$0\r\n\r\n", RespBulkString "")
+  , ("$-1\r\n", RespNullBulkString)
+  , ("*0\r\n", RespArray [])
+  , ( "*3\r\n+a\r\n:1\r\n*1\r\n$1\r\nb\r\n"
+    , RespArray [RespSimpleString "a", RespInteger 1, RespArray [RespBulkString "b"]]
+    )
+  , ("~2\r\n+a\r\n+b\r\n", RespSet (S.fromList [RespSimpleString "a", RespSimpleString "b"]))
+  , ("%1\r\n+k\r\n*1\r\n:1\r\n", RespMap (M.fromList [(RespSimpleString "k", RespArray [RespInteger 1])]))
+  ]
+
+valueWire :: BS8.ByteString
+valueWire = foldMap fst valueSamples
+
+-- | Complete RESP3 values that 'RespData' cannot represent.
+resp3OnlySamples :: [BS8.ByteString]
+resp3OnlySamples =
+  [ "_\r\n"
+  , "#t\r\n"
+  , ",1.5\r\n"
+  , "(12345678901234567890\r\n"
+  , "!3\r\nerr\r\n"
+  , "=7\r\ntxt:a\r\n\r\n"
+  , ">2\r\n+message\r\n$7\r\npayload\r\n"
+  , "|1\r\n+key\r\n#f\r\n"
+  , "*-1\r\n"
+  , "$?\r\n;2\r\nab\r\n;1\r\n\n\r\n;0\r\n"
+  , "*?\r\n:1\r\n$?\r\n;1\r\nx\r\n;0\r\n.\r\n"
+  , "~?\r\n.\r\n"
+  , "%?\r\n+k\r\n_\r\n.\r\n"
+  , ">?\r\n+m\r\n.\r\n"
+  , "*2\r\n:1\r\n#f\r\n"
+  , "%1\r\n+k\r\n,inf\r\n"
+  ]
+
+frameSamples :: [RespFrame]
+frameSamples =
+  [RespFrame wire (Just value) | (wire, value) <- valueSamples]
+    <> [RespFrame wire Nothing | wire <- resp3OnlySamples]
+
+frameWire :: BS8.ByteString
+frameWire = foldMap respFrameBytes frameSamples
+
+-- | Feed chunks in order, then end the input.
+feedChunks :: RespGrammar a -> DecodeLimit -> [BS8.ByteString] -> ([a], Either DecodeError ())
+feedChunks grammar limit = go [] (newDecoder grammar limit)
+  where
+    go acc decoder [] = (acc, finishDecoder decoder)
+    go acc decoder (chunk : rest) =
+      case feedDecoder decoder chunk of
+        (frames, Right next) -> go (acc <> frames) next rest
+        (frames, Left err)   -> (acc <> frames, Left err)
+
+assertEverySplit :: (Eq a, Show a) => RespGrammar a -> DecodeLimit -> BS8.ByteString -> [a] -> Expectation
+assertEverySplit grammar limit wire expected =
+  forM_ [0 .. BS8.length wire] $ \splitAt' -> do
+    let result = feedChunks grammar limit [BS8.take splitAt' wire, BS8.drop splitAt' wire]
+    (splitAt', result) `shouldBe` (splitAt', (expected, Right ()))
+
+endOfInput :: DecodeStep a -> Expectation
+endOfInput = \case
+  DecodeMore continue ->
+    case continue "" of
+      DecodeFailed DecodeEndOfInput -> pure ()
+      _ -> expectationFailure "an empty chunk did not end the input"
+  _ -> expectationFailure "decoder did not wait for more input"
+
+isUnknownType :: DecodeError -> Bool
+isUnknownType (DecodeUnknownType _) = True
+isUnknownType _                     = False
+
+isMalformed :: DecodeError -> Bool
+isMalformed (DecodeMalformed _) = True
+isMalformed _                   = False
 
 assertImmediateFailure :: BS8.ByteString -> Expectation
 assertImmediateFailure input =
