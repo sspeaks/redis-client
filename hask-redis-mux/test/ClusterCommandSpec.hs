@@ -27,6 +27,7 @@ import           Control.Exception                                    (SomeAsync
                                                                        finally,
                                                                        fromException,
                                                                        throwIO,
+                                                                       toException,
                                                                        try)
 import qualified Control.Exception                                    as Exception
 import           Control.Monad                                        (forM_,
@@ -76,6 +77,7 @@ import           Database.Redis.Command                               (ClientRep
 import           Database.Redis.Connector                             (ConnectionPhase (..),
                                                                        ConnectionSetupException (..),
                                                                        withConnectionTimeout)
+import           Database.Redis.Internal.Multiplexer                  (MultiplexerException (..))
 import           Database.Redis.Internal.MultiplexPool                (closeMultiplexPool,
                                                                        createMultiplexPool)
 import           Database.Redis.Resp                                  (Encodable (..),
@@ -174,6 +176,34 @@ spec = do
         let result = parseRedirectionError "MOVED" "MOVED 3999 127.0.0.1:6381 extra-data"
         -- Tighter parsing rejects trailing data (Redis never produces this)
         result `shouldBe` Nothing
+
+  describe "failure classification in the cluster runner" $ do
+    let deadMultiplexerError =
+          RedisTransportError $ toException $ MultiplexerDead "boom"
+
+    it "reports a dead multiplexer at the runner boundary as a transport failure" $
+      withFakeCluster testClusterConfig (mkTopology node1) [] $ \_ client -> do
+        result <- runClusterCommandClientUsingDelay noDelay client
+          (liftIO $ throwIO $ MultiplexerDead "boom")
+        (result :: Either RedisClientError ()) `shouldBe` Left deadMultiplexerError
+
+    it "classifies a dead multiplexer in the attempt loop the same way" $
+      withFakeCluster (retryTestConfig 1 1) (mkTopology node1)
+        [onNode node1 ["GET", "k"] [thrownFailure $ MultiplexerDead "boom"]] $
+        \_ client -> do
+          result <- runClusterCommandClientUsingDelay noDelay client
+            (get "k" :: ClusterCommandClient FakeConnection RespData)
+          result `shouldBe`
+            Left (RedisClusterError $ RedisRetryExhausted 1 deadMultiplexerError)
+
+    it "classifies a parse failure in the attempt loop as a protocol failure" $
+      withFakeCluster (retryTestConfig 3 1) (mkTopology node1)
+        [onNode node1 ["GET", "k"] [thrownFailure $ MultiplexerParseError "bad frame"]] $
+        \_ client -> do
+          result <- runClusterCommandClientUsingDelay noDelay client
+            (get "k" :: ClusterCommandClient FakeConnection RespData)
+          result `shouldBe`
+            Left (RedisProtocolError $ RedisParseFailure "bad frame")
 
   describe "cluster reply classification on a fake node" $ do
     let classify response = do

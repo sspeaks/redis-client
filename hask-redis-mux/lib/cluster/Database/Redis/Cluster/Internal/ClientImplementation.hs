@@ -116,7 +116,7 @@ import           Control.Concurrent.STM                         (TVar,
                                                                  modifyTVar',
                                                                  newTVarIO,
                                                                  readTVarIO)
-import           Control.Exception                              (Exception,
+import           Control.Exception                              (Exception (..),
                                                                  SomeAsyncException,
                                                                  SomeException,
                                                                  bracket,
@@ -148,7 +148,6 @@ import           Database.Redis.Cluster                         (ClusterNode (..
                                                                  calculateSlot,
                                                                  parseClusterSlots)
 import           Database.Redis.Cluster.ConnectionPool          (ConnectionPool,
-                                                                 ConnectionPoolException (..),
                                                                  PoolConfig (..),
                                                                  closePool,
                                                                  createPool,
@@ -182,18 +181,18 @@ import           Database.Redis.Connector                       (ConnectionPhase
                                                                  Connector,
                                                                  withConnectionTimeout,
                                                                  withConnectionTimeoutSupervised)
-import           Database.Redis.FromResp                        (FromResp (..))
-import           Database.Redis.Internal.Multiplexer            (MultiplexerException (..))
 import           Database.Redis.Internal.MultiplexPool          (MultiplexPool,
-                                                                 MultiplexPoolException (..),
                                                                  closeMultiplexPool,
                                                                  createMultiplexPool,
                                                                  submitToNode,
                                                                  submitToNodeWithAsking)
 import           Database.Redis.RedisError                      (RedisClientError (..),
                                                                  RedisClusterFailure (..),
+                                                                 RedisFailure (..),
                                                                  RedisLifecycleFailure (..),
                                                                  RedisProtocolFailure (..),
+                                                                 redisFailureFromException,
+                                                                 redisFailureToException,
                                                                  tryRedisClient)
 import           Database.Redis.Resp                            (Encodable (..),
                                                                  RespData (..))
@@ -330,7 +329,13 @@ matchTransportFailure _ = Nothing
 newtype TopologyValidationException = TopologyValidationException String
   deriving (Show)
 
-instance Exception TopologyValidationException
+instance Exception TopologyValidationException where
+  toException = redisFailureToException
+  fromException = redisFailureFromException
+
+instance RedisFailure TopologyValidationException where
+  redisFailure (TopologyValidationException message) =
+    RedisClusterError $ RedisTopologyFailure message
 
 -- | Redirection information parsed from errors
 data RedirectionInfo = RedirectionInfo
@@ -384,7 +389,12 @@ newtype ClusterAuthenticationException
   = ClusterAuthenticationFailed NodeAddress
   deriving (Eq, Show)
 
-instance Exception ClusterAuthenticationException
+instance Exception ClusterAuthenticationException where
+  toException = redisFailureToException
+  fromException = redisFailureFromException
+
+instance RedisFailure ClusterAuthenticationException where
+  redisFailure = RedisTransportError . toException
 
 -- | Runtime cluster authentication is unsupported because Redis credentials
 -- are connection-scoped. Configure authentication during client construction.
@@ -885,13 +895,13 @@ multiplexedNodeTransport
 multiplexedNodeTransport pool connector muxPool =
   NodeTransport
     { sendFrame = \address asking frame ->
-        tryClusterAction $
+        tryRedisClient $
           case asking of
             WithoutAsking -> submitToNode muxPool address frame
             WithAsking ->
               submitToNodeWithAsking muxPool address askingFrame frame
     , withNodeSession = \address action ->
-        fmap join $ tryClusterAction $
+        fmap join $ tryRedisClient $
           withConnectionBounded pool address connector $ \conn ->
             runPooledCommand $
               State.evalStateT
@@ -963,7 +973,7 @@ runClusterAttempts delayAction client target attemptOnNode =
     resolveTarget =
       case target of
         TargetSlot slot -> do
-          refreshResult <- tryClusterAction $ refreshTopologyIfStale client
+          refreshResult <- tryRedisClient $ refreshTopologyIfStale client
           case refreshResult of
             Left err -> return $ Left err
             Right () -> do
@@ -1175,37 +1185,6 @@ nextRetryDelay delay
   where
     normalized = normalizeDelay delay
 
-tryClusterAction :: IO a -> IO (Either RedisClientError a)
-tryClusterAction action = do
-  result <- try action
-  case result of
-    Right value -> return $ Right value
-    Left (e :: SomeException) ->
-      case fromException e of
-        Just async -> throwIO (async :: SomeAsyncException)
-        Nothing
-          | Just redisError <- fromException e ->
-              return $ Left (redisError :: RedisClientError)
-          | Just ConnectionPoolClosed <- fromException e ->
-              return $ Left $ RedisLifecycleError RedisClientClosed
-          | Just MultiplexPoolClosed <- fromException e ->
-              return $ Left $ RedisLifecycleError RedisClientClosed
-          | Just (MultiplexerParseError message) <- fromException e ->
-              return $ Left $ RedisProtocolError $
-                RedisParseFailure message
-          | Just MultiplexerConnectionClosed <- fromException e ->
-              return $ Left $ RedisProtocolError RedisConnectionClosed
-          | Just (timeoutError :: ConnectionSetupException) <- fromException e ->
-              return $ Left $ RedisTransportError $ toException timeoutError
-          | Just (authenticationError :: ClusterAuthenticationException) <-
-              fromException e ->
-              return $ Left $ RedisTransportError $
-                toException authenticationError
-          | Just (TopologyValidationException err) <- fromException e ->
-              return $ Left $ RedisClusterError $ RedisTopologyFailure err
-          | otherwise ->
-              return $ Left $ RedisTransportError e
-
 -- | Parse the payload after "MOVED " or "ASK " prefix.
 -- Input format: "3999 127.0.0.1:6381" (slot, space, host:port)
 -- Avoids BS8.words allocation by using break/drop directly.
@@ -1280,19 +1259,7 @@ ensureSingleSlot (key : remainingKeys)
   | all ((== calculateSlot key) . calculateSlot) remainingKeys = Right key
   | otherwise = Left $ CrossSlotError crossSlotMessage
 
-executeKeylessDescriptor
-  :: (Client client, FromResp a)
-  => CommandDescriptor
-  -> ClusterCommandClient client a
-executeKeylessDescriptor descriptor =
-  executeKeylessDescriptorRaw descriptor >>= convertResp
 
-executeKeylessMaybeDescriptor
-  :: (Client client)
-  => CommandDescriptor
-  -> ClusterCommandClient client (Maybe RespData)
-executeKeylessMaybeDescriptor descriptor =
-  Just <$> executeKeylessDescriptorRaw descriptor
 
 executeCommandDescriptorCluster
   :: (Client client)
@@ -1321,12 +1288,6 @@ executeCommandDescriptorCluster descriptor =
           liftIO $ throwIO $ RedisProtocolError $
             RedisCommandValidationFailure $ renderCommandGrammarError errorValue
 
-executeCommandDescriptorClusterAs
-  :: (Client client, FromResp a)
-  => CommandDescriptor
-  -> ClusterCommandClient client a
-executeCommandDescriptorClusterAs descriptor =
-  executeCommandDescriptorCluster descriptor >>= convertResp
 
 -- | Execute a keyed command via the multiplexer pool.
 -- Pre-encodes the command to a Builder, routes by slot, and handles MOVED/ASK redirection.
@@ -1485,268 +1446,7 @@ renderClusterErrorReply = RespError . renderMessage
       | otherwise = character
 
 instance (Client client) => RedisCommands (ClusterCommandClient client) where
+  interpretCommandDescriptor = executeCommandDescriptorCluster
   auth _ _ = liftIO $ throwIO $ RedisLifecycleError $
     RedisUnsupportedOperation $
       toException ClusterRuntimeAuthenticationUnsupported
-  ping =
-    executeKeylessDescriptor (RedisCommandClient.definedPing RedisCommandClient.redisCommandDefinitions)
-  set key value =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedSet RedisCommandClient.redisCommandDefinitions key value)
-  get key =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedGet RedisCommandClient.redisCommandDefinitions key)
-  mget keys =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedMget RedisCommandClient.redisCommandDefinitions keys)
-  setnx key value =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedSetnx RedisCommandClient.redisCommandDefinitions key value)
-  decr key =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedDecr RedisCommandClient.redisCommandDefinitions key)
-  append key value =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedAppend RedisCommandClient.redisCommandDefinitions key value)
-  strlen key =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedStrlen RedisCommandClient.redisCommandDefinitions key)
-  setex key seconds value =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedSetex RedisCommandClient.redisCommandDefinitions key seconds value)
-  incrby key amount =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedIncrby RedisCommandClient.redisCommandDefinitions key amount)
-  decrby key amount =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedDecrby RedisCommandClient.redisCommandDefinitions key amount)
-  incrbyfloat key amount =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedIncrbyfloat RedisCommandClient.redisCommandDefinitions key amount)
-  getdel key =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedGetdel RedisCommandClient.redisCommandDefinitions key)
-  getex key opts =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedGetex RedisCommandClient.redisCommandDefinitions key opts)
-  psetex key milliseconds value =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedPsetex RedisCommandClient.redisCommandDefinitions key milliseconds value)
-  bulkSet pairs =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedBulkSet RedisCommandClient.redisCommandDefinitions pairs)
-  flushAll =
-    executeKeylessDescriptor
-      (RedisCommandClient.definedFlushAll RedisCommandClient.redisCommandDefinitions)
-  dbsize =
-    executeKeylessDescriptor
-      (RedisCommandClient.definedDbsize RedisCommandClient.redisCommandDefinitions)
-  del keys =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedDel RedisCommandClient.redisCommandDefinitions keys)
-  exists keys =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedExists RedisCommandClient.redisCommandDefinitions keys)
-  incr key =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedIncr RedisCommandClient.redisCommandDefinitions key)
-  hset key field value =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedHset RedisCommandClient.redisCommandDefinitions key field value)
-  hget key field =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedHget RedisCommandClient.redisCommandDefinitions key field)
-  hmget key fields =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedHmget RedisCommandClient.redisCommandDefinitions key fields)
-  hexists key field =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedHexists RedisCommandClient.redisCommandDefinitions key field)
-  lpush key values =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedLpush RedisCommandClient.redisCommandDefinitions key values)
-  lrange key start stop =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedLrange RedisCommandClient.redisCommandDefinitions key start stop)
-  expire key seconds =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedExpire RedisCommandClient.redisCommandDefinitions key seconds)
-  ttl key =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedTtl RedisCommandClient.redisCommandDefinitions key)
-  persist key =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedPersist RedisCommandClient.redisCommandDefinitions key)
-  keyType key =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedKeyType RedisCommandClient.redisCommandDefinitions key)
-  rename key newkey =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedRename RedisCommandClient.redisCommandDefinitions key newkey)
-  renamenx key newkey =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedRenamenx RedisCommandClient.redisCommandDefinitions key newkey)
-  unlink keys =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedUnlink RedisCommandClient.redisCommandDefinitions keys)
-  pfadd key elements =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedPfadd RedisCommandClient.redisCommandDefinitions key elements)
-  pfcount keys =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedPfcount RedisCommandClient.redisCommandDefinitions keys)
-  pfmerge destkey sourcekeys =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedPfmerge RedisCommandClient.redisCommandDefinitions destkey sourcekeys)
-  rpush key values =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedRpush RedisCommandClient.redisCommandDefinitions key values)
-  lpop key =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedLpop RedisCommandClient.redisCommandDefinitions key)
-  rpop key =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedRpop RedisCommandClient.redisCommandDefinitions key)
-  sadd key members =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedSadd RedisCommandClient.redisCommandDefinitions key members)
-  smembers key =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedSmembers RedisCommandClient.redisCommandDefinitions key)
-  scard key =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedScard RedisCommandClient.redisCommandDefinitions key)
-  sismember key member =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedSismember RedisCommandClient.redisCommandDefinitions key member)
-  srem key members =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedSrem RedisCommandClient.redisCommandDefinitions key members)
-  sdiff keys =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedSdiff RedisCommandClient.redisCommandDefinitions keys)
-  sinter keys =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedSinter RedisCommandClient.redisCommandDefinitions keys)
-  sunion keys =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedSunion RedisCommandClient.redisCommandDefinitions keys)
-  spop key =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedSpop RedisCommandClient.redisCommandDefinitions key)
-  srandmember key =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedSrandmember RedisCommandClient.redisCommandDefinitions key)
-  hdel key fields =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedHdel RedisCommandClient.redisCommandDefinitions key fields)
-  hkeys key =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedHkeys RedisCommandClient.redisCommandDefinitions key)
-  hvals key =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedHvals RedisCommandClient.redisCommandDefinitions key)
-  hgetall key =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedHgetall RedisCommandClient.redisCommandDefinitions key)
-  hlen key =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedHlen RedisCommandClient.redisCommandDefinitions key)
-  hsetnx key field value =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedHsetnx RedisCommandClient.redisCommandDefinitions key field value)
-  hincrby key field amount =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedHincrby RedisCommandClient.redisCommandDefinitions key field amount)
-  hincrbyfloat key field amount =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedHincrbyfloat RedisCommandClient.redisCommandDefinitions key field amount)
-  llen key =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedLlen RedisCommandClient.redisCommandDefinitions key)
-  lindex key index =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedLindex RedisCommandClient.redisCommandDefinitions key index)
-  linsert key pos pivot element =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedLinsert RedisCommandClient.redisCommandDefinitions key pos pivot element)
-  lset key index element =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedLset RedisCommandClient.redisCommandDefinitions key index element)
-  ltrim key start stop =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedLtrim RedisCommandClient.redisCommandDefinitions key start stop)
-  lrem key count element =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedLrem RedisCommandClient.redisCommandDefinitions key count element)
-  clientSetInfo args =
-    executeKeylessDescriptor
-      (RedisCommandClient.definedClientSetInfo RedisCommandClient.redisCommandDefinitions args)
-  clientReply ON =
-    executeKeylessMaybeDescriptor
-      (RedisCommandClient.definedClientReplyOn RedisCommandClient.redisCommandDefinitions)
-  clientReply val = liftIO $ throwIO $ RedisLifecycleError $
-    RedisUnsupportedOperation $ toException $ ClientReplyModeUnsupported val
-  zadd key members =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedZadd RedisCommandClient.redisCommandDefinitions key members)
-  zrange key start stop withScores =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedZrange RedisCommandClient.redisCommandDefinitions key start stop withScores)
-  zrem key members =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedZrem RedisCommandClient.redisCommandDefinitions key members)
-  zcard key =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedZcard RedisCommandClient.redisCommandDefinitions key)
-  zscore key member =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedZscore RedisCommandClient.redisCommandDefinitions key member)
-  zrank key member =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedZrank RedisCommandClient.redisCommandDefinitions key member)
-  zrevrank key member =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedZrevrank RedisCommandClient.redisCommandDefinitions key member)
-  zcount key minValue maxValue =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedZcount RedisCommandClient.redisCommandDefinitions key minValue maxValue)
-  zincrby key increment member =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedZincrby RedisCommandClient.redisCommandDefinitions key increment member)
-  zrangestore dest src minValue maxValue options =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedZrangestore RedisCommandClient.redisCommandDefinitions dest src minValue maxValue options)
-  geoadd key entries =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedGeoadd RedisCommandClient.redisCommandDefinitions key entries)
-  geodist key member1 member2 unit =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedGeodist RedisCommandClient.redisCommandDefinitions key member1 member2 unit)
-  geohash key members =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedGeohash RedisCommandClient.redisCommandDefinitions key members)
-  geopos key members =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedGeopos RedisCommandClient.redisCommandDefinitions key members)
-  georadius key lon lat radius unit flags =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedGeoradius RedisCommandClient.redisCommandDefinitions key lon lat radius unit flags)
-  georadiusRo key lon lat radius unit flags =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedGeoradiusRo RedisCommandClient.redisCommandDefinitions key lon lat radius unit flags)
-  georadiusByMember key member radius unit flags =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedGeoradiusByMember RedisCommandClient.redisCommandDefinitions key member radius unit flags)
-  georadiusByMemberRo key member radius unit flags =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedGeoradiusByMemberRo RedisCommandClient.redisCommandDefinitions key member radius unit flags)
-  geosearch key fromSpec bySpec options =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedGeosearch RedisCommandClient.redisCommandDefinitions key fromSpec bySpec options)
-  geosearchstore dest src fromSpec bySpec options storeDist =
-    executeCommandDescriptorClusterAs
-      (RedisCommandClient.definedGeosearchstore RedisCommandClient.redisCommandDefinitions dest src fromSpec bySpec options storeDist)
-  clusterSlots =
-    executeKeylessDescriptor
-      (RedisCommandClient.definedClusterSlots RedisCommandClient.redisCommandDefinitions)

@@ -4,38 +4,48 @@
 
 module Main (main) where
 
-import           Control.Concurrent        (forkFinally, forkIO, killThread,
-                                            threadDelay)
-import           Control.Concurrent.MVar   (MVar, newEmptyMVar, putMVar,
-                                            takeMVar, tryPutMVar, tryTakeMVar)
-import           Control.Exception         (SomeException, bracket,
-                                            displayException, fromException,
-                                            throwIO, try)
-import           Control.Monad             (forM_, void, when)
-import           Control.Monad.IO.Class    (liftIO)
-import qualified Control.Monad.State       as State
-import           Data.ByteString           (ByteString)
-import qualified Data.ByteString           as BS
-import qualified Data.ByteString.Builder   as Builder
-import qualified Data.ByteString.Lazy      as LBS
-import           Data.IORef                (IORef, atomicModifyIORef', newIORef,
-                                            readIORef)
-import           Database.Redis.Client     (Client (..), ConnectionStatus (..))
-import           Database.Redis.Cluster    (NodeAddress (..))
-import           Database.Redis.Command    (ClientReplyModeUnsupported (..),
-                                            ClientReplyUncertainWrite (..),
-                                            ClientReplyValues (..),
-                                            ClientState (..),
-                                            RedisCommandClient (..),
-                                            RedisCommands (..),
-                                            encodeCommandBuilder,
-                                            sendClientReplySkipAndCommand,
-                                            sendCommandWithoutReply)
-import           Database.Redis.RedisError (RedisClientError (..),
-                                            RedisLifecycleFailure (..))
-import           Database.Redis.Resp       (RespData (..))
+import           Control.Concurrent                    (forkFinally, forkIO,
+                                                        killThread, threadDelay)
+import           Control.Concurrent.MVar               (MVar, newEmptyMVar,
+                                                        putMVar, takeMVar,
+                                                        tryPutMVar, tryTakeMVar)
+import           Control.Exception                     (SomeException, bracket,
+                                                        displayException,
+                                                        fromException, throwIO,
+                                                        toException, try)
+import           Control.Monad                         (forM_, void, when)
+import           Control.Monad.IO.Class                (liftIO)
+import qualified Control.Monad.State                   as State
+import           Data.ByteString                       (ByteString)
+import qualified Data.ByteString                       as BS
+import qualified Data.ByteString.Builder               as Builder
+import qualified Data.ByteString.Lazy                  as LBS
+import           Data.IORef                            (IORef,
+                                                        atomicModifyIORef',
+                                                        newIORef, readIORef)
+import           Database.Redis.Client                 (Client (..),
+                                                        ConnectionStatus (..))
+import           Database.Redis.Cluster                (NodeAddress (..))
+import           Database.Redis.Cluster.ConnectionPool (ConnectionPoolException (..))
+import           Database.Redis.Command                (ClientReplyModeUnsupported (..),
+                                                        ClientReplyUncertainWrite (..),
+                                                        ClientReplyValues (..),
+                                                        ClientState (..),
+                                                        RedisCommandClient (..),
+                                                        RedisCommands (..),
+                                                        encodeCommandBuilder,
+                                                        runRedisCommandClient,
+                                                        sendClientReplySkipAndCommand,
+                                                        sendCommandWithoutReply)
+import           Database.Redis.Internal.Multiplexer   (MultiplexerException (..))
+import           Database.Redis.Internal.MultiplexPool (MultiplexPoolException (..))
+import           Database.Redis.RedisError             (RedisClientError (..),
+                                                        RedisLifecycleFailure (..),
+                                                        RedisProtocolFailure (..),
+                                                        classifyRedisFailure)
+import           Database.Redis.Resp                   (RespData (..))
 import           Database.Redis.Standalone
-import           System.Timeout            (timeout)
+import           System.Timeout                        (timeout)
 import           Test.Hspec
 
 data MockClient (a :: ConnectionStatus) where
@@ -105,8 +115,133 @@ instance Client PhaseClient where
       CompleteTransfer     -> write payload
   receive (PhaseConnected _ _ _ _ replies _ _) = liftIO $ takeMVar replies
 
+-- | A connection whose socket fails on the first read.
+data ResetClient (a :: ConnectionStatus) where
+  ResetConnected :: !(IORef Int) -> ResetClient 'Connected
+
+instance Client ResetClient where
+  connect = error "ResetClient: connect not supported"
+  close (ResetConnected closeCount) =
+    liftIO $ atomicModifyIORef' closeCount $ \count -> (count + 1, ())
+  send _ _ = return ()
+  receive _ = liftIO $ throwIO $ userError "connection reset by peer"
+
 main :: IO ()
 main = hspec $ do
+  describe "The shared failure classifier" $ do
+    it "gives each library exception one public classification" $ do
+      classifyRedisFailure (toException deadMultiplexer)
+        `shouldBe` deadMultiplexerError
+      classifyRedisFailure (toException parseFailure)
+        `shouldBe` parseFailureError
+      classifyRedisFailure (toException MultiplexerConnectionClosed)
+        `shouldBe` RedisProtocolError RedisConnectionClosed
+      classifyRedisFailure (toException MultiplexPoolClosed)
+        `shouldBe` RedisLifecycleError RedisClientClosed
+      classifyRedisFailure (toException ConnectionPoolClosed)
+        `shouldBe` RedisLifecycleError RedisClientClosed
+      classifyRedisFailure (toException $ ClientReplyModeUnsupported OFF)
+        `shouldBe` RedisLifecycleError
+          (RedisUnsupportedOperation $ toException $ ClientReplyModeUnsupported OFF)
+
+    it "keeps classified errors and wraps unknown failures as transport failures" $ do
+      let unknown = toException $ userError "socket closed"
+      classifyRedisFailure (toException $ RedisServerError "ERR boom")
+        `shouldBe` RedisServerError "ERR boom"
+      classifyRedisFailure unknown `shouldBe` RedisTransportError unknown
+
+    it "still lets callers catch the concrete exception type" $ do
+      fromException (toException deadMultiplexer)
+        `shouldSatisfy` \caught -> case caught of
+          Just (MultiplexerDead "boom") -> True
+          _                             -> False
+      fromException (toException ConnectionPoolClosed)
+        `shouldBe` Just ConnectionPoolClosed
+      displayException (toException deadMultiplexer)
+        `shouldBe` displayException deadMultiplexer
+
+  describe "Failure classification across standalone runners" $ do
+    it "runStandaloneClient reports a dead multiplexer as a transport failure" $ do
+      (client, _, _, _) <- createCommandClient
+      result <- runStandaloneClient client
+        (liftIO $ throwIO deadMultiplexer :: StandaloneCommandClient ())
+      result `shouldBe` Left deadMultiplexerError
+      closeStandaloneClient client
+
+    it "runStandaloneClient reports a parse failure as a protocol failure" $ do
+      (client, _, _, _) <- createCommandClient
+      result <- runStandaloneClient client
+        (liftIO $ throwIO parseFailure :: StandaloneCommandClient ())
+      result `shouldBe` Left parseFailureError
+      closeStandaloneClient client
+
+    it "runRedis reports a dead multiplexer as a transport failure" $ do
+      (config, closeCount, _) <- mockConfig
+      result <- runRedis config
+        (liftIO $ throwIO deadMultiplexer :: StandaloneCommandClient ())
+      result `shouldBe` Left deadMultiplexerError
+      readIORef closeCount `shouldReturn` 1
+
+    it "runRedis reports a parse failure as a protocol failure" $ do
+      (config, closeCount, _) <- mockConfig
+      result <- runRedis config
+        (liftIO $ throwIO parseFailure :: StandaloneCommandClient ())
+      result `shouldBe` Left parseFailureError
+      readIORef closeCount `shouldReturn` 1
+
+    it "the sequential runner reports a dead multiplexer as a transport failure" $ do
+      connection <- mockConnection
+      result <- runRedisCommandClient (ClientState connection BS.empty)
+        (liftIO $ throwIO deadMultiplexer)
+      (result :: Either RedisClientError ()) `shouldBe` Left deadMultiplexerError
+
+    it "the sequential runner reports a parse failure as a protocol failure" $ do
+      connection <- mockConnection
+      result <- runRedisCommandClient (ClientState connection BS.empty)
+        (liftIO $ throwIO parseFailure)
+      (result :: Either RedisClientError ()) `shouldBe` Left parseFailureError
+
+  describe "runRedis" $ do
+    it "returns the reply and closes its transport once" $ do
+      (config, closeCount, replies) <- mockConfig
+      putMVar replies "+PONG\r\n"
+      result <- runRedis config (ping :: StandaloneCommandClient ByteString)
+      result `shouldBe` Right "PONG"
+      readIORef closeCount `shouldReturn` 1
+
+    it "returns a Redis error reply as a server error and still closes" $ do
+      (config, closeCount, replies) <- mockConfig
+      putMVar replies "-ERR boom\r\n"
+      result <- runRedis config (ping :: StandaloneCommandClient ByteString)
+      result `shouldBe` Left (RedisServerError "ERR boom")
+      readIORef closeCount `shouldReturn` 1
+
+    it "returns a connect failure as a setup failure" $ do
+      let failure = userError "connection refused"
+          config = StandaloneConfig
+            { standaloneNodeAddress = NodeAddress "127.0.0.1" 6379
+            , standaloneConnector = \_ -> throwIO failure :: IO (MockClient 'Connected)
+            , standaloneMultiplexerCount = 1
+            }
+      result <- runRedis config (ping :: StandaloneCommandClient ByteString)
+      result `shouldBe`
+        Left (RedisLifecycleError $ RedisSetupFailure $ toException failure)
+
+  describe "Standalone transport failure" $ do
+    it "is reported as a transport failure, not as a user close" $ do
+      closeCount <- newIORef 0
+      client <- createStandaloneClient
+        (const $ return $ ResetConnected closeCount)
+        (NodeAddress "127.0.0.1" 6379)
+      first <- runStandaloneClient client (ping :: StandaloneCommandClient ByteString)
+      first `shouldSatisfy` isTransportError
+      later <- runStandaloneClient client (ping :: StandaloneCommandClient ByteString)
+      later `shouldBe` Left deadMultiplexerAfterFailure
+
+      closeStandaloneClient client
+      closed <- runStandaloneClient client (ping :: StandaloneCommandClient ByteString)
+      closed `shouldBe` Left (RedisLifecycleError RedisClientClosed)
+
   describe "Standalone client lifecycle" $ do
     it "owns its transport, closes once, and remains terminal" $ do
       connectionCount <- newIORef (0 :: Int)
@@ -414,6 +549,45 @@ createPhaseClient phase closeGate closeFails = do
     , closeCount
     , replies
     )
+
+deadMultiplexer :: MultiplexerException
+deadMultiplexer = MultiplexerDead "boom"
+
+deadMultiplexerError :: RedisClientError
+deadMultiplexerError = RedisTransportError $ toException deadMultiplexer
+
+-- | What every call after a transport failure observes from the multiplexer.
+deadMultiplexerAfterFailure :: RedisClientError
+deadMultiplexerAfterFailure =
+  RedisTransportError $ toException $ MultiplexerDead "Multiplexer destroyed"
+
+parseFailure :: MultiplexerException
+parseFailure = MultiplexerParseError "bad frame"
+
+parseFailureError :: RedisClientError
+parseFailureError = RedisProtocolError $ RedisParseFailure "bad frame"
+
+isTransportError :: Either RedisClientError a -> Bool
+isTransportError (Left (RedisTransportError _)) = True
+isTransportError _                              = False
+
+mockConnection :: IO (MockClient 'Connected)
+mockConnection =
+  MockConnected <$> newIORef 0 <*> newEmptyMVar <*> newIORef BS.empty <*> newEmptyMVar
+
+mockConfig :: IO (StandaloneConfig MockClient, IORef Int, MVar ByteString)
+mockConfig = do
+  closeCount <- newIORef 0
+  replies <- newEmptyMVar
+  sent <- newIORef BS.empty
+  sentEvent <- newEmptyMVar
+  let config = StandaloneConfig
+        { standaloneNodeAddress = NodeAddress "127.0.0.1" 6379
+        , standaloneConnector =
+            const $ return $ MockConnected closeCount replies sent sentEvent
+        , standaloneMultiplexerCount = 1
+        }
+  return (config, closeCount, replies)
 
 isFailure :: Either SomeException a -> Bool
 isFailure (Left _)  = True

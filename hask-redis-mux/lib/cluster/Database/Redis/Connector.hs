@@ -59,25 +59,29 @@ module Database.Redis.Connector
   , clusterTLSConnectorWithTimeout
   ) where
 
-import           Control.Concurrent     (ThreadId, forkIOWithUnmask, throwTo)
-import           Control.Concurrent.STM (TVar, atomically, check, newTVarIO,
-                                         orElse, readTVar, registerDelay, retry,
-                                         writeTVar)
-import           Control.Exception      (Exception, SomeException, mask,
-                                         onException, throwIO, try)
-import           Control.Monad          (void)
-import           Data.IORef             (atomicModifyIORef', newIORef)
-import           Data.Maybe             (isNothing)
-import           Data.Typeable          (Typeable)
-import           Database.Redis.Client  (CleanupRegistrar,
-                                         Client (abort, connect),
-                                         ConnectionPhase (..),
-                                         ConnectionStatus (..), PhaseSetter,
-                                         PlainTextClient (NotConnectedPlainTextClient),
-                                         TLSClient (NotConnectedTLSClient, NotConnectedTLSClientWithHostname),
-                                         connectPlaintextWithCleanup,
-                                         connectTLSWithCleanup)
-import           Database.Redis.Cluster (NodeAddress (..))
+import           Control.Concurrent        (ThreadId, forkIOWithUnmask, throwTo)
+import           Control.Concurrent.STM    (TVar, atomically, check, newTVarIO,
+                                            orElse, readTVar, registerDelay,
+                                            retry, writeTVar)
+import           Control.Exception         (Exception (..), SomeException, mask,
+                                            onException, throwIO, try)
+import           Control.Monad             (void)
+import           Data.IORef                (atomicModifyIORef', newIORef)
+import           Data.Maybe                (isNothing)
+import           Data.Typeable             (Typeable)
+import           Database.Redis.Client     (CleanupRegistrar,
+                                            Client (abort, connect),
+                                            ConnectionPhase (..),
+                                            ConnectionStatus (..), PhaseSetter,
+                                            PlainTextClient (NotConnectedPlainTextClient),
+                                            TLSClient (NotConnectedTLSClient, NotConnectedTLSClientWithHostname),
+                                            connectPlaintextWithCleanup,
+                                            connectTLSWithCleanup)
+import           Database.Redis.Cluster    (NodeAddress (..))
+import           Database.Redis.RedisError (RedisClientError (..),
+                                            RedisFailure (..),
+                                            redisFailureFromException,
+                                            redisFailureToException)
 
 -- | A function that creates a connected client for a given node address.
 -- Used throughout the cluster layer to establish connections on demand.
@@ -104,7 +108,12 @@ data ConnectionSetupException = ConnectionSetupTimeout
   }
   deriving (Eq, Show, Typeable)
 
-instance Exception ConnectionSetupException
+instance Exception ConnectionSetupException where
+  toException = redisFailureToException
+  fromException = redisFailureFromException
+
+instance RedisFailure ConnectionSetupException where
+  redisFailure = RedisTransportError . toException
 
 -- | Bound one complete connector action by a wall-clock deadline in seconds.
 -- For the built-in plaintext connector this covers DNS, socket setup, and TCP

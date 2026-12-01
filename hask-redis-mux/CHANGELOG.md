@@ -2,6 +2,34 @@
 
 ## 0.3.0.0 -- Unreleased
 
+*   **One failure classifier for every runner**
+    *   `Database.Redis.RedisError` adds `classifyRedisFailure`, used by
+        `runRedis`, `runStandaloneClient`, `runRedisCommandClient` and the
+        cluster attempt loop. The same exception now becomes the same
+        `RedisClientError` whichever runner observed it.
+    *   Library exceptions declare their classification with the new
+        `RedisFailure` class and sit under `SomeRedisFailure` in the exception
+        hierarchy. Catching the concrete types (`MultiplexerException`,
+        `ConnectionPoolException`, `MultiplexPoolException`,
+        `ConnectionSetupException`, `ClusterAuthenticationException`,
+        `ClientReplyModeUnsupported`, `ClientReplyUncertainWrite`) is unchanged.
+    *   `runRedis` and the sequential runner now return a multiplexer parse
+        failure as `RedisProtocolError (RedisParseFailure _)` and a closed
+        connection as `RedisProtocolError RedisConnectionClosed`, as the
+        standalone and cluster runners already did.
+    *   **Behaviour change:** after a transport failure a standalone client
+        reports `RedisTransportError` (with the `MultiplexerDead` cause) instead
+        of `RedisClientClosed`. `RedisClientClosed` now means the client was
+        closed by its owner. The client still does not reconnect; see ADR-0007.
+*   **Commands are derived from one descriptor interpreter**
+    *   `RedisCommands` gains `interpretCommandDescriptor`, its only required
+        method. Every command method has a default built from
+        `redisCommandDefinitions`, so a backend implements one method instead
+        of about ninety, and adding a command no longer touches the
+        sequential, standalone and cluster backends.
+    *   **Breaking for custom backends:** an instance of `RedisCommands` must
+        define `interpretCommandDescriptor`.
+
 *   **Breaking: `ClusterTopology` is abstract**
     *   `Database.Redis` and `Database.Redis.Cluster` export `ClusterTopology`
         with no constructor or fields. `topologySlots` and `topologyAddresses`

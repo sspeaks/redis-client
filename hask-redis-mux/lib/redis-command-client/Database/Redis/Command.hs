@@ -60,7 +60,7 @@ module Database.Redis.Command
   , convertResp
   ) where
 
-import           Control.Exception         (Exception, SomeAsyncException,
+import           Control.Exception         (Exception (..), SomeAsyncException,
                                             SomeException, displayException,
                                             fromException, mask, throwIO,
                                             toException, try,
@@ -78,8 +78,11 @@ import           Database.Redis.Client     (Client (..), ConnectionStatus (..))
 import           Database.Redis.FromResp   (FromResp (..))
 import           Database.Redis.RedisError (RedisClientError (..),
                                             RedisClusterFailure (..),
+                                            RedisFailure (..),
                                             RedisLifecycleFailure (..),
                                             RedisProtocolFailure (..),
+                                            redisFailureFromException,
+                                            redisFailureToException,
                                             tryRedisClient)
 import           Database.Redis.Resp       (DecodeError (..), DecodeLimit (..),
                                             DecodeStep (..), Encodable (encode),
@@ -108,23 +111,7 @@ runRedisCommandClient
   -> RedisCommandClient client a
   -> IO (Either RedisClientError a)
 runRedisCommandClient state (RedisCommandClient action) =
-  fmap classifyCommandRunnerError $
-    tryRedisClient $ State.evalStateT action state
-
-classifyCommandRunnerError
-  :: Either RedisClientError a
-  -> Either RedisClientError a
-classifyCommandRunnerError
-  (Left (RedisTransportError cause))
-    | Just unsupported <- fromException cause =
-        Left $ RedisLifecycleError $ RedisUnsupportedOperation $
-          toException (unsupported :: ClientReplyModeUnsupported)
-    | Just uncertain <- fromException cause =
-        Left $ RedisLifecycleError $
-          RedisUncertainWrite
-            (clientReplyPrimaryError uncertain)
-            (clientReplyCloseError uncertain)
-classifyCommandRunnerError result = result
+  tryRedisClient $ State.evalStateT action state
 
 instance (Client client) => Functor (RedisCommandClient client) where
   fmap :: (a -> b) -> RedisCommandClient client a -> RedisCommandClient client b
@@ -159,74 +146,212 @@ instance (Client client) => MonadFail (RedisCommandClient client) where
 -- Keys and values use strict 'ByteString' to avoid O(n) String conversions.
 -- Command return types are polymorphic via 'FromResp', allowing typed results.
 class (MonadIO m) => RedisCommands m where
+  {-# MINIMAL interpretCommandDescriptor #-}
+  -- | Send one shared 'CommandDescriptor' and return its raw reply. This is
+  -- the only method a backend has to implement: every command below is
+  -- derived from it and from 'redisCommandDefinitions'.
+  interpretCommandDescriptor :: CommandDescriptor -> m RespData
+
   -- | Authenticate the current standalone physical connection. Cluster
   -- clients reject this operation; use construction-time cluster credentials.
   auth :: (FromResp a) => ByteString -> ByteString -> m a
+  auth a1 a2 =
+    interpretCommandDescriptorAs (definedAuth redisCommandDefinitions a1 a2)
   ping :: (FromResp a) => m a
+  ping =
+    interpretCommandDescriptorAs (definedPing redisCommandDefinitions)
   set :: (FromResp a) => ByteString -> ByteString -> m a
+  set a1 a2 =
+    interpretCommandDescriptorAs (definedSet redisCommandDefinitions a1 a2)
   get :: (FromResp a) => ByteString -> m a
+  get a1 =
+    interpretCommandDescriptorAs (definedGet redisCommandDefinitions a1)
   mget :: (FromResp a) => [ByteString] -> m a
+  mget a1 =
+    interpretCommandDescriptorAs (definedMget redisCommandDefinitions a1)
   setnx :: (FromResp a) => ByteString -> ByteString -> m a
+  setnx a1 a2 =
+    interpretCommandDescriptorAs (definedSetnx redisCommandDefinitions a1 a2)
   decr :: (FromResp a) => ByteString -> m a
+  decr a1 =
+    interpretCommandDescriptorAs (definedDecr redisCommandDefinitions a1)
   psetex :: (FromResp a) => ByteString -> Int -> ByteString -> m a
+  psetex a1 a2 a3 =
+    interpretCommandDescriptorAs (definedPsetex redisCommandDefinitions a1 a2 a3)
   bulkSet :: (FromResp a) => [(ByteString, ByteString)] -> m a
+  bulkSet a1 =
+    interpretCommandDescriptorAs (definedBulkSet redisCommandDefinitions a1)
   flushAll :: (FromResp a) => m a
+  flushAll =
+    interpretCommandDescriptorAs (definedFlushAll redisCommandDefinitions)
   dbsize :: (FromResp a) => m a
+  dbsize =
+    interpretCommandDescriptorAs (definedDbsize redisCommandDefinitions)
   del :: (FromResp a) => [ByteString] -> m a
+  del a1 =
+    interpretCommandDescriptorAs (definedDel redisCommandDefinitions a1)
   exists :: (FromResp a) => [ByteString] -> m a
+  exists a1 =
+    interpretCommandDescriptorAs (definedExists redisCommandDefinitions a1)
   incr :: (FromResp a) => ByteString -> m a
+  incr a1 =
+    interpretCommandDescriptorAs (definedIncr redisCommandDefinitions a1)
   append :: (FromResp a) => ByteString -> ByteString -> m a
+  append a1 a2 =
+    interpretCommandDescriptorAs (definedAppend redisCommandDefinitions a1 a2)
   strlen :: (FromResp a) => ByteString -> m a
+  strlen a1 =
+    interpretCommandDescriptorAs (definedStrlen redisCommandDefinitions a1)
   setex :: (FromResp a) => ByteString -> Int -> ByteString -> m a
+  setex a1 a2 a3 =
+    interpretCommandDescriptorAs (definedSetex redisCommandDefinitions a1 a2 a3)
   incrby :: (FromResp a) => ByteString -> Int -> m a
+  incrby a1 a2 =
+    interpretCommandDescriptorAs (definedIncrby redisCommandDefinitions a1 a2)
   decrby :: (FromResp a) => ByteString -> Int -> m a
+  decrby a1 a2 =
+    interpretCommandDescriptorAs (definedDecrby redisCommandDefinitions a1 a2)
   incrbyfloat :: (FromResp a) => ByteString -> Double -> m a
+  incrbyfloat a1 a2 =
+    interpretCommandDescriptorAs (definedIncrbyfloat redisCommandDefinitions a1 a2)
   getdel :: (FromResp a) => ByteString -> m a
+  getdel a1 =
+    interpretCommandDescriptorAs (definedGetdel redisCommandDefinitions a1)
   getex :: (FromResp a) => ByteString -> [ByteString] -> m a
+  getex a1 a2 =
+    interpretCommandDescriptorAs (definedGetex redisCommandDefinitions a1 a2)
   hset :: (FromResp a) => ByteString -> ByteString -> ByteString -> m a
+  hset a1 a2 a3 =
+    interpretCommandDescriptorAs (definedHset redisCommandDefinitions a1 a2 a3)
   hget :: (FromResp a) => ByteString -> ByteString -> m a
+  hget a1 a2 =
+    interpretCommandDescriptorAs (definedHget redisCommandDefinitions a1 a2)
   hmget :: (FromResp a) => ByteString -> [ByteString] -> m a
+  hmget a1 a2 =
+    interpretCommandDescriptorAs (definedHmget redisCommandDefinitions a1 a2)
   hexists :: (FromResp a) => ByteString -> ByteString -> m a
+  hexists a1 a2 =
+    interpretCommandDescriptorAs (definedHexists redisCommandDefinitions a1 a2)
   lpush :: (FromResp a) => ByteString -> [ByteString] -> m a
+  lpush a1 a2 =
+    interpretCommandDescriptorAs (definedLpush redisCommandDefinitions a1 a2)
   lrange :: (FromResp a) => ByteString -> Int -> Int -> m a
+  lrange a1 a2 a3 =
+    interpretCommandDescriptorAs (definedLrange redisCommandDefinitions a1 a2 a3)
   expire :: (FromResp a) => ByteString -> Int -> m a
+  expire a1 a2 =
+    interpretCommandDescriptorAs (definedExpire redisCommandDefinitions a1 a2)
   ttl :: (FromResp a) => ByteString -> m a
+  ttl a1 =
+    interpretCommandDescriptorAs (definedTtl redisCommandDefinitions a1)
   persist :: (FromResp a) => ByteString -> m a
+  persist a1 =
+    interpretCommandDescriptorAs (definedPersist redisCommandDefinitions a1)
   keyType :: (FromResp a) => ByteString -> m a
+  keyType a1 =
+    interpretCommandDescriptorAs (definedKeyType redisCommandDefinitions a1)
   rename :: (FromResp a) => ByteString -> ByteString -> m a
+  rename a1 a2 =
+    interpretCommandDescriptorAs (definedRename redisCommandDefinitions a1 a2)
   renamenx :: (FromResp a) => ByteString -> ByteString -> m a
+  renamenx a1 a2 =
+    interpretCommandDescriptorAs (definedRenamenx redisCommandDefinitions a1 a2)
   unlink :: (FromResp a) => [ByteString] -> m a
+  unlink a1 =
+    interpretCommandDescriptorAs (definedUnlink redisCommandDefinitions a1)
   pfadd :: (FromResp a) => ByteString -> [ByteString] -> m a
+  pfadd a1 a2 =
+    interpretCommandDescriptorAs (definedPfadd redisCommandDefinitions a1 a2)
   pfcount :: (FromResp a) => [ByteString] -> m a
+  pfcount a1 =
+    interpretCommandDescriptorAs (definedPfcount redisCommandDefinitions a1)
   pfmerge :: (FromResp a) => ByteString -> [ByteString] -> m a
+  pfmerge a1 a2 =
+    interpretCommandDescriptorAs (definedPfmerge redisCommandDefinitions a1 a2)
   rpush :: (FromResp a) => ByteString -> [ByteString] -> m a
+  rpush a1 a2 =
+    interpretCommandDescriptorAs (definedRpush redisCommandDefinitions a1 a2)
   lpop :: (FromResp a) => ByteString -> m a
+  lpop a1 =
+    interpretCommandDescriptorAs (definedLpop redisCommandDefinitions a1)
   rpop :: (FromResp a) => ByteString -> m a
+  rpop a1 =
+    interpretCommandDescriptorAs (definedRpop redisCommandDefinitions a1)
   sadd :: (FromResp a) => ByteString -> [ByteString] -> m a
+  sadd a1 a2 =
+    interpretCommandDescriptorAs (definedSadd redisCommandDefinitions a1 a2)
   smembers :: (FromResp a) => ByteString -> m a
+  smembers a1 =
+    interpretCommandDescriptorAs (definedSmembers redisCommandDefinitions a1)
   scard :: (FromResp a) => ByteString -> m a
+  scard a1 =
+    interpretCommandDescriptorAs (definedScard redisCommandDefinitions a1)
   sismember :: (FromResp a) => ByteString -> ByteString -> m a
+  sismember a1 a2 =
+    interpretCommandDescriptorAs (definedSismember redisCommandDefinitions a1 a2)
   srem :: (FromResp a) => ByteString -> [ByteString] -> m a
+  srem a1 a2 =
+    interpretCommandDescriptorAs (definedSrem redisCommandDefinitions a1 a2)
   sdiff :: (FromResp a) => [ByteString] -> m a
+  sdiff a1 =
+    interpretCommandDescriptorAs (definedSdiff redisCommandDefinitions a1)
   sinter :: (FromResp a) => [ByteString] -> m a
+  sinter a1 =
+    interpretCommandDescriptorAs (definedSinter redisCommandDefinitions a1)
   sunion :: (FromResp a) => [ByteString] -> m a
+  sunion a1 =
+    interpretCommandDescriptorAs (definedSunion redisCommandDefinitions a1)
   spop :: (FromResp a) => ByteString -> m a
+  spop a1 =
+    interpretCommandDescriptorAs (definedSpop redisCommandDefinitions a1)
   srandmember :: (FromResp a) => ByteString -> m a
+  srandmember a1 =
+    interpretCommandDescriptorAs (definedSrandmember redisCommandDefinitions a1)
   hdel :: (FromResp a) => ByteString -> [ByteString] -> m a
+  hdel a1 a2 =
+    interpretCommandDescriptorAs (definedHdel redisCommandDefinitions a1 a2)
   hkeys :: (FromResp a) => ByteString -> m a
+  hkeys a1 =
+    interpretCommandDescriptorAs (definedHkeys redisCommandDefinitions a1)
   hvals :: (FromResp a) => ByteString -> m a
+  hvals a1 =
+    interpretCommandDescriptorAs (definedHvals redisCommandDefinitions a1)
   hgetall :: (FromResp a) => ByteString -> m a
+  hgetall a1 =
+    interpretCommandDescriptorAs (definedHgetall redisCommandDefinitions a1)
   hlen :: (FromResp a) => ByteString -> m a
+  hlen a1 =
+    interpretCommandDescriptorAs (definedHlen redisCommandDefinitions a1)
   hsetnx :: (FromResp a) => ByteString -> ByteString -> ByteString -> m a
+  hsetnx a1 a2 a3 =
+    interpretCommandDescriptorAs (definedHsetnx redisCommandDefinitions a1 a2 a3)
   hincrby :: (FromResp a) => ByteString -> ByteString -> Int -> m a
+  hincrby a1 a2 a3 =
+    interpretCommandDescriptorAs (definedHincrby redisCommandDefinitions a1 a2 a3)
   hincrbyfloat :: (FromResp a) => ByteString -> ByteString -> Double -> m a
+  hincrbyfloat a1 a2 a3 =
+    interpretCommandDescriptorAs (definedHincrbyfloat redisCommandDefinitions a1 a2 a3)
   llen :: (FromResp a) => ByteString -> m a
+  llen a1 =
+    interpretCommandDescriptorAs (definedLlen redisCommandDefinitions a1)
   lindex :: (FromResp a) => ByteString -> Int -> m a
+  lindex a1 a2 =
+    interpretCommandDescriptorAs (definedLindex redisCommandDefinitions a1 a2)
   linsert :: (FromResp a) => ByteString -> ByteString -> ByteString -> ByteString -> m a
+  linsert a1 a2 a3 a4 =
+    interpretCommandDescriptorAs (definedLinsert redisCommandDefinitions a1 a2 a3 a4)
   lset :: (FromResp a) => ByteString -> Int -> ByteString -> m a
+  lset a1 a2 a3 =
+    interpretCommandDescriptorAs (definedLset redisCommandDefinitions a1 a2 a3)
   ltrim :: (FromResp a) => ByteString -> Int -> Int -> m a
+  ltrim a1 a2 a3 =
+    interpretCommandDescriptorAs (definedLtrim redisCommandDefinitions a1 a2 a3)
   lrem :: (FromResp a) => ByteString -> Int -> ByteString -> m a
+  lrem a1 a2 a3 =
+    interpretCommandDescriptorAs (definedLrem redisCommandDefinitions a1 a2 a3)
   clientSetInfo :: (FromResp a) => [ByteString] -> m a
+  clientSetInfo a1 =
+    interpretCommandDescriptorAs (definedClientSetInfo redisCommandDefinitions a1)
   -- | Change Redis reply behavior for the current physical connection.
   --
   -- @ON@ returns its server reply. @OFF@ is supported only by a dedicated
@@ -246,27 +371,79 @@ class (MonadIO m) => RedisCommands m where
   -- 'sendClientReplySkipAndCommand' on a dedicated sequential connection to
   -- atomically bind it to the command whose reply Redis suppresses.
   clientReply :: ClientReplyValues -> m (Maybe RespData)
+  clientReply ON =
+    Just <$> interpretCommandDescriptor
+      (definedClientReplyOn redisCommandDefinitions)
+  clientReply mode = liftIO $ throwIO $ ClientReplyModeUnsupported mode
   zadd :: (FromResp a) => ByteString -> [(Int, ByteString)] -> m a
+  zadd a1 a2 =
+    interpretCommandDescriptorAs (definedZadd redisCommandDefinitions a1 a2)
   zrange :: (FromResp a) => ByteString -> Int -> Int -> Bool -> m a
+  zrange a1 a2 a3 a4 =
+    interpretCommandDescriptorAs (definedZrange redisCommandDefinitions a1 a2 a3 a4)
   zrem :: (FromResp a) => ByteString -> [ByteString] -> m a
+  zrem a1 a2 =
+    interpretCommandDescriptorAs (definedZrem redisCommandDefinitions a1 a2)
   zcard :: (FromResp a) => ByteString -> m a
+  zcard a1 =
+    interpretCommandDescriptorAs (definedZcard redisCommandDefinitions a1)
   zscore :: (FromResp a) => ByteString -> ByteString -> m a
+  zscore a1 a2 =
+    interpretCommandDescriptorAs (definedZscore redisCommandDefinitions a1 a2)
   zrank :: (FromResp a) => ByteString -> ByteString -> m a
+  zrank a1 a2 =
+    interpretCommandDescriptorAs (definedZrank redisCommandDefinitions a1 a2)
   zrevrank :: (FromResp a) => ByteString -> ByteString -> m a
+  zrevrank a1 a2 =
+    interpretCommandDescriptorAs (definedZrevrank redisCommandDefinitions a1 a2)
   zcount :: (FromResp a) => ByteString -> ByteString -> ByteString -> m a
+  zcount a1 a2 a3 =
+    interpretCommandDescriptorAs (definedZcount redisCommandDefinitions a1 a2 a3)
   zincrby :: (FromResp a) => ByteString -> Double -> ByteString -> m a
+  zincrby a1 a2 a3 =
+    interpretCommandDescriptorAs (definedZincrby redisCommandDefinitions a1 a2 a3)
   zrangestore :: (FromResp a) => ByteString -> ByteString -> ByteString -> ByteString -> [ByteString] -> m a
+  zrangestore a1 a2 a3 a4 a5 =
+    interpretCommandDescriptorAs (definedZrangestore redisCommandDefinitions a1 a2 a3 a4 a5)
   geoadd :: (FromResp a) => ByteString -> [(Double, Double, ByteString)] -> m a
+  geoadd a1 a2 =
+    interpretCommandDescriptorAs (definedGeoadd redisCommandDefinitions a1 a2)
   geodist :: (FromResp a) => ByteString -> ByteString -> ByteString -> Maybe GeoUnit -> m a
+  geodist a1 a2 a3 a4 =
+    interpretCommandDescriptorAs (definedGeodist redisCommandDefinitions a1 a2 a3 a4)
   geohash :: (FromResp a) => ByteString -> [ByteString] -> m a
+  geohash a1 a2 =
+    interpretCommandDescriptorAs (definedGeohash redisCommandDefinitions a1 a2)
   geopos :: (FromResp a) => ByteString -> [ByteString] -> m a
+  geopos a1 a2 =
+    interpretCommandDescriptorAs (definedGeopos redisCommandDefinitions a1 a2)
   georadius :: (FromResp a) => ByteString -> Double -> Double -> Double -> GeoUnit -> [GeoRadiusFlag] -> m a
+  georadius a1 a2 a3 a4 a5 a6 =
+    interpretCommandDescriptorAs (definedGeoradius redisCommandDefinitions a1 a2 a3 a4 a5 a6)
   georadiusRo :: (FromResp a) => ByteString -> Double -> Double -> Double -> GeoUnit -> [GeoRadiusFlag] -> m a
+  georadiusRo a1 a2 a3 a4 a5 a6 =
+    interpretCommandDescriptorAs (definedGeoradiusRo redisCommandDefinitions a1 a2 a3 a4 a5 a6)
   georadiusByMember :: (FromResp a) => ByteString -> ByteString -> Double -> GeoUnit -> [GeoRadiusFlag] -> m a
+  georadiusByMember a1 a2 a3 a4 a5 =
+    interpretCommandDescriptorAs (definedGeoradiusByMember redisCommandDefinitions a1 a2 a3 a4 a5)
   georadiusByMemberRo :: (FromResp a) => ByteString -> ByteString -> Double -> GeoUnit -> [GeoRadiusFlag] -> m a
+  georadiusByMemberRo a1 a2 a3 a4 a5 =
+    interpretCommandDescriptorAs (definedGeoradiusByMemberRo redisCommandDefinitions a1 a2 a3 a4 a5)
   geosearch :: (FromResp a) => ByteString -> GeoSearchFrom -> GeoSearchBy -> [GeoSearchOption] -> m a
+  geosearch a1 a2 a3 a4 =
+    interpretCommandDescriptorAs (definedGeosearch redisCommandDefinitions a1 a2 a3 a4)
   geosearchstore :: (FromResp a) => ByteString -> ByteString -> GeoSearchFrom -> GeoSearchBy -> [GeoSearchOption] -> Bool -> m a
+  geosearchstore a1 a2 a3 a4 a5 a6 =
+    interpretCommandDescriptorAs (definedGeosearchstore redisCommandDefinitions a1 a2 a3 a4 a5 a6)
   clusterSlots :: (FromResp a) => m a
+  clusterSlots =
+    interpretCommandDescriptorAs (definedClusterSlots redisCommandDefinitions)
+
+-- | Run a command descriptor through the backend and convert its reply.
+interpretCommandDescriptorAs
+  :: (RedisCommands m, FromResp a) => CommandDescriptor -> m a
+interpretCommandDescriptorAs descriptor =
+  interpretCommandDescriptor descriptor >>= convertResp
 
 -- | Shared command-routing intent for Redis command backends.
 data CommandRoute
@@ -816,7 +993,13 @@ data ClientReplyModeUnsupported
   = ClientReplyModeUnsupported ClientReplyValues
   deriving (Eq, Show, Typeable)
 
-instance Exception ClientReplyModeUnsupported
+instance Exception ClientReplyModeUnsupported where
+  toException = redisFailureToException
+  fromException = redisFailureFromException
+
+instance RedisFailure ClientReplyModeUnsupported where
+  redisFailure unsupported =
+    RedisLifecycleError $ RedisUnsupportedOperation $ toException unsupported
 
 -- | Both an atomic @CLIENT REPLY SKIP@ transfer and its required connection
 -- close failed synchronously. The primary transfer error and cleanup error are
@@ -842,144 +1025,19 @@ instance Show ClientReplyUncertainWrite where
       ++ "\nConnection close also failed: "
       ++ displayException (clientReplyCloseError failure)
 
-instance Exception ClientReplyUncertainWrite
+instance Exception ClientReplyUncertainWrite where
+  toException = redisFailureToException
+  fromException = redisFailureFromException
+
+instance RedisFailure ClientReplyUncertainWrite where
+  redisFailure uncertain =
+    RedisLifecycleError $
+      RedisUncertainWrite
+        (clientReplyPrimaryError uncertain)
+        (clientReplyCloseError uncertain)
 
 instance (Client client) => RedisCommands (RedisCommandClient client) where
-  auth username password =
-    executeCommandDescriptorAs (definedAuth redisCommandDefinitions username password)
-  ping =
-    executeCommandDescriptorAs (definedPing redisCommandDefinitions)
-  set key value =
-    executeCommandDescriptorAs (definedSet redisCommandDefinitions key value)
-  get key =
-    executeCommandDescriptorAs (definedGet redisCommandDefinitions key)
-  mget keys =
-    executeCommandDescriptorAs (definedMget redisCommandDefinitions keys)
-  setnx key value =
-    executeCommandDescriptorAs (definedSetnx redisCommandDefinitions key value)
-  decr key =
-    executeCommandDescriptorAs (definedDecr redisCommandDefinitions key)
-  append key value =
-    executeCommandDescriptorAs (definedAppend redisCommandDefinitions key value)
-  strlen key =
-    executeCommandDescriptorAs (definedStrlen redisCommandDefinitions key)
-  setex key seconds value =
-    executeCommandDescriptorAs (definedSetex redisCommandDefinitions key seconds value)
-  incrby key amount =
-    executeCommandDescriptorAs (definedIncrby redisCommandDefinitions key amount)
-  decrby key amount =
-    executeCommandDescriptorAs (definedDecrby redisCommandDefinitions key amount)
-  incrbyfloat key amount =
-    executeCommandDescriptorAs (definedIncrbyfloat redisCommandDefinitions key amount)
-  getdel key =
-    executeCommandDescriptorAs (definedGetdel redisCommandDefinitions key)
-  getex key opts =
-    executeCommandDescriptorAs (definedGetex redisCommandDefinitions key opts)
-  psetex key milliseconds value =
-    executeCommandDescriptorAs (definedPsetex redisCommandDefinitions key milliseconds value)
-  bulkSet pairs =
-    executeCommandDescriptorAs (definedBulkSet redisCommandDefinitions pairs)
-  flushAll =
-    executeCommandDescriptorAs (definedFlushAll redisCommandDefinitions)
-  dbsize =
-    executeCommandDescriptorAs (definedDbsize redisCommandDefinitions)
-  del keys =
-    executeCommandDescriptorAs (definedDel redisCommandDefinitions keys)
-  exists keys =
-    executeCommandDescriptorAs (definedExists redisCommandDefinitions keys)
-  incr key =
-    executeCommandDescriptorAs (definedIncr redisCommandDefinitions key)
-  hset key field value =
-    executeCommandDescriptorAs (definedHset redisCommandDefinitions key field value)
-  hget key field =
-    executeCommandDescriptorAs (definedHget redisCommandDefinitions key field)
-  hmget key fields =
-    executeCommandDescriptorAs (definedHmget redisCommandDefinitions key fields)
-  hexists key field =
-    executeCommandDescriptorAs (definedHexists redisCommandDefinitions key field)
-  lpush key values =
-    executeCommandDescriptorAs (definedLpush redisCommandDefinitions key values)
-  lrange key start stop =
-    executeCommandDescriptorAs (definedLrange redisCommandDefinitions key start stop)
-  expire key seconds =
-    executeCommandDescriptorAs (definedExpire redisCommandDefinitions key seconds)
-  ttl key =
-    executeCommandDescriptorAs (definedTtl redisCommandDefinitions key)
-  persist key =
-    executeCommandDescriptorAs (definedPersist redisCommandDefinitions key)
-  keyType key =
-    executeCommandDescriptorAs (definedKeyType redisCommandDefinitions key)
-  rename key newkey =
-    executeCommandDescriptorAs (definedRename redisCommandDefinitions key newkey)
-  renamenx key newkey =
-    executeCommandDescriptorAs (definedRenamenx redisCommandDefinitions key newkey)
-  unlink keys =
-    executeCommandDescriptorAs (definedUnlink redisCommandDefinitions keys)
-  pfadd key elements =
-    executeCommandDescriptorAs (definedPfadd redisCommandDefinitions key elements)
-  pfcount keys =
-    executeCommandDescriptorAs (definedPfcount redisCommandDefinitions keys)
-  pfmerge destkey sourcekeys =
-    executeCommandDescriptorAs (definedPfmerge redisCommandDefinitions destkey sourcekeys)
-  rpush key values =
-    executeCommandDescriptorAs (definedRpush redisCommandDefinitions key values)
-  lpop key =
-    executeCommandDescriptorAs (definedLpop redisCommandDefinitions key)
-  rpop key =
-    executeCommandDescriptorAs (definedRpop redisCommandDefinitions key)
-  sadd key members =
-    executeCommandDescriptorAs (definedSadd redisCommandDefinitions key members)
-  smembers key =
-    executeCommandDescriptorAs (definedSmembers redisCommandDefinitions key)
-  scard key =
-    executeCommandDescriptorAs (definedScard redisCommandDefinitions key)
-  sismember key member =
-    executeCommandDescriptorAs (definedSismember redisCommandDefinitions key member)
-  srem key members =
-    executeCommandDescriptorAs (definedSrem redisCommandDefinitions key members)
-  sdiff keys =
-    executeCommandDescriptorAs (definedSdiff redisCommandDefinitions keys)
-  sinter keys =
-    executeCommandDescriptorAs (definedSinter redisCommandDefinitions keys)
-  sunion keys =
-    executeCommandDescriptorAs (definedSunion redisCommandDefinitions keys)
-  spop key =
-    executeCommandDescriptorAs (definedSpop redisCommandDefinitions key)
-  srandmember key =
-    executeCommandDescriptorAs (definedSrandmember redisCommandDefinitions key)
-  hdel key fields =
-    executeCommandDescriptorAs (definedHdel redisCommandDefinitions key fields)
-  hkeys key =
-    executeCommandDescriptorAs (definedHkeys redisCommandDefinitions key)
-  hvals key =
-    executeCommandDescriptorAs (definedHvals redisCommandDefinitions key)
-  hgetall key =
-    executeCommandDescriptorAs (definedHgetall redisCommandDefinitions key)
-  hlen key =
-    executeCommandDescriptorAs (definedHlen redisCommandDefinitions key)
-  hsetnx key field value =
-    executeCommandDescriptorAs (definedHsetnx redisCommandDefinitions key field value)
-  hincrby key field amount =
-    executeCommandDescriptorAs (definedHincrby redisCommandDefinitions key field amount)
-  hincrbyfloat key field amount =
-    executeCommandDescriptorAs (definedHincrbyfloat redisCommandDefinitions key field amount)
-  llen key =
-    executeCommandDescriptorAs (definedLlen redisCommandDefinitions key)
-  lindex key index =
-    executeCommandDescriptorAs (definedLindex redisCommandDefinitions key index)
-  linsert key pos pivot element =
-    executeCommandDescriptorAs (definedLinsert redisCommandDefinitions key pos pivot element)
-  lset key index element =
-    executeCommandDescriptorAs (definedLset redisCommandDefinitions key index element)
-  ltrim key start stop =
-    executeCommandDescriptorAs (definedLtrim redisCommandDefinitions key start stop)
-  lrem key count element =
-    executeCommandDescriptorAs (definedLrem redisCommandDefinitions key count element)
-  clientSetInfo info =
-    executeCommandDescriptorAs (definedClientSetInfo redisCommandDefinitions info)
-  clusterSlots =
-    executeCommandDescriptorAs (definedClusterSlots redisCommandDefinitions)
-
+  interpretCommandDescriptor = executeCommandDescriptor
   clientReply val = do
     case val of
       ON ->
@@ -989,52 +1047,6 @@ instance (Client client) => RedisCommands (RedisCommandClient client) where
           (commandDescriptorFrame $ definedClientReplyOff redisCommandDefinitions)
         return Nothing
       SKIP -> liftIO $ throwIO (ClientReplyModeUnsupported SKIP)
-  zadd key members =
-    executeCommandDescriptorAs (definedZadd redisCommandDefinitions key members)
-  zrange key start stop withScores =
-    executeCommandDescriptorAs (definedZrange redisCommandDefinitions key start stop withScores)
-  zrem key members =
-    executeCommandDescriptorAs (definedZrem redisCommandDefinitions key members)
-  zcard key =
-    executeCommandDescriptorAs (definedZcard redisCommandDefinitions key)
-  zscore key member =
-    executeCommandDescriptorAs (definedZscore redisCommandDefinitions key member)
-  zrank key member =
-    executeCommandDescriptorAs (definedZrank redisCommandDefinitions key member)
-  zrevrank key member =
-    executeCommandDescriptorAs (definedZrevrank redisCommandDefinitions key member)
-  zcount key minScore maxScore =
-    executeCommandDescriptorAs (definedZcount redisCommandDefinitions key minScore maxScore)
-  zincrby key increment member =
-    executeCommandDescriptorAs (definedZincrby redisCommandDefinitions key increment member)
-  zrangestore dst src minVal maxVal opts =
-    executeCommandDescriptorAs (definedZrangestore redisCommandDefinitions dst src minVal maxVal opts)
-  geoadd key entries =
-    executeCommandDescriptorAs (definedGeoadd redisCommandDefinitions key entries)
-  geodist key member1 member2 unit =
-    executeCommandDescriptorAs (definedGeodist redisCommandDefinitions key member1 member2 unit)
-  geohash key members =
-    executeCommandDescriptorAs (definedGeohash redisCommandDefinitions key members)
-  geopos key members =
-    executeCommandDescriptorAs (definedGeopos redisCommandDefinitions key members)
-  georadius key longitude latitude radius unit flags =
-    executeCommandDescriptorAs
-      (definedGeoradius redisCommandDefinitions key longitude latitude radius unit flags)
-  georadiusRo key longitude latitude radius unit flags =
-    executeCommandDescriptorAs
-      (definedGeoradiusRo redisCommandDefinitions key longitude latitude radius unit flags)
-  georadiusByMember key member radius unit flags =
-    executeCommandDescriptorAs
-      (definedGeoradiusByMember redisCommandDefinitions key member radius unit flags)
-  georadiusByMemberRo key member radius unit flags =
-    executeCommandDescriptorAs
-      (definedGeoradiusByMemberRo redisCommandDefinitions key member radius unit flags)
-  geosearch key fromSpec bySpec options =
-    executeCommandDescriptorAs
-      (definedGeosearch redisCommandDefinitions key fromSpec bySpec options)
-  geosearchstore dest source fromSpec bySpec options storeDist =
-    executeCommandDescriptorAs
-      (definedGeosearchstore redisCommandDefinitions dest source fromSpec bySpec options storeDist)
 
 -- | Receive exactly one RESP value, fetching more bytes from the connection as needed.
 -- Throws 'ParseError' on malformed data and 'ConnectionClosed' if the remote end hangs up.
