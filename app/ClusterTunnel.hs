@@ -8,6 +8,7 @@ module ClusterTunnel
   , servePinnedProxyWith
   , SmartProxyFrameResult (..)
   , smartProxyFrameLimit
+  , smartProxyDecoder
   , parseSmartProxyFrames
   , PinnedProxyLogMode (..)
   , PinnedProxyLogEntry (..)
@@ -17,58 +18,63 @@ module ClusterTunnel
   , initialPinnedRequestScanner
   , scanPinnedRequests
   , PinnedResponseResult (..)
+  , PinnedResponseState
   , pinnedResponseFrameLimit
+  , initialPinnedResponseState
+  , pinnedResponseStateWithLimit
+  , pinnedResponseIdle
   , parsePinnedResponses
-  , parsePinnedResponsesWithLimit
   ) where
 
-import           Control.Concurrent               (MVar, forkIO, newEmptyMVar,
-                                                   putMVar, takeMVar)
-import           Control.Concurrent.Async         (cancel, waitCatch,
-                                                   waitEitherCatch, withAsync)
-import           Control.Exception                (SomeException, bracket,
-                                                   finally, throwIO, try)
-import           Control.Monad                    (forever, replicateM_, void,
-                                                   when)
-import qualified Data.Attoparsec.ByteString       as StrictParse
-import qualified Data.Attoparsec.ByteString.Char8 as Char8
-import qualified Data.ByteString                  as BS
-import qualified Data.ByteString.Builder          as Builder
-import qualified Data.ByteString.Char8            as BS8
-import qualified Data.ByteString.Lazy             as LBS
-import           Data.Char                        (toUpper)
-import           Data.Foldable                    (toList)
-import           Data.IORef                       (IORef, atomicModifyIORef',
-                                                   newIORef, readIORef)
-import           Data.List                        (intercalate)
-import qualified Data.Map.Strict                  as Map
-import           Data.Sequence                    ((|>))
-import qualified Data.Sequence                    as Seq
-import           Database.Redis.Client            (Client (..),
-                                                   ConnectionStatus (..))
-import           Database.Redis.Cluster           (NodeAddress (..))
-import           Database.Redis.Cluster.Client    (ClusterClient,
-                                                   RedirectionInfo (..),
-                                                   clusterMasterAddresses,
-                                                   connectClusterNode,
-                                                   forwardClusterFrame,
-                                                   parseRedirectionError)
-import           Database.Redis.Resp              (Encodable (encode),
-                                                   RespData (..))
-import qualified Database.Redis.Resp              as Resp
-import           Network.Socket                   (Family (..), SockAddr (..),
-                                                   Socket, SocketOption (..),
-                                                   SocketType (..), bind,
-                                                   defaultProtocol, listen,
-                                                   setSocketOption, socket,
-                                                   tupleToHostAddress)
-import qualified Network.Socket                   as S
-import           Network.Socket.ByteString        (recv, sendAll)
-import           System.IO                        (BufferMode (LineBuffering),
-                                                   hFlush, hSetBuffering,
-                                                   stdout)
-import           System.Timeout                   (timeout)
-import           Text.Printf                      (printf)
+import           Control.Concurrent            (MVar, forkIO, newEmptyMVar,
+                                                putMVar, takeMVar)
+import           Control.Concurrent.Async      (cancel, waitCatch,
+                                                waitEitherCatch, withAsync)
+import           Control.Exception             (SomeException, bracket, finally,
+                                                throwIO, try)
+import           Control.Monad                 (forever, void, when)
+import qualified Data.ByteString               as BS
+import qualified Data.ByteString.Builder       as Builder
+import qualified Data.ByteString.Char8         as BS8
+import qualified Data.ByteString.Lazy          as LBS
+import           Data.Char                     (toUpper)
+import           Data.Either                   (isRight)
+import           Data.Foldable                 (toList)
+import           Data.IORef                    (IORef, atomicModifyIORef',
+                                                newIORef, readIORef)
+import           Data.List                     (foldl')
+import qualified Data.Map.Strict               as Map
+import           Data.Sequence                 ((|>))
+import qualified Data.Sequence                 as Seq
+import           Database.Redis.Client         (Client (..),
+                                                ConnectionStatus (..))
+import           Database.Redis.Cluster        (NodeAddress (..))
+import           Database.Redis.Cluster.Client (ClusterClient,
+                                                RedirectionInfo (..),
+                                                clusterMasterAddresses,
+                                                connectClusterNode,
+                                                forwardClusterFrame,
+                                                parseRedirectionError)
+import           Database.Redis.Resp           (DecodeError (..),
+                                                DecodeLimit (..), Decoder,
+                                                Encodable (encode),
+                                                RespData (..), RespFrame (..),
+                                                feedDecoder, finishDecoder,
+                                                newDecoder, renderDecodeError,
+                                                respFrameGrammar,
+                                                respValueGrammar)
+import           Network.Socket                (Family (..), SockAddr (..),
+                                                Socket, SocketOption (..),
+                                                SocketType (..), bind,
+                                                defaultProtocol, listen,
+                                                setSocketOption, socket,
+                                                tupleToHostAddress)
+import qualified Network.Socket                as S
+import           Network.Socket.ByteString     (recv, sendAll)
+import           System.IO                     (BufferMode (LineBuffering),
+                                                hFlush, hSetBuffering, stdout)
+import           System.Timeout                (timeout)
+import           Text.Printf                   (printf)
 
 data PinnedProxyLogMode
   = PinnedProxyLifecycleOnly
@@ -209,21 +215,21 @@ handleSmartProxyClient :: (Client client) =>
   Socket ->
   IO ()
 handleSmartProxyClient clusterClient clientSock = do
-  loop BS.empty
+  loop smartProxyDecoder
   where
-    loop remainder = do
+    loop decoder = do
       -- Receive data from client
       dat <- recv clientSock 4096
       if BS.null dat
         then do
-          when (not $ BS.null remainder) $
+          when (not $ isRight $ finishDecoder decoder) $
             putStrLn "Client disconnected with incomplete RESP command"
           putStrLn "Client disconnected"
         else
-          case parseSmartProxyFrames remainder dat of
-            SmartProxyFrames commands nextRemainder -> do
+          case parseSmartProxyFrames decoder dat of
+            SmartProxyFrames commands nextDecoder -> do
               mapM_ executeCommand commands
-              loop nextRemainder
+              loop nextDecoder
             SmartProxyFrameError commands err -> do
               mapM_ executeCommand commands
               printf "Failed to parse RESP: %s\n" err
@@ -248,44 +254,26 @@ smartProxyFrameLimit = 1024 * 1024
 -- ordering, while the caller must terminate the connection without using bytes
 -- after the invalid frame.
 data SmartProxyFrameResult
-  = SmartProxyFrames ![RespData] !BS.ByteString
+  = SmartProxyFrames ![RespData] !(Decoder RespData)
   | SmartProxyFrameError ![RespData] !String
-  deriving (Eq, Show)
 
--- | Append a TCP chunk to the pending request bytes and extract every complete
--- RESP frame.  The incomplete suffix is retained for the next socket read.
+-- | A request decoder at a frame boundary, bounded by 'smartProxyFrameLimit'.
+smartProxyDecoder :: Decoder RespData
+smartProxyDecoder = newDecoder respValueGrammar (MaxFrameBytes smartProxyFrameLimit)
+
+-- | Feed a TCP chunk to the request decoder and extract every complete RESP
+-- frame.  The returned decoder holds any incomplete frame for the next read.
 parseSmartProxyFrames ::
-  BS.ByteString ->
+  Decoder RespData ->
   BS.ByteString ->
   SmartProxyFrameResult
-parseSmartProxyFrames pending chunk = drain [] (pending <> chunk)
-  where
-    drain frames input =
-      case BS.uncons input of
-        Just (prefix, _)
-          | prefix `notElem` validRespPrefixes ->
-              SmartProxyFrameError
-                (reverse frames)
-                "invalid RESP frame: unknown data type prefix"
-        _ -> case StrictParse.parse Resp.parseRespData input of
-          StrictParse.Done remaining frame
-            | BS.length input - BS.length remaining > smartProxyFrameLimit ->
-                SmartProxyFrameError
-                  (reverse frames)
-                  "request frame exceeds 1048576 byte limit"
-            | otherwise -> drain (frame : frames) remaining
-          StrictParse.Partial _
-            | BS.length input > smartProxyFrameLimit ->
-                SmartProxyFrameError
-                  (reverse frames)
-                  "request frame exceeds 1048576 byte limit"
-            | otherwise -> SmartProxyFrames (reverse frames) input
-          StrictParse.Fail _ contexts message ->
-              SmartProxyFrameError
-                (reverse frames)
-                ("invalid RESP frame: " ++ intercalate ", " contexts ++ ": " ++ message)
-
-    validRespPrefixes = [43, 45, 58, 36, 42, 126, 37]
+parseSmartProxyFrames decoder chunk =
+  case feedDecoder decoder chunk of
+    (frames, Right next) -> SmartProxyFrames frames next
+    (frames, Left (DecodeLimitExceeded limit)) ->
+      SmartProxyFrameError frames ("request frame exceeds " ++ show limit ++ " byte limit")
+    (frames, Left err) ->
+      SmartProxyFrameError frames ("invalid RESP frame: " ++ renderDecodeError err)
 
 -- | Pinned proxy mode: One listener per cluster node
 -- Each listener forwards to its corresponding cluster node
@@ -418,7 +406,7 @@ forwardPinnedConnection logMode logSink statsRef clientSock redisConn addr = do
     (printf "[Pinned %s:%d] Starting forwarding loop" (nodeHost addr) (nodePort addr))
   expectedReplies <- newIORef Seq.empty
   withAsync (copyClientToRedis expectedReplies (Just initialPinnedRequestScanner)) $ \toRedis ->
-    withAsync (copyRedisToClient expectedReplies BS.empty) $ \toClient -> do
+    withAsync (copyRedisToClient expectedReplies initialPinnedResponseState) $ \toClient -> do
       result <- waitEitherCatch toRedis toClient
       case result of
         Left (Left err)  -> cancel toClient >> throwIO err
@@ -473,88 +461,98 @@ forwardPinnedConnection logMode logSink statsRef clientSock redisConn addr = do
               throwIO $ userError "pinned response exceeds 512 MiB compatibility limit"
             PinnedResponseMalformed output -> do
               sendAll clientSock output
-              throwIO $ userError "pinned response contains malformed streamed RESP3 framing"
+              throwIO $ userError "pinned response contains malformed RESP framing"
 
 halfCloseDrainMicros :: Int
 halfCloseDrainMicros = 100000
 
--- | Maximum bulk payload accepted while awaiting an incomplete pinned response.
--- RESP framing bytes are allowed in addition to this Redis payload limit.
+-- | Maximum bulk payload accepted in one pinned response.  RESP framing bytes
+-- are allowed in addition to this Redis payload limit.
 pinnedResponseFrameLimit :: Int
 pinnedResponseFrameLimit = 512 * 1024 * 1024
 
 data PinnedResponseResult
-  = PinnedResponses !BS.ByteString !BS.ByteString
+  = PinnedResponses !BS.ByteString !PinnedResponseState
   | PinnedResponseLimitExceeded !BS.ByteString
   | PinnedResponseMalformed !BS.ByteString
-  deriving (Eq, Show)
 
--- | Drain complete response frames.  Each reply is matched with the request
+-- | Where the pinned response stream is: decoding frames, or forwarding a
+-- line that does not start with a RESP type until its newline.
+data PinnedResponseState
+  = PinnedFraming !Int !(Decoder RespFrame)
+  | PinnedSkippingLine !Int
+
+initialPinnedResponseState :: PinnedResponseState
+initialPinnedResponseState = pinnedResponseStateWithLimit pinnedResponseFrameLimit
+
+-- | A state with an injected payload limit for boundary tests.  The frame
+-- may also hold the largest legal top-level bulk header and its terminators,
+-- so a maximum Redis payload is accepted.
+pinnedResponseStateWithLimit :: Int -> PinnedResponseState
+pinnedResponseStateWithLimit payloadLimit = pinnedFramingState frameLimit
+  where
+    frameLimit = payloadLimit + length (show payloadLimit) + 5
+
+pinnedFramingState :: Int -> PinnedResponseState
+pinnedFramingState frameLimit =
+  PinnedFraming frameLimit (newDecoder respFrameGrammar (MaxFrameBytes frameLimit))
+
+-- | True when no partial response is retained.
+pinnedResponseIdle :: PinnedResponseState -> Bool
+pinnedResponseIdle (PinnedFraming _ decoder) = isRight (finishDecoder decoder)
+pinnedResponseIdle (PinnedSkippingLine _)    = False
+
+-- | Forward complete response frames.  Each reply is matched with the request
 -- it answers, taken in order from the given expected replies; the second
 -- result is how many of them were answered.  Only replies to CLUSTER SLOTS,
 -- NODES and SHARDS and MOVED/ASK errors are rewritten; every other frame,
--- including RESP3 pushes and opaque RESP3 values, is forwarded byte-for-byte.
--- A malformed streamed value terminates the connection rather than allowing
--- line resynchronization to reinterpret bytes that might be chunk payload.
+-- including RESP3 pushes and values outside 'RespData', is forwarded
+-- byte-for-byte.  A line that does not start with a RESP type is forwarded
+-- up to its newline.  Any other malformed frame terminates the connection
+-- rather than allowing line resynchronization to reinterpret bytes that might
+-- be payload.
 parsePinnedResponses ::
   [PinnedRequest] ->
-  BS.ByteString ->
-  BS.ByteString ->
-  (PinnedResponseResult, Int)
-parsePinnedResponses = parsePinnedResponsesWithLimit pinnedResponseFrameLimit
-
--- | Variant with an injected payload limit for boundary tests.
-parsePinnedResponsesWithLimit ::
-  Int ->
-  [PinnedRequest] ->
-  BS.ByteString ->
+  PinnedResponseState ->
   BS.ByteString ->
   (PinnedResponseResult, Int)
-parsePinnedResponsesWithLimit payloadLimit expected pending chunk =
-  drain 0 expected BS.empty (pending <> chunk)
+parsePinnedResponses expected state chunk =
+  case state of
+    PinnedFraming frameLimit decoder -> frame frameLimit 0 expected BS.empty decoder chunk
+    PinnedSkippingLine frameLimit -> skipLine frameLimit 0 expected BS.empty chunk
   where
-    drain answered requests output input =
-      case BS.uncons input of
-        Just (prefix, _)
-          | prefix `notElem` responseParserPrefixes ->
-              drainOpaque answered requests output input
-        _ -> case StrictParse.parse Resp.parseRespData input of
-          StrictParse.Done remaining reply ->
-            let consumed = BS.length input - BS.length remaining
-                original = BS.take consumed input
-                (request, laterRequests, nextAnswered) = answer answered requests
-             in drain nextAnswered laterRequests
-                  (output <> rewritePinnedReply request original reply)
-                  remaining
-          StrictParse.Partial _
-            | responseExceedsLimit payloadLimit input ->
-                (PinnedResponseLimitExceeded output, answered)
-            | otherwise -> (PinnedResponses output input, answered)
-          StrictParse.Fail {} -> drainOpaque answered requests output input
+    frame frameLimit answered requests output decoder input =
+      let (frames, result) = feedDecoder decoder input
+          (answered', requests', output') = foldl' forward (answered, requests, output) frames
+       in case result of
+            Right next ->
+              (PinnedResponses output' (PinnedFraming frameLimit next), answered')
+            Left (DecodeUnknownType rest) ->
+              skipLine frameLimit answered' requests' output' rest
+            Left (DecodeLimitExceeded _) ->
+              (PinnedResponseLimitExceeded output', answered')
+            Left _ ->
+              (PinnedResponseMalformed output', answered')
 
-    drainOpaque answered requests output input =
-      case StrictParse.parse opaqueResp3Frame input of
-        StrictParse.Done remaining _ ->
-          let consumed = BS.length input - BS.length remaining
-              (_, laterRequests, nextAnswered)
-                | BS.take 1 input == ">" = (PinnedOtherRequest, requests, answered)
-                | otherwise = answer answered requests
-           in drain nextAnswered laterRequests (output <> BS.take consumed input) remaining
-        StrictParse.Partial _
-          | responseExceedsLimit payloadLimit input ->
-              (PinnedResponseLimitExceeded output, answered)
-          | otherwise -> (PinnedResponses output input, answered)
-        StrictParse.Fail {} ->
-          if isStreamedResp3Start input
-            then (PinnedResponseMalformed output, answered)
-            else case BS.elemIndex 10 input of
-          Just newline ->
-            let consumed = newline + 1
-             in drain answered requests (output <> BS.take consumed input) (BS.drop consumed input)
-          Nothing
-            | responseExceedsLimit payloadLimit input ->
-                (PinnedResponseLimitExceeded output, answered)
-            | otherwise -> (PinnedResponses output input, answered)
+    skipLine frameLimit answered requests output input =
+      case BS.elemIndex 10 input of
+        Just newline ->
+          let consumed = newline + 1
+           in frame frameLimit answered requests (output <> BS.take consumed input)
+                (newDecoder respFrameGrammar (MaxFrameBytes frameLimit))
+                (BS.drop consumed input)
+        Nothing ->
+          (PinnedResponses (output <> input) (PinnedSkippingLine frameLimit), answered)
+
+    -- A push is out-of-band and answers no request.
+    forward (answered, requests, output) (RespFrame bytes value)
+      | BS.take 1 bytes == ">" = (answered, requests, output <> bytes)
+      | otherwise =
+          let (request, laterRequests, nextAnswered) = answer answered requests
+           in ( nextAnswered
+              , laterRequests
+              , output <> maybe bytes (rewritePinnedReply request bytes) value
+              )
 
     -- A reply with no queued request (a RESP2 Pub/Sub message, or anything
     -- after tracking stopped) is never treated as a topology reply.
@@ -562,103 +560,6 @@ parsePinnedResponsesWithLimit payloadLimit expected pending chunk =
       case requests of
         request : laterRequests -> (request, laterRequests, answered + 1)
         []                      -> (PinnedOtherRequest, [], answered)
-
-    responseParserPrefixes = [43, 45, 58, 36, 42, 126, 37]
-
-isStreamedResp3Start :: BS.ByteString -> Bool
-isStreamedResp3Start input =
-  BS.length input >= 4
-    && BS.index input 0 `elem` [36, 33, 61, 42, 126, 62, 37, 124]
-    && BS.take 3 (BS.drop 1 input) == "?\r\n"
-
--- | The extra wire budget is the largest legal top-level bulk header plus its
--- terminator.  This keeps the retained bound finite while accepting a maximum
--- Redis payload whose final CRLF arrives in a later read.
-responseExceedsLimit :: Int -> BS.ByteString -> Bool
-responseExceedsLimit payloadLimit input =
-  payloadLimit < 0
-    || maybe False (> toInteger payloadLimit) (declaredTopLevelBulkLength input)
-    || BS.length input > payloadLimit + length (show payloadLimit) + 5
-
--- | A complete top-level bulk header lets us reject an oversized declared
--- payload before buffering it.  'readInteger' avoids an overflowing wire value
--- being mistaken for a small 'Int'.
-declaredTopLevelBulkLength :: BS.ByteString -> Maybe Integer
-declaredTopLevelBulkLength input = do
-  header <- BS.stripPrefix "$" input
-  let (digits, terminator) = BS.breakSubstring "\r\n" header
-  _ <- BS.stripPrefix "\r\n" terminator
-  (payloadLength, trailing) <- BS8.readInteger digits
-  if BS.null trailing && payloadLength >= 0
-    then Just payloadLength
-    else Nothing
-
--- | Parse a complete opaque RESP3 value without constructing a 'RespData'.
--- Pinned mode needs only a trustworthy frame boundary, including streamed
--- chunks and streamed aggregates, before it can inspect a later RESP2 frame.
-opaqueResp3Frame :: StrictParse.Parser ()
-opaqueResp3Frame = do
-  prefix <- StrictParse.anyWord8
-  case prefix of
-    43  -> opaqueLine
-    45  -> opaqueLine
-    58  -> opaqueLine
-    44  -> opaqueLine
-    40  -> opaqueLine
-    95  -> opaqueCRLF
-    35  -> StrictParse.anyWord8 >> opaqueCRLF
-    36  -> opaqueBulkOrStream
-    33  -> opaqueBulkOrStream
-    61  -> opaqueBulkOrStream
-    42  -> opaqueAggregateOrStream 1
-    126 -> opaqueAggregateOrStream 1
-    62  -> opaqueAggregateOrStream 1
-    37  -> opaqueAggregateOrStream 2
-    124 -> opaqueAggregateOrStream 2
-    _   -> fail "unknown RESP3 data type"
-  where
-    opaqueLine = StrictParse.takeTill (\c -> c == 13 || c == 10) >> opaqueCRLF
-    opaqueCRLF = void (StrictParse.word8 13) >> void (StrictParse.word8 10)
-    opaqueBulkOrStream = do
-      marker <- StrictParse.peekWord8'
-      if marker == 63 then opaqueStreamedBulk else opaqueBulk
-    opaqueBulk = do
-      size <- Char8.signed Char8.decimal
-      opaqueCRLF
-      if size == (-1)
-        then pure ()
-        else if size < 0
-          then fail "invalid RESP bulk length"
-          else StrictParse.take size >> opaqueCRLF
-    opaqueStreamedBulk = StrictParse.word8 63 >> opaqueCRLF >> opaqueChunks
-    opaqueChunks = do
-      _ <- StrictParse.word8 59
-      size <- Char8.decimal
-      opaqueCRLF
-      if size == 0
-        then pure ()
-        else if size < 0
-          then fail "invalid RESP streamed chunk length"
-          else StrictParse.take size >> opaqueCRLF >> opaqueChunks
-    opaqueAggregateOrStream multiplier = do
-      marker <- StrictParse.peekWord8'
-      if marker == 63 then opaqueStreamedAggregate else opaqueAggregate multiplier
-    opaqueAggregate multiplier = do
-      count <- Char8.signed Char8.decimal
-      opaqueCRLF
-      if count == (-1)
-        then pure ()
-        else if count < 0
-          then fail "invalid RESP aggregate length"
-          else if count > maxBound `div` multiplier
-            then fail "RESP aggregate length overflow"
-            else replicateM_ (count * multiplier) opaqueResp3Frame
-    opaqueStreamedAggregate = StrictParse.word8 63 >> opaqueCRLF >> opaqueStreamedValues
-    opaqueStreamedValues = do
-      marker <- StrictParse.peekWord8'
-      if marker == 46
-        then StrictParse.word8 46 >> opaqueCRLF
-        else opaqueResp3Frame >> opaqueStreamedValues
 
 -- | What the pinned proxy needs to know about one client request.
 data PinnedRequest

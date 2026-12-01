@@ -60,34 +60,32 @@ module Database.Redis.Command
   , convertResp
   ) where
 
-import           Control.Exception                (Exception,
-                                                   SomeAsyncException,
-                                                   SomeException,
-                                                   displayException,
-                                                   fromException, mask, throwIO,
-                                                   toException, try,
-                                                   uninterruptibleMask_)
-import           Control.Monad.IO.Class           (MonadIO (..))
-import           Control.Monad.State              as State (MonadState (get, put),
-                                                            StateT, evalStateT)
-import qualified Data.Attoparsec.ByteString.Char8 as StrictParse
-import           Data.ByteString                  (ByteString)
-import qualified Data.ByteString.Builder          as Builder
-import qualified Data.ByteString.Char8            as BS8
-import qualified Data.ByteString.Lazy             as LBS
-import           Data.Kind                        (Type)
-import           Data.Typeable                    (Typeable)
-import           Database.Redis.Client            (Client (..),
-                                                   ConnectionStatus (..))
-import           Database.Redis.FromResp          (FromResp (..))
-import           Database.Redis.RedisError        (RedisClientError (..),
-                                                   RedisClusterFailure (..),
-                                                   RedisLifecycleFailure (..),
-                                                   RedisProtocolFailure (..),
-                                                   tryRedisClient)
-import           Database.Redis.Resp              (Encodable (encode),
-                                                   RespData (..), parseRespData)
-import           System.IO                        (hPutStrLn, stderr)
+import           Control.Exception         (Exception, SomeAsyncException,
+                                            SomeException, displayException,
+                                            fromException, mask, throwIO,
+                                            toException, try,
+                                            uninterruptibleMask_)
+import           Control.Monad.IO.Class    (MonadIO (..))
+import           Control.Monad.State       as State (MonadState (get, put),
+                                                     StateT, evalStateT)
+import           Data.ByteString           (ByteString)
+import qualified Data.ByteString.Builder   as Builder
+import qualified Data.ByteString.Char8     as BS8
+import qualified Data.ByteString.Lazy      as LBS
+import           Data.Kind                 (Type)
+import           Data.Typeable             (Typeable)
+import           Database.Redis.Client     (Client (..), ConnectionStatus (..))
+import           Database.Redis.FromResp   (FromResp (..))
+import           Database.Redis.RedisError (RedisClientError (..),
+                                            RedisClusterFailure (..),
+                                            RedisLifecycleFailure (..),
+                                            RedisProtocolFailure (..),
+                                            tryRedisClient)
+import           Database.Redis.Resp       (DecodeError (..), DecodeLimit (..),
+                                            DecodeStep (..), Encodable (encode),
+                                            RespData (..), decodeStep,
+                                            renderDecodeError, respValueGrammar)
+import           System.IO                 (hPutStrLn, stderr)
 
 
 -- | Mutable state carried through a 'RedisCommandClient' session: the live connection
@@ -1053,22 +1051,17 @@ parseWith recv = do
 parseManyWith :: (Client client, MonadIO m, MonadState (ClientState client) m) => Int -> m BS8.ByteString -> m [RespData]
 parseManyWith cnt recv = do
   (ClientState !client !input) <- State.get
-  case StrictParse.parse (StrictParse.count cnt parseRespData) input of
-    StrictParse.Fail _ _ err ->
-      liftIO $ throwIO $ RedisProtocolError $ RedisParseFailure err
-    part@(StrictParse.Partial _) -> runUntilDone client part recv
-    StrictParse.Done remainder !r -> do
-      State.put (ClientState client remainder)
-      return r
+  (values, remainder) <- decodeMany cnt [] input
+  State.put (ClientState client remainder)
+  return values
   where
-    runUntilDone :: (Client client, MonadIO m, MonadState (ClientState client) m) => client 'Connected -> StrictParse.IResult BS8.ByteString r -> m BS8.ByteString -> m r
-    runUntilDone _client (StrictParse.Fail _ _ err) _ =
-      liftIO $ throwIO $ RedisProtocolError $ RedisParseFailure err
-    runUntilDone client (StrictParse.Partial f) getMore = do
-      moreData <- getMore
-      if BS8.null moreData
-        then liftIO $ throwIO $ RedisProtocolError RedisConnectionClosed
-        else runUntilDone client (f moreData) getMore
-    runUntilDone client (StrictParse.Done remainder !r) _ = do
-      State.put (ClientState client remainder)
-      return r
+    decodeMany n acc input
+      | n <= 0 = return (reverse acc, input)
+      | otherwise = drive (decodeStep respValueGrammar NoDecodeLimit input)
+      where
+        drive (DecodeDone !value remainder) = decodeMany (n - 1) (value : acc) remainder
+        drive (DecodeMore continue) = recv >>= drive . continue
+        drive (DecodeFailed DecodeEndOfInput) =
+          liftIO $ throwIO $ RedisProtocolError RedisConnectionClosed
+        drive (DecodeFailed err) =
+          liftIO $ throwIO $ RedisProtocolError $ RedisParseFailure (renderDecodeError err)

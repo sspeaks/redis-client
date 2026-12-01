@@ -14,9 +14,10 @@ The public command parser and encoder support this exact value set:
 They do not provide general RESP3 support: pushes, attributes, streamed
 encodings, booleans, doubles, big numbers, bulk errors, verbatim strings, and
 arbitrary module replies are unsupported, and the client does not negotiate
-RESP3 session semantics. The pinned cluster tunnel is different: its opaque
-fallback forwards complete RESP3 frames that are outside `RespData`, including
-streamed values, byte-for-byte for transport compatibility. Parsed map and set
+RESP3 session semantics. The pinned cluster tunnel is different: it frames
+complete RESP3 values that are outside `RespData`, including streamed values,
+with the library's shared decoder and forwards them byte-for-byte for transport
+compatibility. Parsed map and set
 replies are re-encoded, so their original ordering is not preserved.
 
 ## Quick Start

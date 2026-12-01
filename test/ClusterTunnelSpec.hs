@@ -6,15 +6,18 @@ import           ClusterTunnel           (PinnedProxyLogEntry (..),
                                           PinnedProxyLogMode (..),
                                           PinnedRequest (..),
                                           PinnedResponseResult (..),
+                                          PinnedResponseState,
                                           SmartProxyFrameResult (..),
                                           emitPinnedProxyTrafficLog,
                                           initialPinnedRequestScanner,
+                                          initialPinnedResponseState,
                                           parsePinnedResponses,
-                                          parsePinnedResponsesWithLimit,
                                           parseSmartProxyFrames,
-                                          scanPinnedRequests,
+                                          pinnedResponseIdle,
+                                          pinnedResponseStateWithLimit,
+                                          scanPinnedRequests, smartProxyDecoder,
                                           smartProxyFrameLimit)
-import           Control.Monad           (foldM, forM_)
+import           Control.Monad           (forM_)
 import qualified Data.ByteString         as BS
 import qualified Data.ByteString.Builder as Builder
 import qualified Data.ByteString.Char8   as BS8
@@ -27,23 +30,25 @@ import           Test.Hspec
 
 main :: IO ()
 main = hspec $ do
+  -- Byte-split framing of every RESP type is covered by the shared decoder
+  -- suite in hask-redis-mux (RespSpec); these cover the proxy's own policy.
   describe "smart proxy TCP framing" $ do
-    it "accepts a binary request split at every byte boundary exactly once" $ do
-      let frame = commandFrame ["SET", "fragment:key", BS.cons 0 $ BS.cons 255 $ BS.replicate 5000 42]
-          wire = encodeFrame frame
-      mapM_ (assertSplitFrame frame wire) [1 .. BS.length wire - 1]
-
     it "drains pipelined commands in wire order and retains a partial suffix" $ do
       let first = commandFrame ["PING"]
           second = commandFrame ["ECHO", "second"]
-          partialThird = BS.take 6 $ encodeFrame (commandFrame ["GET", "later"])
-      parseSmartProxyFrames BS.empty (encodeFrame first <> encodeFrame second <> partialThird)
-        `shouldBe` SmartProxyFrames [first, second] partialThird
+          third = encodeFrame (commandFrame ["GET", "later"])
+      case parseSmartProxyFrames smartProxyDecoder (encodeFrame first <> encodeFrame second <> BS.take 6 third) of
+        SmartProxyFrames commands decoder -> do
+          commands `shouldBe` [first, second]
+          case parseSmartProxyFrames decoder (BS.drop 6 third) of
+            SmartProxyFrames rest _ -> rest `shouldBe` [commandFrame ["GET", "later"]]
+            SmartProxyFrameError _ err -> expectationFailure err
+        SmartProxyFrameError _ err -> expectationFailure err
 
     it "does not reinterpret bytes after malformed framing as another command" $ do
       let first = commandFrame ["PING"]
           malformedThenValid = "?bad\r\n" <> encodeFrame (commandFrame ["PING"])
-      case parseSmartProxyFrames BS.empty (encodeFrame first <> malformedThenValid) of
+      case parseSmartProxyFrames smartProxyDecoder (encodeFrame first <> malformedThenValid) of
         SmartProxyFrameError commands _ ->
           commands `shouldBe` [first]
         SmartProxyFrames {} ->
@@ -51,11 +56,12 @@ main = hspec $ do
 
     it "retains incomplete input and enforces the explicit frame limit" $ do
       let incomplete = "$1048576\r\n" <> BS.replicate smartProxyFrameLimit 42
-      parseSmartProxyFrames BS.empty "$5\r\nabc"
-        `shouldBe` SmartProxyFrames [] "$5\r\nabc"
-      case parseSmartProxyFrames BS.empty incomplete of
-        SmartProxyFrameError [] _ -> pure ()
-        _                        -> expectationFailure "oversized partial frame was accepted"
+      case parseSmartProxyFrames smartProxyDecoder "$5\r\nabc" of
+        SmartProxyFrames [] _ -> pure ()
+        _                     -> expectationFailure "incomplete frame was not retained"
+      case parseSmartProxyFrames smartProxyDecoder incomplete of
+        SmartProxyFrameError [] err -> err `shouldSatisfy` isInfixOf "1048576 byte limit"
+        _                           -> expectationFailure "oversized partial frame was accepted"
 
   describe "pinned request-aware rewriting" $ do
     it "does not modify GET values that look like hosts, addresses, or CLUSTER NODES text" $ do
@@ -67,21 +73,21 @@ main = hspec $ do
             , "*2\r\n$8\r\n10.0.0.1\r\n$6\r\nk v:co\r\n"
             ]
       forM_ values $ \reply ->
-        parsePinnedResponses [PinnedOtherRequest] BS.empty reply
-          `shouldBe` (PinnedResponses reply BS.empty, 1)
+        pinned [PinnedOtherRequest] [reply]
+          `shouldBe` (Forwarded reply True, 1)
 
     it "does not modify unanswered replies such as Pub/Sub messages" $ do
       let message = "*3\r\n$7\r\nmessage\r\n$2\r\nch\r\n$8\r\n10.0.0.1\r\n"
-      parsePinnedResponses [] BS.empty message
-        `shouldBe` (PinnedResponses message BS.empty, 0)
-      parsePinnedResponses [PinnedStopTracking] BS.empty message
-        `shouldBe` (PinnedResponses message BS.empty, 1)
+      pinned [] [message]
+        `shouldBe` (Forwarded message True, 0)
+      pinned [PinnedStopTracking] [message]
+        `shouldBe` (Forwarded message True, 1)
 
     it "forwards non-topology RESP3 maps and sets byte-for-byte" $ do
       let respMap = "%2\r\n+z\r\n:1\r\n+a\r\n:2\r\n"
           respSet = "~2\r\n+z\r\n+a\r\n"
-      parsePinnedResponses [PinnedOtherRequest, PinnedOtherRequest] BS.empty (respMap <> respSet)
-        `shouldBe` (PinnedResponses (respMap <> respSet) BS.empty, 2)
+      pinned [PinnedOtherRequest, PinnedOtherRequest] [respMap <> respSet]
+        `shouldBe` (Forwarded (respMap <> respSet) True, 2)
 
     it "rewrites CLUSTER SLOTS node endpoints only" $ do
       let reply = encodeFrame $ RespArray
@@ -102,14 +108,14 @@ main = hspec $ do
                 , RespArray [RespBulkString "?", RespInteger 6381, RespBulkString "id-3"]
                 ]
             ]
-      parsePinnedResponses [PinnedClusterSlots] BS.empty reply
-        `shouldBe` (PinnedResponses expected BS.empty, 1)
+      pinned [PinnedClusterSlots] [reply]
+        `shouldBe` (Forwarded expected True, 1)
 
     it "rewrites CLUSTER NODES text" $ do
       let text = "abc 10.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-5460\n"
           rewritten = "abc 127.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-5460\n"
-      parsePinnedResponses [PinnedClusterNodes] BS.empty (encodeFrame $ RespBulkString text)
-        `shouldBe` (PinnedResponses (encodeFrame $ RespBulkString rewritten) BS.empty, 1)
+      pinned [PinnedClusterNodes] [encodeFrame $ RespBulkString text]
+        `shouldBe` (Forwarded (encodeFrame $ RespBulkString rewritten) True, 1)
 
     it "rewrites CLUSTER SHARDS endpoint fields only" $ do
       let shard endpoint ip hostname = RespArray
@@ -126,14 +132,13 @@ main = hspec $ do
                     ]
                 ]
             ]
-      parsePinnedResponses
+      pinned
         [PinnedClusterShards]
-        BS.empty
-        (encodeFrame $ RespArray [shard "10.0.0.1" "10.0.0.1" "redis1.example"])
+        [encodeFrame $ RespArray [shard "10.0.0.1" "10.0.0.1" "redis1.example"]]
         `shouldBe`
-          ( PinnedResponses
+          ( Forwarded
               (encodeFrame $ RespArray [shard "127.0.0.1" "127.0.0.1" "127.0.0.1"])
-              BS.empty
+              True
           , 1
           )
 
@@ -141,22 +146,32 @@ main = hspec $ do
       let value = "$8\r\n10.0.0.1\r\n"
           nodes = encodeFrame $ RespBulkString "abc 10.0.0.1:6379@16379 master\n"
           rewrittenNodes = encodeFrame $ RespBulkString "abc 127.0.0.1:6379@16379 master\n"
-      parsePinnedResponses
+      pinned
         [PinnedOtherRequest, PinnedClusterNodes, PinnedOtherRequest]
-        BS.empty
-        (value <> nodes <> value)
-        `shouldBe` (PinnedResponses (value <> rewrittenNodes <> value) BS.empty, 3)
+        [value <> nodes <> value]
+        `shouldBe` (Forwarded (value <> rewrittenNodes <> value) True, 3)
+
+    it "matches replies split across chunks with their requests" $ do
+      let value = "$8\r\n10.0.0.1\r\n"
+          nodes = encodeFrame $ RespBulkString "abc 10.0.0.1:6379@16379 master\n"
+          rewrittenNodes = encodeFrame $ RespBulkString "abc 127.0.0.1:6379@16379 master\n"
+          wire = value <> nodes <> value
+      forM_ [1 .. BS.length wire - 1] $ \splitAt' ->
+        pinned
+          [PinnedOtherRequest, PinnedClusterNodes, PinnedOtherRequest]
+          [BS.take splitAt' wire, BS.drop splitAt' wire]
+          `shouldBe` (Forwarded (value <> rewrittenNodes <> value) True, 3)
 
     it "rewrites MOVED and ASK for any request" $ do
-      parsePinnedResponses [PinnedOtherRequest] BS.empty "-MOVED 3999 redis.example:6381\r\n"
-        `shouldBe` (PinnedResponses "-MOVED 3999 127.0.0.1:6381\r\n" BS.empty, 1)
-      parsePinnedResponses [] BS.empty "-ASK 10 10.0.0.2:6382\r\n"
-        `shouldBe` (PinnedResponses "-ASK 10 127.0.0.1:6382\r\n" BS.empty, 0)
+      pinned [PinnedOtherRequest] ["-MOVED 3999 redis.example:6381\r\n"]
+        `shouldBe` (Forwarded "-MOVED 3999 127.0.0.1:6381\r\n" True, 1)
+      pinned [] ["-ASK 10 10.0.0.2:6382\r\n"]
+        `shouldBe` (Forwarded "-ASK 10 127.0.0.1:6382\r\n" True, 0)
 
     it "forwards other error replies byte-for-byte" $ do
       let wrongType = "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
-      parsePinnedResponses [PinnedOtherRequest] BS.empty wrongType
-        `shouldBe` (PinnedResponses wrongType BS.empty, 1)
+      pinned [PinnedOtherRequest] [wrongType]
+        `shouldBe` (Forwarded wrongType True, 1)
 
   describe "pinned request scanning" $ do
     it "classifies topology requests case-insensitively and other requests as other" $ do
@@ -202,42 +217,48 @@ main = hspec $ do
     it "retains fragmented topology frames and rewrites only after completion" $ do
       let response = "-MOVED 3999 redis.example:6381\r\n"
           (firstChunk, secondChunk) = BS.splitAt 12 response
-      framing BS.empty firstChunk
-        `shouldBe` PinnedResponses BS.empty firstChunk
-      framing firstChunk secondChunk
-        `shouldBe` PinnedResponses "-MOVED 3999 127.0.0.1:6381\r\n" BS.empty
+      framing [firstChunk]
+        `shouldBe` Forwarded BS.empty False
+      framing [firstChunk, secondChunk]
+        `shouldBe` Forwarded "-MOVED 3999 127.0.0.1:6381\r\n" True
 
     it "drains coalesced replies in order and preserves untouched binary bytes" $ do
       let binary = "$5\r\n\NUL\255\r\n*\r\n"
           responses = "-ASK 10 redis.example:6382\r\n" <> binary <> "+OK\r\n"
-      framing BS.empty responses
-        `shouldBe` PinnedResponses
+      framing [responses]
+        `shouldBe` Forwarded
           ("-ASK 10 127.0.0.1:6382\r\n" <> binary <> "+OK\r\n")
-          BS.empty
+          True
 
     it "passes unsupported RESP3 push bytes through without blocking" $ do
       let push = ">2\r\n+message\r\n+payload\r\n"
-      framing BS.empty push
-        `shouldBe` PinnedResponses push BS.empty
+      framing [push]
+        `shouldBe` Forwarded push True
+
+    it "passes an array holding a RESP3 value through without blocking" $ do
+      let array = "*2\r\n:1\r\n#t\r\n"
+          moved = "-MOVED 3999 redis.example:6381\r\n"
+      pinned [PinnedClusterSlots, PinnedOtherRequest] [array <> moved]
+        `shouldBe` (Forwarded (array <> "-MOVED 3999 127.0.0.1:6381\r\n") True, 2)
 
     it "preserves fragmented RESP3 pushes while rewriting later coalesced topology frames" $ do
       let push = ">2\r\n+message\r\n+payload\r\n"
           moved = "-MOVED 3999 redis.example:6381\r\n"
           (firstChunk, secondChunk) = BS.splitAt 11 (push <> moved)
-      framing BS.empty firstChunk
-        `shouldBe` PinnedResponses BS.empty firstChunk
-      framing firstChunk secondChunk
-        `shouldBe` PinnedResponses
+      framing [firstChunk]
+        `shouldBe` Forwarded BS.empty False
+      framing [firstChunk, secondChunk]
+        `shouldBe` Forwarded
           (push <> "-MOVED 3999 127.0.0.1:6381\r\n")
-          BS.empty
+          True
 
     it "preserves a streamed blob payload exactly before rewriting a later response" $ do
       let payload = "x\n-MOVED 3999 redis.example:6381\r\n\NUL\255\n-ASK 10 redis.example:6382\r\n"
           stream = streamedBlob [payload]
           moved = "-MOVED 3999 redis.example:6381\r\n"
           expected = stream <> "-MOVED 3999 127.0.0.1:6381\r\n"
-      framing BS.empty (stream <> moved)
-        `shouldBe` PinnedResponses expected BS.empty
+      framing [stream <> moved]
+        `shouldBe` Forwarded expected True
       assertPinnedResponseAcrossSplits (stream <> moved) expected
 
     it "frames nested streamed aggregates and multiple chunks before later rewrites" $ do
@@ -245,34 +266,39 @@ main = hspec $ do
           nested = "*?\r\n" <> blob <> ">?\r\n+message\r\n" <> streamedBlob ["payload"] <> ".\r\n.\r\n"
           ask = "-ASK 10 redis.example:6382\r\n"
           expected = nested <> "-ASK 10 127.0.0.1:6382\r\n"
-      framing BS.empty (nested <> ask)
-        `shouldBe` PinnedResponses expected BS.empty
+      framing [nested <> ask]
+        `shouldBe` Forwarded expected True
       assertPinnedResponseAcrossSplits (nested <> ask) expected
 
     it "resumes framing after an opaque malformed record without swallowing later rewrites" $ do
       let malformed = "?bad\r\n"
           ask = "-ASK 10 redis.example:6382\r\n"
-      framing BS.empty (malformed <> ask)
-        `shouldBe` PinnedResponses
-          (malformed <> "-ASK 10 127.0.0.1:6382\r\n")
-          BS.empty
+          expected = malformed <> "-ASK 10 127.0.0.1:6382\r\n"
+      framing [malformed <> ask]
+        `shouldBe` Forwarded expected True
+      assertPinnedResponseAcrossSplits (malformed <> ask) expected
 
     it "fails closed for a malformed streamed value rather than resynchronizing in its payload" $ do
       let malformed = "$?\r\n;not-a-length\r\n-MOVED 3999 redis.example:6381\r\n"
-      framing BS.empty malformed
-        `shouldBe` PinnedResponseMalformed BS.empty
+      framing [malformed]
+        `shouldBe` Malformed BS.empty
+
+    it "fails closed for a malformed bulk string rather than resynchronizing in its payload" $ do
+      let malformed = "+OK\r\n$3\r\nabcd\r\n-MOVED 3999 redis.example:6381\r\n"
+      framing [malformed]
+        `shouldBe` Malformed "+OK\r\n"
 
     it "allows framing overhead for an exact bulk payload limit and rejects the next payload byte" $ do
       let limit = 5
-          acceptedPrefix = "$5\r\nabcde\r"
-          acceptedSuffix = "\n"
-          rejected = "$6\r\nabcdef\r"
-      framingWithLimit limit BS.empty acceptedPrefix
-        `shouldBe` PinnedResponses BS.empty acceptedPrefix
-      framingWithLimit limit acceptedPrefix acceptedSuffix
-        `shouldBe` PinnedResponses "$5\r\nabcde\r\n" BS.empty
-      framingWithLimit limit BS.empty rejected
-        `shouldBe` PinnedResponseLimitExceeded BS.empty
+          accepted = "$5\r\nabcde\r\n"
+          rejected = "$6\r\nabcdef\r\n"
+      forM_ [1 .. BS.length accepted - 1] $ \splitAt' ->
+        framingWithLimit limit [BS.take splitAt' accepted, BS.drop splitAt' accepted]
+          `shouldBe` Forwarded accepted True
+      framingWithLimit limit [rejected]
+        `shouldBe` LimitExceeded BS.empty
+      framingWithLimit limit ["+OK\r\n" <> rejected]
+        `shouldBe` LimitExceeded "+OK\r\n"
 
   describe "pinned proxy traffic logging" $ do
     it "suppresses per-request payload logging by default" $ do
@@ -315,17 +341,6 @@ captureTrafficLogs mode direction payload = do
     payload
   readIORef observed
 
-assertSplitFrame :: RespData -> BS.ByteString -> Int -> Expectation
-assertSplitFrame expected wire splitAt = do
-  (frames, remainder) <- foldM consume ([], BS.empty) [BS.take splitAt wire, BS.drop splitAt wire]
-  frames `shouldBe` [expected]
-  remainder `shouldBe` BS.empty
-  where
-    consume (frames, pending) chunk =
-      case parseSmartProxyFrames pending chunk of
-        SmartProxyFrames newFrames nextPending -> pure (frames <> newFrames, nextPending)
-        SmartProxyFrameError _ err             -> expectationFailure err >> error "unreachable"
-
 streamedBlob :: [BS.ByteString] -> BS.ByteString
 streamedBlob chunks =
   "$?\r\n" <> foldMap chunk chunks <> ";0\r\n"
@@ -334,21 +349,40 @@ streamedBlob chunks =
 
 assertPinnedResponseAcrossSplits :: BS.ByteString -> BS.ByteString -> Expectation
 assertPinnedResponseAcrossSplits wire expected =
-  mapM_ assertSplit [1 .. BS.length wire - 1]
+  forM_ [1 .. BS.length wire - 1] $ \splitAt' ->
+    (splitAt', framing [BS.take splitAt' wire, BS.drop splitAt' wire])
+      `shouldBe` (splitAt', Forwarded expected True)
+
+-- | What the pinned proxy did with a sequence of chunks: the bytes it
+-- forwarded and whether it holds no partial frame, or how it stopped.
+data PinnedOutcome
+  = Forwarded BS.ByteString Bool
+  | LimitExceeded BS.ByteString
+  | Malformed BS.ByteString
+  deriving (Eq, Show)
+
+-- | Feed chunks in order, with the given requests awaiting replies; returns
+-- the outcome and how many requests were answered.
+pinnedWith :: PinnedResponseState -> [PinnedRequest] -> [BS.ByteString] -> (PinnedOutcome, Int)
+pinnedWith = go BS.empty 0
   where
-    assertSplit splitAt =
-      case framing BS.empty (BS.take splitAt wire) of
-        PinnedResponses firstOutput pending ->
-          case framing pending (BS.drop splitAt wire) of
-            PinnedResponses secondOutput remainder -> do
-              (firstOutput <> secondOutput) `shouldBe` expected
-              remainder `shouldBe` BS.empty
-            result -> expectationFailure $ "response framing failed after split " <> show splitAt <> ": " <> show result
-        result -> expectationFailure $ "response framing failed at split " <> show splitAt <> ": " <> show result
+    go output answered state requests [] =
+      (Forwarded output (pinnedResponseIdle state), answered)
+    go output answered state requests (chunk : rest) =
+      case parsePinnedResponses requests state chunk of
+        (PinnedResponses forwarded next, count) ->
+          go (output <> forwarded) (answered + count) next (drop count requests) rest
+        (PinnedResponseLimitExceeded forwarded, count) ->
+          (LimitExceeded (output <> forwarded), answered + count)
+        (PinnedResponseMalformed forwarded, count) ->
+          (Malformed (output <> forwarded), answered + count)
+
+pinned :: [PinnedRequest] -> [BS.ByteString] -> (PinnedOutcome, Int)
+pinned = pinnedWith initialPinnedResponseState
 
 -- | Framing with no tracked requests: only MOVED/ASK are rewritten.
-framing :: BS.ByteString -> BS.ByteString -> PinnedResponseResult
-framing pending chunk = fst (parsePinnedResponses [] pending chunk)
+framing :: [BS.ByteString] -> PinnedOutcome
+framing = fst . pinned []
 
-framingWithLimit :: Int -> BS.ByteString -> BS.ByteString -> PinnedResponseResult
-framingWithLimit limit pending chunk = fst (parsePinnedResponsesWithLimit limit [] pending chunk)
+framingWithLimit :: Int -> [BS.ByteString] -> PinnedOutcome
+framingWithLimit limit = fst . pinnedWith (pinnedResponseStateWithLimit limit) []

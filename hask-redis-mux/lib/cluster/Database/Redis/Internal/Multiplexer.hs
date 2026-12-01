@@ -44,40 +44,42 @@ module Database.Redis.Internal.Multiplexer
   , isMultiplexerAlive
   ) where
 
-import           Control.Concurrent               (ThreadId, forkIO,
-                                                   forkIOWithUnmask, killThread,
-                                                   myThreadId, yield)
-import           Control.Concurrent.MVar          (MVar, modifyMVar,
-                                                   newEmptyMVar, newMVar,
-                                                   putMVar, readMVar, takeMVar,
-                                                   tryPutMVar, withMVar)
-import           Control.Exception                (Exception, SomeException,
-                                                   catch, finally, mask, mask_,
-                                                   onException, throwIO,
-                                                   toException, try,
-                                                   uninterruptibleMask_)
-import           Control.Monad                    (forM_, void, when)
-import qualified Data.Attoparsec.ByteString.Char8 as StrictParse
-import           Data.ByteString                  (ByteString)
-import qualified Data.ByteString                  as BS
-import qualified Data.ByteString.Builder          as Builder
-import qualified Data.ByteString.Builder.Extra    as Builder (toLazyByteStringWith,
-                                                              untrimmedStrategy)
-import qualified Data.ByteString.Lazy             as LBS
-import           Data.IORef                       (IORef, atomicModifyIORef',
-                                                   atomicWriteIORef, newIORef,
-                                                   readIORef, writeIORef)
-import           Data.List                        (foldl')
-import           Data.Sequence                    (Seq)
-import qualified Data.Sequence                    as Seq
-import           Data.Typeable                    (Typeable)
-import qualified Data.Vector                      as V
-import           Database.Redis.Client            (Client (..),
-                                                   ConnectionStatus (..))
-import           Database.Redis.Cluster           (NodeAddress)
-import           Database.Redis.Connector         (Connector)
-import           Database.Redis.Resp              (RespData, parseRespData)
-import qualified GHC.Conc                         as GHC (threadCapability)
+import           Control.Concurrent            (ThreadId, forkIO,
+                                                forkIOWithUnmask, killThread,
+                                                myThreadId, yield)
+import           Control.Concurrent.MVar       (MVar, modifyMVar, newEmptyMVar,
+                                                newMVar, putMVar, readMVar,
+                                                takeMVar, tryPutMVar, withMVar)
+import           Control.Exception             (Exception, SomeException, catch,
+                                                finally, mask, mask_,
+                                                onException, throwIO,
+                                                toException, try,
+                                                uninterruptibleMask_)
+import           Control.Monad                 (forM_, void, when)
+import           Data.ByteString               (ByteString)
+import qualified Data.ByteString               as BS
+import qualified Data.ByteString.Builder       as Builder
+import qualified Data.ByteString.Builder.Extra as Builder (toLazyByteStringWith,
+                                                           untrimmedStrategy)
+import qualified Data.ByteString.Lazy          as LBS
+import           Data.IORef                    (IORef, atomicModifyIORef',
+                                                atomicWriteIORef, newIORef,
+                                                readIORef, writeIORef)
+import           Data.List                     (foldl')
+import           Data.Sequence                 (Seq)
+import qualified Data.Sequence                 as Seq
+import           Data.Typeable                 (Typeable)
+import qualified Data.Vector                   as V
+import           Database.Redis.Client         (Client (..),
+                                                ConnectionStatus (..))
+import           Database.Redis.Cluster        (NodeAddress)
+import           Database.Redis.Connector      (Connector)
+import           Database.Redis.Resp           (DecodeError (..),
+                                                DecodeLimit (..),
+                                                DecodeStep (..), RespData,
+                                                decodeStep, renderDecodeError,
+                                                respValueGrammar)
+import qualified GHC.Conc                      as GHC (threadCapability)
 
 -- | Exception thrown when submitting to a dead multiplexer.
 data MultiplexerException
@@ -94,10 +96,10 @@ data MultiplexerConfig = MultiplexerConfig
   }
 
 data MultiplexerStats = MultiplexerStats
-  { muxStatsAdmissionLimit   :: !Int
-  , muxStatsWriterBatchLimit :: !Int
-  , muxStatsOutstanding      :: !Int
-  , muxStatsPeakOutstanding  :: !Int
+  { muxStatsAdmissionLimit     :: !Int
+  , muxStatsWriterBatchLimit   :: !Int
+  , muxStatsOutstanding        :: !Int
+  , muxStatsPeakOutstanding    :: !Int
   , statsCurrentQueuedCommands :: !Int
   , statsQueueHighWater        :: !Int
   , statsCurrentInFlight       :: !Int
@@ -1002,10 +1004,9 @@ writerLoop transferLock batchLimit cmdQueue pendingQueue conn admission alive = 
                   failMultiplexerQueues transferLock admission cmdQueue pendingQueue alive e
 
 -- Reader thread: pops response slots from the pending queue and fills
--- them with parsed RESP responses. When the buffer contains additional
--- data after parsing, batch-dequeues more slots and parses in a tight
+-- them with decoded RESP responses. When the buffer contains additional
+-- data after decoding, batch-dequeues more slots and decodes in a tight
 -- inner loop to reduce per-response dequeue overhead.
--- Uses Attoparsec IResult directly to avoid Either allocation per response.
 readerLoop
   :: MVar ()
   -> AdmissionControl
@@ -1016,37 +1017,17 @@ readerLoop
   -> IO ()
 readerLoop transferLock admission cmdQueue pendingQueue recv alive = go BS.empty
   where
+    decode = decodeStep respValueGrammar NoDecodeLimit
+
     go !buffer = do
       isAlive <- readIORef alive
       if not isAlive
         then return ()
         else do
           slot <- pendingDequeue pendingQueue
-          feedParse slot (StrictParse.parse parseRespData buffer)
+          feed slot Seq.empty (decode buffer)
 
-    -- Drive the incremental parser, feeding data until Done or Fail.
-    -- Avoids allocating Either/tuple wrappers on the hot path.
-    feedParse !slot (StrictParse.Done !remainder !resp) = do
-      completePendingSlot admission pendingQueue slot (Right resp)
-      -- If there's remaining data, try to parse more in a tight loop
-      if BS.null remainder
-        then go remainder
-        else drainBuffer remainder
-    feedParse !_slot (StrictParse.Fail _ _ err) = do
-      let !e = toException $ MultiplexerParseError err
-      failMultiplexerQueues transferLock admission cmdQueue pendingQueue alive e
-    feedParse !slot (StrictParse.Partial cont) = do
-      moreResult <- try recv
-      case moreResult of
-        Left (e :: SomeException) ->
-          failMultiplexerQueues transferLock admission cmdQueue pendingQueue alive e
-        Right moreData
-          | BS.null moreData -> do
-              let !e = toException MultiplexerConnectionClosed
-              failMultiplexerQueues transferLock admission cmdQueue pendingQueue alive e
-          | otherwise -> feedParse slot (cont moreData)
-
-    -- Tight inner loop: buffer has data, grab available slots and parse
+    -- Tight inner loop: buffer has data, grab available slots and decode
     -- without blocking on empty queue. Falls back to outer loop when
     -- no more slots are available or buffer is exhausted.
     drainBuffer !buffer = do
@@ -1058,14 +1039,11 @@ readerLoop transferLock admission cmdQueue pendingQueue recv alive = go BS.empty
           case Seq.viewl extraSlots of
             Seq.EmptyL -> go buffer  -- no slots ready, back to outer loop
             firstSlot Seq.:< restSlots ->
-              fillSlots buffer firstSlot restSlots
+              feed firstSlot restSlots (decode buffer)
 
-    -- Parse and fill slots one at a time from the batch.
-    -- Uses Attoparsec IResult directly (no Either wrapper).
-    fillSlots !buffer !slot !remaining =
-      feedParseBatch slot remaining (StrictParse.parse parseRespData buffer)
-
-    feedParseBatch !slot !remaining (StrictParse.Done !remainder !resp) = do
+    -- Fill one slot, reading more bytes until its frame is complete, then
+    -- move on to the remaining dequeued slots.
+    feed !slot !remaining (DecodeDone !resp !remainder) = do
       completePendingSlot admission pendingQueue slot (Right resp)
       case Seq.viewl remaining of
         Seq.EmptyL ->
@@ -1073,20 +1051,19 @@ readerLoop transferLock admission cmdQueue pendingQueue recv alive = go BS.empty
             then go remainder
             else drainBuffer remainder
         nextSlot Seq.:< restSlots ->
-          feedParseBatch nextSlot restSlots (StrictParse.parse parseRespData remainder)
-    feedParseBatch !_slot !_remaining (StrictParse.Fail _ _ err) = do
-      let !e = toException $ MultiplexerParseError err
-      failMultiplexerQueues transferLock admission cmdQueue pendingQueue alive e
-    feedParseBatch !slot !remaining (StrictParse.Partial cont) = do
+          feed nextSlot restSlots (decode remainder)
+    feed !slot !remaining (DecodeMore continue) = do
       moreResult <- try recv
       case moreResult of
         Left (e :: SomeException) ->
           failMultiplexerQueues transferLock admission cmdQueue pendingQueue alive e
-        Right moreData
-          | BS.null moreData -> do
-              let !e = toException MultiplexerConnectionClosed
-              failMultiplexerQueues transferLock admission cmdQueue pendingQueue alive e
-          | otherwise -> feedParseBatch slot remaining (cont moreData)
+        Right moreData -> feed slot remaining (continue moreData)
+    feed !_slot !_remaining (DecodeFailed DecodeEndOfInput) = do
+      let !e = toException MultiplexerConnectionClosed
+      failMultiplexerQueues transferLock admission cmdQueue pendingQueue alive e
+    feed !_slot !_remaining (DecodeFailed err) = do
+      let !e = toException $ MultiplexerParseError (renderDecodeError err)
+      failMultiplexerQueues transferLock admission cmdQueue pendingQueue alive e
 
 -- | Remove a reader-owned slot from lifecycle tracking and complete it without
 -- allowing teardown to interrupt the handoff between those two operations.
