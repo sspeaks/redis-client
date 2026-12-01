@@ -73,7 +73,7 @@ import           Database.Redis.Command                               (ClientSta
 import           Database.Redis.Connector                             (Connector)
 import           Database.Redis.Internal.Multiplexer                  (Multiplexer,
                                                                        MultiplexerStats (..),
-                                                                       ResponseMailbox,
+                                                                       ResponseChannel,
                                                                        awaitResponse,
                                                                        createMultiplexerFromConnector,
                                                                        destroyMultiplexer,
@@ -290,8 +290,8 @@ data RequestPlan = RequestPlan
   }
 
 data Runtime = Runtime
-  { runtimeSubmitAsync   :: RequestPlan -> IO ResponseMailbox
-  , runtimeWait          :: ResponseMailbox -> IO RespData
+  { runtimeSubmitAsync   :: RequestPlan -> IO ResponseChannel
+  , runtimeWait          :: ResponseChannel -> IO RespData
   , runtimeSnapshotStats :: IO [MultiplexerStats]
   , runtimePrepopulate   :: [(BS.ByteString, BS.ByteString)] -> IO ()
   }
@@ -305,7 +305,7 @@ data WorkerResult = WorkerResult
   }
 
 data PendingSubmission
-  = Submitted !Word64 !RequestPlan !ResponseMailbox
+  = Submitted !Word64 !RequestPlan !ResponseChannel
   | SubmissionFailed
 
 data PressureSampler = PressureSampler
@@ -664,8 +664,8 @@ standaloneRuntime state =
     , runtimePrepopulate = \pairs ->
         forM_ pairs $ \(key, value) -> do
           mux <- nextStandaloneMux state
-          mailbox <- submitCommandAsync mux (encodeSetBuilder key value)
-          _ <- awaitResponse mailbox
+          channel <- submitCommandAsync mux (encodeSetBuilder key value)
+          _ <- awaitResponse channel
           pure ()
     }
 
@@ -707,8 +707,8 @@ clusterRuntime options client =
             Nothing ->
               fail ("No cluster node found for slot " ++ show slotId)
             Just nodeAddress -> do
-              mailbox <- submitToNodeAsync (clusterMultiplexPool client) (normalizeNodeAddress nodeAddress) (encodeSetBuilder key value)
-              _ <- awaitResponse mailbox
+              channel <- submitToNodeAsync (clusterMultiplexPool client) (normalizeNodeAddress nodeAddress) (encodeSetBuilder key value)
+              _ <- awaitResponse channel
               pure ()
     }
   where

@@ -30,7 +30,7 @@ spec = describe "Cluster Fill Mode" $ do
 
     -- Run fill with -f to flush before filling
     (code, stdoutOut, _) <- readCreateProcessWithExitCode
-      (proc redisClient ["fill", "--host", "redis1.local", "--cluster", "--data", "1", "-f", "--confirm-flush", "redis+cluster://redis1.local:6379?tls=false&scope=all-primaries"])
+      (proc redisClient ["fill", "--host", "redis1.local", "--cluster", "--data", "1", "--force-flush"])
       ""
 
     code `shouldBe` ExitSuccess
@@ -49,7 +49,7 @@ spec = describe "Cluster Fill Mode" $ do
     redisClient <- getRedisClientPath
     -- Run fill with -f to flush before filling, custom pipeline size of 4096
     (code, stdoutOut, _) <- readCreateProcessWithExitCode
-      (proc redisClient ["fill", "--host", "redis1.local", "--cluster", "--data", "1", "--pipeline", "4096", "-f", "--confirm-flush", "redis+cluster://redis1.local:6379?tls=false&scope=all-primaries"])
+      (proc redisClient ["fill", "--host", "redis1.local", "--cluster", "--data", "1", "--pipeline", "4096", "--force-flush"])
       ""
 
     code `shouldBe` ExitSuccess
@@ -64,7 +64,7 @@ spec = describe "Cluster Fill Mode" $ do
   it "fill with tiny --pipeline batch size (10) works in cluster" $ do
     redisClient <- getRedisClientPath
     (code, stdoutOut, _) <- readCreateProcessWithExitCode
-      (proc redisClient ["fill", "--host", "redis1.local", "--cluster", "--data", "1", "--pipeline", "10", "-f", "--confirm-flush", "redis+cluster://redis1.local:6379?tls=false&scope=all-primaries"])
+      (proc redisClient ["fill", "--host", "redis1.local", "--cluster", "--data", "1", "--pipeline", "10", "--force-flush"])
       ""
     code `shouldBe` ExitSuccess
     stdoutOut `shouldSatisfy` ("Filling 1GB across cluster" `isInfixOf`)
@@ -75,7 +75,7 @@ spec = describe "Cluster Fill Mode" $ do
   it "fill with huge --pipeline batch size (20000) works in cluster" $ do
     redisClient <- getRedisClientPath
     (code, stdoutOut, _) <- readCreateProcessWithExitCode
-      (proc redisClient ["fill", "--host", "redis1.local", "--cluster", "--data", "1", "--pipeline", "20000", "-f", "--confirm-flush", "redis+cluster://redis1.local:6379?tls=false&scope=all-primaries"])
+      (proc redisClient ["fill", "--host", "redis1.local", "--cluster", "--data", "1", "--pipeline", "20000", "--force-flush"])
       ""
     code `shouldBe` ExitSuccess
     stdoutOut `shouldSatisfy` ("Filling 1GB across cluster" `isInfixOf`)
@@ -86,7 +86,7 @@ spec = describe "Cluster Fill Mode" $ do
   it "fill rejects invalid --pipeline batch size (0) in cluster" $ do
     redisClient <- getRedisClientPath
     (code, _, _) <- readCreateProcessWithExitCode
-      (proc redisClient ["fill", "--host", "redis1.local", "--cluster", "--data", "1", "--pipeline", "0", "-f", "--confirm-flush", "redis+cluster://redis1.local:6379?tls=false&scope=all-primaries"])
+      (proc redisClient ["fill", "--host", "redis1.local", "--cluster", "--data", "1", "--pipeline", "0", "--force-flush"])
       ""
     code `shouldNotBe` ExitSuccess
 
@@ -95,7 +95,7 @@ spec = describe "Cluster Fill Mode" $ do
     let runRedisClient args = readCreateProcessWithExitCode (proc redisClient args)
 
     -- First flush the cluster to start with a clean state (previous tests may have left data)
-    _ <- runRedisClient ["fill", "--host", "redis1.local", "--cluster", "-f", "--confirm-flush", "redis+cluster://redis1.local:6379?tls=false&scope=all-primaries"] ""
+    _ <- runRedisClient ["fill", "--host", "redis1.local", "--cluster", "--force-flush"] ""
     threadDelay 100000
 
     -- Get cluster topology to identify master nodes
@@ -144,7 +144,7 @@ spec = describe "Cluster Fill Mode" $ do
       totalKeys <- countClusterKeys client
       totalKeys `shouldNotBe` 0
 
-    (code, stdoutOut, _) <- runRedisClient ["fill", "--host", "redis1.local", "--cluster", "-f", "--confirm-flush", "redis+cluster://redis1.local:6379?tls=false&scope=all-primaries"] ""
+    (code, stdoutOut, _) <- runRedisClient ["fill", "--host", "redis1.local", "--cluster", "--force-flush"] ""
     code `shouldBe` ExitSuccess  -- Now exits with success for flush-only
     stdoutOut `shouldSatisfy` ("Flush complete" `isInfixOf`)
 
@@ -160,7 +160,7 @@ spec = describe "Cluster Fill Mode" $ do
 
     -- Run fill with 4 threads per node
     (code, stdoutOut, _) <- readCreateProcessWithExitCode
-      (proc redisClient ["fill", "--host", "redis1.local", "--cluster", "--data", "1", "-n", "4", "-f", "--confirm-flush", "redis+cluster://redis1.local:6379?tls=false&scope=all-primaries"])
+      (proc redisClient ["fill", "--host", "redis1.local", "--cluster", "--data", "1", "-n", "4", "--force-flush"])
       ""
 
     code `shouldBe` ExitSuccess
@@ -177,7 +177,7 @@ spec = describe "Cluster Fill Mode" $ do
 
     -- Fill the cluster
     (code, _, _) <- readCreateProcessWithExitCode
-      (proc redisClient ["fill", "--host", "redis1.local", "--cluster", "--data", "1", "-f", "--confirm-flush", "redis+cluster://redis1.local:6379?tls=false&scope=all-primaries"])
+      (proc redisClient ["fill", "--host", "redis1.local", "--cluster", "--data", "1", "--force-flush"])
       ""
 
     code `shouldBe` ExitSuccess

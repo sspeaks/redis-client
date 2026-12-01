@@ -250,8 +250,8 @@ main = hspec spec
 
 spec :: Spec
 spec = do
-  mailboxPoolSpec
-  responseMailboxSpec
+  channelPoolSpec
+  responseChannelSpec
   admissionBackpressureSpec
   commandQueueBatchingSpec
   multiplexerLifecycleSpec
@@ -265,7 +265,7 @@ limitsConfig admission batch = defaultMultiplexerConfig
   , multiplexerWriterBatchLimit = batch
   }
 
--- | Create a multiplexer whose response-mailbox pool retains at most @n@.
+-- | Create a multiplexer whose response-channel pool retains at most @n@.
 createWithRetention
   :: (Client client)
   => Int
@@ -273,12 +273,12 @@ createWithRetention
   -> IO Multiplexer
 createWithRetention retention client =
   createMultiplexerWithConfig
-    defaultMultiplexerConfig { multiplexerMailboxRetention = retention }
+    defaultMultiplexerConfig { multiplexerChannelRetention = retention }
     client
     (receive client)
 
-retainedMailboxes :: Multiplexer -> IO Int
-retainedMailboxes mux = muxStatsRetainedMailboxes <$> readMultiplexerStats mux
+retainedChannels :: Multiplexer -> IO Int
+retainedChannels mux = muxStatsRetainedChannels <$> readMultiplexerStats mux
 
 admissionBackpressureSpec :: Spec
 admissionBackpressureSpec = describe "Admission backpressure" $ do
@@ -291,7 +291,7 @@ admissionBackpressureSpec = describe "Admission backpressure" $ do
     blockedResult <- newEmptyMVar
     _ <- forkIO $
       (try (submitCommandAsync mux (encodeCmd ["PING"]))
-        :: IO (Either SomeException ResponseMailbox))
+        :: IO (Either SomeException ResponseChannel))
         >>= putMVar blockedResult
 
     blockedWhileFull <- fmap (maybe True (const False)) $
@@ -353,7 +353,7 @@ admissionBackpressureSpec = describe "Admission backpressure" $ do
     blockedResult <- newEmptyMVar
     _ <- forkIO $
       (try (submitCommandAsync mux (encodeCmd ["PING"]))
-        :: IO (Either SomeException ResponseMailbox))
+        :: IO (Either SomeException ResponseChannel))
         >>= putMVar blockedResult
 
     blockedWhileFull <- fmap (maybe True (const False)) $
@@ -362,7 +362,7 @@ admissionBackpressureSpec = describe "Admission backpressure" $ do
     destroyMultiplexer mux
 
     resumed <- timeout 1000000 (takeMVar blockedResult)
-    fmap isResponseMailboxDead resumed `shouldBe` Just True
+    fmap isResponseChannelDead resumed `shouldBe` Just True
     firstResult <- try (awaitResponse first) :: IO (Either SomeException RespData)
     firstResult `shouldSatisfy` isMultiplexerDead
     statsAfter <- readMultiplexerStats mux
@@ -381,7 +381,7 @@ admissionBackpressureSpec = describe "Admission backpressure" $ do
     blockedResult <- newEmptyMVar
     _ <- forkIO $
       (try (submitCommandAsync mux (encodeCmd ["PING"]))
-        :: IO (Either SomeException ResponseMailbox))
+        :: IO (Either SomeException ResponseChannel))
         >>= putMVar blockedResult
     blockedWhileCancelled <- fmap (maybe True (const False)) $
       timeout 50000 (takeMVar blockedResult)
@@ -407,7 +407,7 @@ admissionBackpressureSpec = describe "Admission backpressure" $ do
     blockedResult <- newEmptyMVar
     _ <- forkIO $
       (try (submitCommandAsync mux (encodeCmd ["PING"]))
-        :: IO (Either SomeException ResponseMailbox))
+        :: IO (Either SomeException ResponseChannel))
         >>= putMVar blockedResult
 
     blockedWhileFailing <- fmap (maybe True (const False)) $
@@ -419,48 +419,48 @@ admissionBackpressureSpec = describe "Admission backpressure" $ do
       (try (awaitResponse first) :: IO (Either SomeException RespData))
     firstResult `shouldSatisfy` isTimedMultiplexerParseFailure
     resumed <- timeout 1000000 (takeMVar blockedResult)
-    fmap isResponseMailboxDead resumed `shouldBe` Just True
+    fmap isResponseChannelDead resumed `shouldBe` Just True
     statsAfter <- readMultiplexerStats mux
     muxStatsOutstanding statsAfter `shouldBe` 0
     destroyMultiplexer mux
 
-mailboxPoolSpec :: Spec
-mailboxPoolSpec = describe "Response mailbox pool" $ do
+channelPoolSpec :: Spec
+channelPoolSpec = describe "Response channel pool" $ do
   it "is owned by the multiplexer and sized from the default config" $ do
     (client, addRecv) <- createMockClient
     mux <- createMultiplexer client (receive client)
     stats <- readMultiplexerStats mux
-    multiplexerMailboxRetention defaultMultiplexerConfig `shouldBe` 256
-    muxStatsMailboxRetention stats `shouldBe` 256
-    muxStatsRetainedMailboxes stats `shouldBe` 256
+    multiplexerChannelRetention defaultMultiplexerConfig `shouldBe` 256
+    muxStatsChannelRetention stats `shouldBe` 256
+    muxStatsRetainedChannels stats `shouldBe` 256
     addRecv (encodeResp (RespSimpleString "OK"))
     submitCommand mux (encodeCmd ["PING"]) `shouldReturn` RespSimpleString "OK"
-    retainedMailboxes mux `shouldReturn` 256
+    retainedChannels mux `shouldReturn` 256
     destroyMultiplexer mux
 
-  it "mailboxes are reusable (return-and-reuse)" $ do
+  it "channels are reusable (return-and-reuse)" $ do
     (client, addRecv) <- createMockClient
     mux <- createWithRetention 4 client
-    -- Submit multiple commands sequentially; mailboxes are reused from the pool.
+    -- Submit multiple commands sequentially; channels are reused from the pool.
     let n = 20
     mapM_ (\i -> do
       addRecv (encodeResp (RespInteger i))
       resp <- submitCommand mux (encodeCmd ["GET", "key"])
       resp `shouldBe` RespInteger i
       ) [1..n]
-    retainedMailboxes mux `shouldReturn` 4
+    retainedChannels mux `shouldReturn` 4
     destroyMultiplexer mux
 
   it "retains only the originating stripe's configured share after a burst" $
     runOnCapabilityZero $ do
       (client, addRecv) <- createMockClient
       mux <- createWithRetention 128 client
-      mailboxes <- replicateM 64 $ submitCommandAsync mux (encodeCmd ["PING"])
+      channels <- replicateM 64 $ submitCommandAsync mux (encodeCmd ["PING"])
       addRecv $ mconcat $ replicate 64 (encodeResp (RespSimpleString "OK"))
-      mapM_ awaitResponse mailboxes
+      mapM_ awaitResponse channels
       stats <- readMultiplexerStats mux
-      muxStatsMailboxRetention stats `shouldBe` 128
-      muxStatsRetainedMailboxes stats `shouldBe` 128
+      muxStatsChannelRetention stats `shouldBe` 128
+      muxStatsRetainedChannels stats `shouldBe` 128
       destroyMultiplexer mux
 
   it "works with small and large configured retention" $
@@ -469,16 +469,16 @@ mailboxPoolSpec = describe "Response mailbox pool" $ do
       mux <- createWithRetention retention client
       addRecv (encodeResp (RespSimpleString "OK"))
       submitCommand mux (encodeCmd ["PING"]) `shouldReturn` RespSimpleString "OK"
-      muxStatsMailboxRetention <$> readMultiplexerStats mux `shouldReturn` retention
+      muxStatsChannelRetention <$> readMultiplexerStats mux `shouldReturn` retention
       destroyMultiplexer mux
       ) [1, 16, 1024]
 
-responseMailboxSpec :: Spec
-responseMailboxSpec = describe "ResponseMailbox" $ do
+responseChannelSpec :: Spec
+responseChannelSpec = describe "ResponseChannel" $ do
   it "write-then-read returns correct value" $ do
     (client, addRecv) <- createMockClient
     mux <- createMultiplexer client (receive client)
-    -- Submit a command; the reader thread writes the response to the mailbox
+    -- Submit a command; the reader thread writes the response to the channel
     addRecv (encodeResp (RespBulkString "hello"))
     resp <- submitCommand mux (encodeCmd ["GET", "key"])
     resp `shouldBe` RespBulkString "hello"
@@ -487,19 +487,19 @@ responseMailboxSpec = describe "ResponseMailbox" $ do
   it "awaitResponse blocks until filled (async submit)" $ do
     (client, addRecv) <- createMockClient
     mux <- createMultiplexer client (receive client)
-    -- Submit async; the mailbox is not filled yet
-    mailbox <- submitCommandAsync mux (encodeCmd ["GET", "key"])
+    -- Submit async; the channel is not filled yet
+    channel <- submitCommandAsync mux (encodeCmd ["GET", "key"])
     -- Feed response after a short delay
     _ <- forkIO $ do
       threadDelay 50000  -- 50ms delay
       addRecv (encodeResp (RespBulkString "delayed"))
-    resp <- awaitResponse mailbox
+    resp <- awaitResponse channel
     resp `shouldBe` RespBulkString "delayed"
     destroyMultiplexer mux
 
   it "reclaims a cancelled async wait only after its submitted response completes" $
     runOnCapabilityZero $ do
-      -- Retention 1 places the only retained mailbox on stripe zero, where
+      -- Retention 1 places the only retained channel on stripe zero, where
       -- every acquisition in this test happens.
       (client, addRecv) <- createMockClient
       mux <- createWithRetention 1 client
@@ -511,56 +511,56 @@ responseMailboxSpec = describe "ResponseMailbox" $ do
       cancelled <- waitCatch waiter
       cancelled `shouldSatisfy` isFailure
 
-      -- The reaper installed by awaitResponse owns the first mailbox until its
+      -- The reaper installed by awaitResponse owns the first channel until its
       -- response arrives, so a new submission cannot reuse it early.
       second <- submitCommandAsync mux (encodeCmd ["GET", "second"])
-      sameResponseMailbox first second `shouldBe` False
-      retainedMailboxes mux `shouldReturn` 0
+      sameResponseChannel first second `shouldBe` False
+      retainedChannels mux `shouldReturn` 0
 
       addRecv (encodeResp (RespSimpleString "first"))
-      awaitRetainedMailboxes mux 1
+      awaitRetainedChannels mux 1
       addRecv (encodeResp (RespSimpleString "second"))
       awaitResponse second `shouldReturn` RespSimpleString "second"
 
       third <- submitCommandAsync mux (encodeCmd ["GET", "third"])
-      sameResponseMailbox first third `shouldBe` True
-      -- The reused mailbox carries no stale completion.
+      sameResponseChannel first third `shouldBe` True
+      -- The reused channel carries no stale completion.
       premature <- timeout 50000 (awaitResponse third)
       premature `shouldBe` Nothing
       addRecv (encodeResp (RespSimpleString "third"))
-      awaitRetainedMailboxes mux 1
+      awaitRetainedChannels mux 1
       destroyMultiplexer mux
 
-  it "returns a cancelled waiter's mailbox once after teardown" $
+  it "returns a cancelled waiter's channel once after teardown" $
     runOnCapabilityZero $ do
       (client, awaitSend, _) <- createBlockingClient
       mux <- createWithRetention 16 client
-      mailbox <- submitCommandAsync mux (encodeCmd ["GET", "blocked"])
+      channel <- submitCommandAsync mux (encodeCmd ["GET", "blocked"])
       awaitSend
-      retainedMailboxes mux `shouldReturn` 15
-      waiter <- async (awaitResponse mailbox)
+      retainedChannels mux `shouldReturn` 15
+      waiter <- async (awaitResponse channel)
       threadDelay 10000
       cancel waiter
       _ <- waitCatch waiter
       destroyMultiplexer mux
-      awaitRetainedMailboxes mux 16
+      awaitRetainedChannels mux 16
 
-  it "reclaims both batch mailboxes when the first wait fails" $
+  it "reclaims both batch channels when the first wait fails" $
     runOnCapabilityZero $ do
-      -- Retention 32 gives stripe zero two mailboxes, so both batch
-      -- mailboxes come from and return to the same stripe.
+      -- Retention 32 gives stripe zero two channels, so both batch
+      -- channels come from and return to the same stripe.
       (client, awaitSend, _) <- createBlockingClient
       mux <- createWithRetention 32 client
       batch <- async $
         submitCommandBatch mux [encodeCmd ["ASKING"], encodeCmd ["GET", "blocked"]]
       awaitSend
-      retainedMailboxes mux `shouldReturn` 30
+      retainedChannels mux `shouldReturn` 30
       destroyMultiplexer mux
       failed <- waitCatch batch
       failed `shouldSatisfy` isMultiplexerDead
-      -- The second mailbox is owned by the batch cleanup after the first
+      -- The second channel is owned by the batch cleanup after the first
       -- response failure. It must return once that failure is delivered.
-      awaitRetainedMailboxes mux 32
+      awaitRetainedChannels mux 32
 
   it "answers an empty batch without admitting anything" $ do
     (client, _) <- createMockClient
@@ -629,13 +629,13 @@ commandQueueBatchingSpec = describe "Command queue batching" $ do
   it "consumes concatenated response frames from the parser remainder" $ do
     (client, addRecv) <- createMockClient
     mux <- createMultiplexer client (receive client)
-    firstMailbox <- submitCommandAsync mux (encodeCmd ["PING"])
-    secondMailbox <- submitCommandAsync mux (encodeCmd ["GET", "key"])
+    firstChannel <- submitCommandAsync mux (encodeCmd ["PING"])
+    secondChannel <- submitCommandAsync mux (encodeCmd ["GET", "key"])
 
     addRecv $ encodeResp (RespSimpleString "PONG") <> encodeResp (RespInteger 1)
 
-    first <- timeout 1000000 (awaitResponse firstMailbox)
-    second <- timeout 1000000 (awaitResponse secondMailbox)
+    first <- timeout 1000000 (awaitResponse firstChannel)
+    second <- timeout 1000000 (awaitResponse secondChannel)
     first `shouldBe` Just (RespSimpleString "PONG")
     second `shouldBe` Just (RespInteger 1)
     destroyMultiplexer mux
@@ -643,12 +643,12 @@ commandQueueBatchingSpec = describe "Command queue batching" $ do
   it "fails promptly when a response has a malformed CRLF delimiter" $ do
     (client, addRecv) <- createMockClient
     mux <- createMultiplexer client (receive client)
-    mailbox <- submitCommandAsync mux (encodeCmd ["PING"])
+    channel <- submitCommandAsync mux (encodeCmd ["PING"])
 
     addRecv "+OK\rX"
 
     result <- timeout 1000000
-      (try (awaitResponse mailbox) :: IO (Either SomeException RespData))
+      (try (awaitResponse channel) :: IO (Either SomeException RespData))
     result `shouldSatisfy` isTimedMultiplexerParseFailure
     destroyMultiplexer mux
 
@@ -656,16 +656,16 @@ commandQueueBatchingSpec = describe "Command queue batching" $ do
     (client, addRecv, readSentBatches) <- createRecordingClient
     let config = limitsConfig 16 2
     mux <- createMultiplexerWithConfig config client (receive client)
-    mailboxes <- replicateM 5 $ submitCommandAsync mux (encodeCmd ["PING"])
+    channels <- replicateM 5 $ submitCommandAsync mux (encodeCmd ["PING"])
 
     addRecv $ mconcat $ replicate 5 (encodeResp (RespSimpleString "OK"))
-    mapM_ awaitResponse mailboxes
+    mapM_ awaitResponse channels
 
     sentBatches <- readSentBatches
     let batchSizes = map batchCommandCount sentBatches
     batchSizes `shouldSatisfy`
       (\sizes -> all (<= multiplexerWriterBatchLimit config) sizes)
-    sum batchSizes `shouldBe` length mailboxes
+    sum batchSizes `shouldBe` length channels
     stats <- readMultiplexerStats mux
     muxStatsWriterBatchLimit stats `shouldBe` 2
     destroyMultiplexer mux
@@ -765,11 +765,11 @@ multiplexerLifecycleSpec = describe "Multiplexer lifecycle" $ do
     result <- timeout 1000000 (takeMVar resultVar)
     result `shouldSatisfy` isTimedMultiplexerDead
 
-  it "a later destroy resumes cancelled teardown across active, pending, and queued mailboxes" $
+  it "a later destroy resumes cancelled teardown across active, pending, and queued channels" $
     runOnCapabilityZero $ do
       -- All acquisition and release workers are pinned to stripe zero. With
-      -- retention 128 the stripe starts with exactly eight mailboxes, so the
-      -- eight held mailboxes empty it until teardown returns them.
+      -- retention 128 the stripe starts with exactly eight channels, so the
+      -- eight held channels empty it until teardown returns them.
       ( client
         , awaitFirstSend
         , awaitSecondSendGate
@@ -780,25 +780,25 @@ multiplexerLifecycleSpec = describe "Multiplexer lifecycle" $ do
         ) <-
         createTeardownClient
       mux <- createWithRetention 128 client
-      firstMailbox <- submitCommandAsync mux (encodeCmd ["GET", "reader-owned"])
-      firstResult <- awaitResponseInThread firstMailbox
+      firstChannel <- submitCommandAsync mux (encodeCmd ["GET", "reader-owned"])
+      firstResult <- awaitResponseInThread firstChannel
       awaitFirstSend
       awaitReceive
 
-      secondMailbox <- submitCommandAsync mux (encodeCmd ["GET", "pending"])
-      secondResult <- awaitResponseInThread secondMailbox
+      secondChannel <- submitCommandAsync mux (encodeCmd ["GET", "pending"])
+      secondResult <- awaitResponseInThread secondChannel
       -- This barrier is emitted inside the writer's uninterruptible send gate,
       -- immediately before its deliberately blocked operation.
       awaitSecondSendGate
 
-      queuedMailboxes <- mapM
+      queuedChannels <- mapM
         (\idx -> submitCommandAsync mux
           (encodeCmd ["GET", LBS.toStrict $ Builder.toLazyByteString $ Builder.intDec idx]))
         [1 :: Int .. 6]
-      let destroyedMailboxes = firstMailbox : secondMailbox : queuedMailboxes
-      allDistinctResponseMailboxes destroyedMailboxes `shouldBe` True
-      retainedMailboxes mux `shouldReturn` 120
-      queuedResults <- mapM awaitResponseInThread queuedMailboxes
+      let destroyedChannels = firstChannel : secondChannel : queuedChannels
+      allDistinctResponseChannels destroyedChannels `shouldBe` True
+      retainedChannels mux `shouldReturn` 120
+      queuedResults <- mapM awaitResponseInThread queuedChannels
       ownerFinished <- newEmptyMVar
       owner <- forkFinally (destroyMultiplexer mux) (putMVar ownerFinished)
       -- This is a separate barrier: it proves the owner entered destroy's
@@ -819,8 +819,8 @@ multiplexerLifecycleSpec = describe "Multiplexer lifecycle" $ do
       results `shouldSatisfy` \case
         Just completed -> all isMultiplexerDead completed
         Nothing        -> False
-      -- Each of the eight failed mailboxes went back to stripe zero.
-      awaitRetainedMailboxes mux 128
+      -- Each of the eight failed channels went back to stripe zero.
+      awaitRetainedChannels mux 128
 
   it "concurrent destroy calls are idempotent and wake the waiter once" $ do
     (client, awaitSend, _) <- createBlockingClient
@@ -844,7 +844,7 @@ multiplexerLifecycleSpec = describe "Multiplexer lifecycle" $ do
     result `shouldSatisfy` isTimedMultiplexerDead
 
     replicateM_ 3 (destroyMultiplexer mux)
-    awaitRetainedMailboxes mux 16
+    awaitRetainedChannels mux 16
 
   it "worker failure racing destroy completes every waiter across 50 repetitions" $
     replicateM_ 50 $ do
@@ -925,12 +925,12 @@ isMultiplexerAliveSpec = describe "isMultiplexerAlive" $ do
     alive `shouldBe` False
 
 awaitResponseInThread
-  :: ResponseMailbox
+  :: ResponseChannel
   -> IO (MVar (Either SomeException RespData))
-awaitResponseInThread mailbox = do
+awaitResponseInThread channel = do
   resultVar <- newEmptyMVar
   _ <- forkOn 0 $ do
-    result <- try $ awaitResponse mailbox
+    result <- try $ awaitResponse channel
     putMVar resultVar result
   return resultVar
 
@@ -942,17 +942,17 @@ runOnCapabilityZero action = do
     putMVar resultVar result
   outcome <- timeout 3000000 (takeMVar resultVar)
   case outcome of
-    Nothing         -> expectationFailure "pinned mailbox reuse test timed out"
+    Nothing         -> expectationFailure "pinned channel reuse test timed out"
     Just (Left err) -> throwIO (err :: SomeException)
     Just (Right ()) -> return ()
 
-awaitRetainedMailboxes :: Multiplexer -> Int -> IO ()
-awaitRetainedMailboxes mux expected = do
+awaitRetainedChannels :: Multiplexer -> Int -> IO ()
+awaitRetainedChannels mux expected = do
   settled <- timeout 1000000 wait
   settled `shouldBe` Just ()
   where
     wait = do
-      retained <- retainedMailboxes mux
+      retained <- retainedChannels mux
       if retained == expected
         then return ()
         else threadDelay 1000 >> wait
@@ -974,12 +974,12 @@ isFailure :: Either SomeException a -> Bool
 isFailure (Left _)  = True
 isFailure (Right _) = False
 
-isResponseMailboxDead :: Either SomeException ResponseMailbox -> Bool
-isResponseMailboxDead (Left e) =
+isResponseChannelDead :: Either SomeException ResponseChannel -> Bool
+isResponseChannelDead (Left e) =
   case fromException e of
     Just (MultiplexerDead _) -> True
     _                        -> False
-isResponseMailboxDead (Right _) = False
+isResponseChannelDead (Right _) = False
 
 isMultiplexerDead :: Either SomeException a -> Bool
 isMultiplexerDead (Left e) =
@@ -997,12 +997,12 @@ isMultiplexerFailure (Left e) =
     Nothing                          -> False
 isMultiplexerFailure (Right _) = False
 
-allDistinctResponseMailboxes :: [ResponseMailbox] -> Bool
-allDistinctResponseMailboxes mailboxes =
+allDistinctResponseChannels :: [ResponseChannel] -> Bool
+allDistinctResponseChannels channels =
   and
-    [ not (sameResponseMailbox left right)
-    | (index, left) <- zip [0 :: Int ..] mailboxes
-    , right <- drop (index + 1) mailboxes
+    [ not (sameResponseChannel left right)
+    | (index, left) <- zip [0 :: Int ..] channels
+    , right <- drop (index + 1) channels
     ]
 
 isTimedMultiplexerParseFailure

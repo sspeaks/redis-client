@@ -58,7 +58,7 @@ runRedisAction = runCommandsAgainstPlaintextHost (RunState
   , allowHighScaleFill = False
   , dataGBs = 0
   , flush = False
-  , flushConfirmation = Nothing
+  , forceFlush = False
   , serial = False
   , numConnections = Nothing
   , useCluster = False
@@ -256,7 +256,7 @@ main = do
           -- Just test that the flag doesn't crash the program and data is written.
           redisClientPath <- getRedisClientPath
           (code, _, _) <- readCreateProcessWithExitCode
-            (proc redisClientPath ["fill", "--host", "redis.local", "--data", "1", "--pipeline", "1024", "-f", "--confirm-flush", "redis://redis.local:6379?tls=false&scope=single-node"])
+            (proc redisClientPath ["fill", "--host", "redis.local", "--data", "1", "--pipeline", "1024", "--force-flush"])
             ""
           code `shouldBe` ExitSuccess
           -- Simple check that some data was written.
@@ -382,18 +382,16 @@ main = do
             ""
         code `shouldNotBe` ExitSuccess
 
-      it "fill rejects absent or mismatched non-interactive confirmation without flushing" $ do
+      it "fill refuses a non-interactive --flush without --force-flush and does not flush" $ do
         threadDelay 200000
         runRedisAction dbsize `shouldReturn` RespInteger 1048576
-        (missingCode, _, _) <- runRedisClient ["fill", "--host", "redis.local", "--flush"] ""
+        (missingCode, _, missingErr) <- runRedisClient ["fill", "--host", "redis.local", "--flush"] ""
         missingCode `shouldNotBe` ExitSuccess
-        runRedisAction dbsize `shouldReturn` RespInteger 1048576
-        (mismatchCode, _, _) <- runRedisClient ["fill", "--host", "redis.local", "--flush", "--confirm-flush", "redis://redis.local:6380?tls=false&scope=single-node"] ""
-        mismatchCode `shouldNotBe` ExitSuccess
+        missingErr `shouldSatisfy` ("--force-flush" `isInfixOf`)
         runRedisAction dbsize `shouldReturn` RespInteger 1048576
 
-      it "fill --flush clears the database after exact non-interactive confirmation" $ do
-        (code, stdoutOut, _) <- runRedisClient ["fill", "--host", "redis.local", "--flush", "--confirm-flush", "redis://redis.local:6379?tls=false&scope=single-node"] ""
+      it "fill --force-flush clears the database without a prompt" $ do
+        (code, stdoutOut, _) <- runRedisClient ["fill", "--host", "redis.local", "--force-flush"] ""
         code `shouldBe` ExitSuccess
         stdoutOut `shouldSatisfy` ("Flush complete" `isInfixOf`)
         runRedisAction dbsize `shouldReturn` RespInteger 0
@@ -645,7 +643,7 @@ main = do
           _ -> expectationFailure "Expected integer response from DBSIZE"
 
       it "fill with --pipeline 10 works correctly" $ do
-        (code, stdoutOut, _) <- runRedisClient ["fill", "--host", "redis.local", "--data", "1", "--pipeline", "10", "-f", "--confirm-flush", "redis://redis.local:6379?tls=false&scope=single-node"] ""
+        (code, stdoutOut, _) <- runRedisClient ["fill", "--host", "redis.local", "--data", "1", "--pipeline", "10", "--force-flush"] ""
         code `shouldBe` ExitSuccess
         stdoutOut `shouldSatisfy` ("Filling 1GB" `isInfixOf`)
         dbSizeResp <- runRedisAction dbsize
@@ -654,7 +652,7 @@ main = do
              _ -> expectationFailure "Expected integer response from DBSIZE"
 
       it "fill with --pipeline 20000 works correctly" $ do
-        (code, stdoutOut, _) <- runRedisClient ["fill", "--host", "redis.local", "--data", "1", "--pipeline", "20000", "-f", "--confirm-flush", "redis://redis.local:6379?tls=false&scope=single-node"] ""
+        (code, stdoutOut, _) <- runRedisClient ["fill", "--host", "redis.local", "--data", "1", "--pipeline", "20000", "--force-flush"] ""
         code `shouldBe` ExitSuccess
         stdoutOut `shouldSatisfy` ("Filling 1GB" `isInfixOf`)
         dbSizeResp <- runRedisAction dbsize
@@ -705,7 +703,7 @@ main = do
                 , allowHighScaleFill = False
                 , dataGBs = 0
                 , flush = False
-                , flushConfirmation = Nothing
+                , forceFlush = False
                 , serial = False
                 , numConnections = Nothing
                 , useCluster = False

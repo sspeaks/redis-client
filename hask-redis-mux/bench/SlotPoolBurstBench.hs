@@ -53,17 +53,17 @@ runBurst cap concurrency = do
   mux <- createBenchMultiplexer cap responses
   before <- getRTSStats
   started <- getMonotonicTimeNSec
-  mailboxes <- replicateM concurrency $ submitCommandAsync mux ping
+  channels <- replicateM concurrency $ submitCommandAsync mux ping
   putMVar responses $ mconcat $ replicate concurrency okResponse
-  latencies <- forM mailboxes $ \mailbox -> do
+  latencies <- forM channels $ \channel -> do
     waitStarted <- getMonotonicTimeNSec
-    _ <- awaitResponse mailbox
+    _ <- awaitResponse channel
     waitEnded <- getMonotonicTimeNSec
     return $ waitEnded - waitStarted
   finished <- getMonotonicTimeNSec
   performGC
   after <- getRTSStats
-  retained <- muxStatsRetainedMailboxes <$> readMultiplexerStats mux
+  retained <- muxStatsRetainedChannels <$> readMultiplexerStats mux
   printMetrics "burst" cap concurrency retained before after started finished latencies
   destroyMultiplexer mux
 
@@ -73,21 +73,21 @@ runCancellation cap concurrency = do
   mux <- createBenchMultiplexer cap responses
   before <- getRTSStats
   started <- getMonotonicTimeNSec
-  mailboxes <- replicateM concurrency $ submitCommandAsync mux ping
-  waiters <- mapM (async . awaitResponse) (take 64 mailboxes)
+  channels <- replicateM concurrency $ submitCommandAsync mux ping
+  waiters <- mapM (async . awaitResponse) (take 64 channels)
   mapM_ cancel waiters
   mapM_ (void . waitCatch) waiters
   destroyMultiplexer mux
   finished <- getMonotonicTimeNSec
   performGC
   after <- getRTSStats
-  retained <- muxStatsRetainedMailboxes <$> readMultiplexerStats mux
+  retained <- muxStatsRetainedChannels <$> readMultiplexerStats mux
   printMetrics "cancellation" cap concurrency retained before after started finished []
 
 createBenchMultiplexer :: Int -> MVar ByteString -> IO Multiplexer
 createBenchMultiplexer cap responses =
   createMultiplexerWithConfig
-    defaultMultiplexerConfig { multiplexerMailboxRetention = cap }
+    defaultMultiplexerConfig { multiplexerChannelRetention = cap }
     (BenchConnected responses)
     (receive $ BenchConnected responses)
 
