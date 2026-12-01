@@ -1,4 +1,4 @@
-{ pkgs ? import <nixpkgs> { }, ... }:
+{ pkgs ? import ./nix/nixpkgs.nix { }, ... }:
 let
   src = builtins.path { path = ./.; name = "source"; };
   hask-redis-mux = pkgs.haskellPackages.callCabal2nixWithOptions
