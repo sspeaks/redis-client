@@ -13,34 +13,30 @@ module ClusterSetup
 import           AppConfig                             (RunState (..),
                                                         authenticate,
                                                         enforcePlaintextAuthenticationPolicy)
-import           Control.Concurrent.STM                (readTVarIO)
+import           Control.Exception                     (throwIO)
+import           Control.Monad                         (forM)
 import qualified Control.Monad.State                   as State
 import qualified Data.ByteString                       as BS
 import qualified Data.ByteString.Char8                 as BS8
-import qualified Data.Map.Strict                       as Map
 import           Data.Maybe                            (fromMaybe)
 import           Database.Redis.Client                 (Client, PlainTextClient,
                                                         TLSClient)
-import           Database.Redis.Cluster                (ClusterNode (..),
-                                                        ClusterTopology (..),
-                                                        NodeAddress (..),
-                                                        NodeRole (..))
+import           Database.Redis.Cluster                (NodeAddress (..))
 import           Database.Redis.Cluster.Client         (ClusterAuthentication (..),
-                                                        ClusterClient (..),
+                                                        ClusterClient,
                                                         ClusterConfig (..),
                                                         createClusterClient,
                                                         createClusterClientWithAuthentication,
-                                                        createClusterClientWithFactories)
+                                                        createClusterClientWithFactories,
+                                                        forEachMaster)
 import           Database.Redis.Cluster.ConnectionPool (PoolConfig (PoolConfig))
 import qualified Database.Redis.Cluster.ConnectionPool as CP
-import           Database.Redis.Command                (ClientState (ClientState),
-                                                        RedisCommands (flushAll))
+import           Database.Redis.Command                (ClientState (ClientState))
 import qualified Database.Redis.Command                as RedisCommand
 import           Database.Redis.Connector              (Connector,
                                                         clusterPlaintextConnector,
                                                         clusterTLSConnector)
 import           Database.Redis.Internal.MultiplexPool (createMultiplexPool)
-import           Database.Redis.Resp                   (RespData)
 import           Text.Printf                           (printf)
 
 -- | Create cluster connector for plaintext connections
@@ -149,28 +145,21 @@ clusterAuthentication state
         (BS8.pack $ username state)
         (BS8.pack $ password state)
 
--- | Flush all master nodes in a cluster
-flushAllClusterNodes :: (Client client) =>
-  ClusterClient client ->
-  Connector client ->
-  IO ()
-flushAllClusterNodes clusterClient _connector = do
-  topology <- readTVarIO (clusterTopology clusterClient)
-  let masterNodes = [node | node <- Map.elems (topologyNodes topology), nodeRole node == Master]
-
-  printf "Flushing %d master nodes in cluster...\n" (length masterNodes)
-
-  mapM_ (\node -> do
-      let addr = nodeAddress node
-      printf "  Flushing node %s:%d\n" (nodeHost addr) (nodePort addr)
-      CP.withConnectionBounded
-        (clusterConnectionPool clusterClient)
-        addr
-        (clusterConnector clusterClient) $ \conn -> do
-        let clientState = ClientState conn BS.empty
-        (_ :: RespData) <- State.evalStateT
-          (RedisCommand.unRedisCommandClient flushAll) clientState
-        return ()
-    ) masterNodes
-
-  putStrLn "All master nodes flushed successfully"
+-- | Flush all master nodes in a cluster. Every master is flushed even when
+-- another fails; any failure is reported and then raised.
+flushAllClusterNodes :: (Client client) => ClusterClient client -> IO ()
+flushAllClusterNodes clusterClient = do
+  putStrLn "Flushing all master nodes in cluster..."
+  results <- forEachMaster clusterClient ["FLUSHALL"]
+  failures <- fmap concat $ forM results $ \(addr, result) ->
+    case result of
+      Right _ -> do
+        printf "  Flushed node %s:%d\n" (nodeHost addr) (nodePort addr)
+        return []
+      Left err -> do
+        printf "  Failed to flush node %s:%d: %s\n"
+          (nodeHost addr) (nodePort addr) (show err)
+        return [err]
+  case failures of
+    []      -> putStrLn "All master nodes flushed successfully"
+    err : _ -> throwIO err

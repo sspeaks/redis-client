@@ -7,9 +7,12 @@ import           ClusterFiller                         (fillClusterWithData,
                                                         withClusterFillClient)
 import           Database.Redis.Client                 (Client (receive, send),
                                                         TLSClient (..), serve)
-import           Database.Redis.Cluster.Client         (ClusterClient (..),
+import           Database.Redis.Cluster.Client         (ClusterClient,
                                                         ClusterCommandClient,
                                                         closeClusterClient,
+                                                        clusterMasterAddresses,
+                                                        clusterTopologySnapshot,
+                                                        connectClusterNode,
                                                         runClusterCommandClient)
 
 import           ClusterSetup                          (createClusterClientFromState,
@@ -30,7 +33,6 @@ import           AppConfig                             (RunState (..),
 import           ClusterCli                            (routeAndExecuteCommand)
 import           CommandHelp                           (helpFlag, publicModes,
                                                         renderCommandHelp)
-import           Control.Concurrent.STM                (readTVarIO)
 import           Control.Monad                         (unless, void, when)
 import           Control.Monad.IO.Class
 import qualified Control.Monad.State                   as State
@@ -309,12 +311,7 @@ preflightFillPlan state
   | useCluster state && dataGBs state > 0 = do
     let discover connector =
           withClusterFillClient (createClusterClientFromState state connector) $ \clusterClient -> do
-            topology <- readTVarIO $ clusterTopology clusterClient
-            let primaryCount = length
-                  [ node
-                  | node <- Map.elems (topologyNodes topology)
-                  , nodeRole node == Master
-                  ]
+            primaryCount <- length <$> clusterMasterAddresses clusterClient
             case clusterFillConcurrencyPlan primaryCount state of
               Left message -> hPutStrLn stderr message >> exitFailure
               Right plan   -> pure (Just primaryCount, plan)
@@ -370,11 +367,11 @@ flushCache state
         then do
           let connector = createTLSConnector state
           bracket (createClusterClientFromState state connector) closeClusterClient $ \clusterClient ->
-            flushAllClusterNodes clusterClient connector
+            flushAllClusterNodes clusterClient
         else do
           let connector = createPlaintextConnector state
           bracket (createClusterClientFromState state connector) closeClusterClient $ \clusterClient ->
-            flushAllClusterNodes clusterClient connector
+            flushAllClusterNodes clusterClient
   | otherwise = do
       printf "Flushing cache '%s'\n" (host state)
       if useTLS state
@@ -441,8 +438,7 @@ fillCluster state = do
 
 runClusterFill :: Client client => RunState -> ClusterClient client -> Connector client -> Int -> Word64 -> IO ()
 runClusterFill state clusterClient connector threadsPerNode baseSeed = do
-  topology <- readTVarIO $ clusterTopology clusterClient
-  let masterCount = length [node | node <- Map.elems (topologyNodes topology), nodeRole node == Master]
+  masterCount <- length <$> clusterMasterAddresses clusterClient
   plan <-
     case clusterFillConcurrencyPlan masterCount state of
       Left message -> hPutStrLn stderr message >> exitFailure
@@ -610,7 +606,7 @@ bench state = do
 benchWithConnector :: (Client client) => RunState -> Connector client -> String -> Int -> Int -> Int -> Int -> IO ()
 benchWithConnector state connector op duration nConns kSize vSize =
   bracket (createClusterClientFromState state connector) closeClusterClient $ \clusterClient ->
-    bracket (createMultiplexPool (clusterConnector clusterClient) (muxCount state)) closeMultiplexPool $ \muxPool -> do
+    bracket (createMultiplexPool (connectClusterNode clusterClient) (muxCount state)) closeMultiplexPool $ \muxPool -> do
 
       -- Pre-populate keys for GET and mixed workloads
       when (op `elem` ["get", "mixed"]) $ do
@@ -646,7 +642,7 @@ benchWithConnector state connector op duration nConns kSize vSize =
 -- | Pre-populate keys for GET workload
 benchPrePopulate :: (Client client) => MultiplexPool client -> ClusterClient client -> Int -> Int -> Int -> IO ()
 benchPrePopulate muxPool clusterClient numKeys kSize vSize = do
-  topology <- readTVarIO (clusterTopology clusterClient)
+  topology <- clusterTopologySnapshot clusterClient
   let masters = [node | node <- Map.elems (topologyNodes topology), nodeRole node == Master]
   case masters of
     [] -> error "No master nodes found"
@@ -664,7 +660,7 @@ benchPrePopulate muxPool clusterClient numKeys kSize vSize = do
 -- Uses async pipelining: fires a batch of commands, then waits for all results.
 benchWorker :: (Client client) => MultiplexPool client -> ClusterClient client -> String -> Int -> Int -> Int -> Int -> IORef Int -> IO ()
 benchWorker muxPool clusterClient op tid kSize vSize duration opsCounter = mask $ \_ -> do
-  topology <- readTVarIO (clusterTopology clusterClient)
+  topology <- clusterTopologySnapshot clusterClient
   let masters = [node | node <- Map.elems (topologyNodes topology), nodeRole node == Master]
       batchSize = 64 -- fire 64 commands per batch before waiting
   startTime <- getCurrentTime

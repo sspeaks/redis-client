@@ -10,7 +10,6 @@ module ClusterFiller
   ) where
 
 import           Control.Concurrent                 (threadDelay)
-import           Control.Concurrent.STM             (readTVarIO)
 import           Control.Exception                  (bracket, throwIO)
 import           Control.Monad                      (unless, when)
 import qualified Control.Monad.State                as State
@@ -31,8 +30,10 @@ import           Database.Redis.Cluster             (ClusterNode (..),
                                                      NodeAddress (..),
                                                      NodeRole (..),
                                                      SlotRange (..))
-import           Database.Redis.Cluster.Client      (ClusterClient (..),
-                                                     closeClusterClient)
+import           Database.Redis.Cluster.Client      (ClusterClient,
+                                                     closeClusterClient,
+                                                     clusterTopologySnapshot,
+                                                     connectClusterNode)
 import           Database.Redis.Cluster.SlotMapping (slotMappings)
 import           Database.Redis.Command             (ClientReplyValues (..),
                                                      ClientState (..),
@@ -64,7 +65,7 @@ fillClusterWithData ::
   IO ()
 fillClusterWithData clusterClient _connector totalGB threadsPerNode baseSeed keySize valueSize pipelineBatchSize = do
   -- Get cluster topology to find master nodes
-  topology <- readTVarIO (clusterTopology clusterClient)
+  topology <- clusterTopologySnapshot clusterClient
   let masterNodes = [node | node <- Map.elems (topologyNodes topology), nodeRole node == Master]
       numMasters = length masterNodes
 
@@ -89,7 +90,7 @@ fillClusterWithData clusterClient _connector totalGB threadsPerNode baseSeed key
                        (zip [0..] masterNodes)
 
   runConcurrentlyFailFast
-    [ executeClusterFillJob clusterClient (clusterConnector clusterClient)
+    [ executeClusterFillJob clusterClient (connectClusterNode clusterClient)
         slotRanges baseSeed keySize valueSize pipelineBatchSize job
     | job <- jobs
     ]
@@ -136,7 +137,7 @@ executeClusterFillJob clusterClient connector slotRanges baseSeed keySize valueS
   | otherwise = do
       threadDelay (threadIdx * 50000)
       withClusterFillConnection connector addr $ \conn -> do
-        topology <- readTVarIO (clusterTopology clusterClient)
+        topology <- clusterTopologySnapshot clusterClient
         let masters = [node | node <- Map.elems (topologyNodes topology), nodeRole node == Master]
             maybeNode = findNodeByAddress masters addr
 

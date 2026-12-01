@@ -3,7 +3,6 @@
 module ClusterE2E.Cli (spec) where
 
 import           ClusterE2E.Utils
-import           Control.Concurrent.STM        (readTVarIO)
 import           Control.Exception             (bracket)
 import qualified Data.ByteString               as BS
 import qualified Data.ByteString.Char8         as BS8
@@ -18,7 +17,7 @@ import           Database.Redis.Cluster        (ClusterNode (..),
                                                 SlotRange (..), calculateSlot,
                                                 findNodeForSlot)
 import           Database.Redis.Cluster.Client (closeClusterClient,
-                                                clusterTopology)
+                                                clusterTopologySnapshot)
 import           Database.Redis.Command        (RedisCommands (..))
 import           Database.Redis.Resp           (RespData (..))
 import           SlotMappingHelpers            (getKeyForNode)
@@ -47,7 +46,7 @@ spec = describe "Cluster CLI Mode" $ do
 
   it "cli mode handles hash tags correctly" $ do
     bracket createTestClusterClient closeClusterClient $ \client -> do
-      topology <- readTVarIO (clusterTopology client)
+      topology <- clusterTopologySnapshot client
       let masterNodes = [node | node <- Map.elems (topologyNodes topology), nodeRole node == Master]
 
       -- Set keys through CLI using hash tags that route to specific nodes
@@ -109,7 +108,7 @@ spec = describe "Cluster CLI Mode" $ do
         slot3 = calculateSlot (BS8.pack key3)
 
     bracket createTestClusterClient closeClusterClient $ \client -> do
-      topology <- readTVarIO (clusterTopology client)
+      topology <- clusterTopologySnapshot client
 
       let findNodeBySlot s = do
             nId <- findNodeForSlot topology s

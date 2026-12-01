@@ -7,16 +7,15 @@ import           Database.Redis.Client                 (PlainTextClient (NotConn
                                                         connect)
 import           Database.Redis.Cluster                (ClusterTopology (..),
                                                         NodeAddress (..))
-import           Database.Redis.Cluster.Client         (ClusterClient (..),
-                                                        ClusterConfig (..),
+import           Database.Redis.Cluster.Client         (ClusterConfig (..),
                                                         closeClusterClient,
+                                                        clusterTopologySnapshot,
                                                         createClusterClient,
                                                         refreshTopology)
 import           Database.Redis.Cluster.ConnectionPool (PoolConfig (..))
 
 import           Control.Concurrent                    (threadDelay)
 import           Control.Concurrent.Async              (mapConcurrently)
-import           Control.Concurrent.STM                (readTVarIO)
 import           Control.Exception                     (bracket)
 
 
@@ -46,7 +45,7 @@ spec = describe "Topology refresh" $ do
 
       bracket (createClusterClient config connector) closeClusterClient $ \client -> do
         -- Get initial topology timestamp
-        topology1 <- readTVarIO (clusterTopology client)
+        topology1 <- clusterTopologySnapshot client
         let time1 = topologyUpdateTime topology1
 
         -- Execute a command immediately - should not trigger refresh yet
@@ -56,7 +55,7 @@ spec = describe "Topology refresh" $ do
           other -> expectationFailure $ "Unexpected SET response: " ++ show other
 
         -- Check topology wasn't refreshed
-        topology2 <- readTVarIO (clusterTopology client)
+        topology2 <- clusterTopologySnapshot client
         let time2 = topologyUpdateTime topology2
         time2 `shouldBe` time1
 
@@ -70,14 +69,14 @@ spec = describe "Topology refresh" $ do
           other -> expectationFailure $ "Unexpected SET response: " ++ show other
 
         -- Check topology was refreshed
-        topology3 <- readTVarIO (clusterTopology client)
+        topology3 <- clusterTopologySnapshot client
         let time3 = topologyUpdateTime topology3
         time3 `shouldSatisfy` (> time1)
 
     it "manual refresh updates topology timestamp" $ do
       bracket createTestClusterClient closeClusterClient $ \client -> do
         -- Get initial topology timestamp
-        topology1 <- readTVarIO (clusterTopology client)
+        topology1 <- clusterTopologySnapshot client
         let time1 = topologyUpdateTime topology1
 
         -- Small delay to ensure time difference
@@ -87,14 +86,14 @@ spec = describe "Topology refresh" $ do
         refreshTopology client
 
         -- Check topology was refreshed
-        topology2 <- readTVarIO (clusterTopology client)
+        topology2 <- clusterTopologySnapshot client
         let time2 = topologyUpdateTime topology2
         time2 `shouldSatisfy` (> time1)
 
     it "topology remains consistent across multiple commands within refresh interval" $ do
       bracket createTestClusterClient closeClusterClient $ \client -> do
         -- Get initial topology
-        topology1 <- readTVarIO (clusterTopology client)
+        topology1 <- clusterTopologySnapshot client
         let time1 = topologyUpdateTime topology1
 
         -- Execute multiple commands quickly
@@ -106,7 +105,7 @@ spec = describe "Topology refresh" $ do
           ) [1..10 :: Int]
 
         -- Topology should still be the same (no refresh triggered)
-        topology2 <- readTVarIO (clusterTopology client)
+        topology2 <- clusterTopologySnapshot client
         let time2 = topologyUpdateTime topology2
         time2 `shouldBe` time1
 
@@ -164,7 +163,7 @@ spec = describe "Topology refresh" $ do
     it "topology timestamp is preserved when refresh fails gracefully" $ do
       bracket createTestClusterClient closeClusterClient $ \client -> do
         -- Get initial topology
-        topology1 <- readTVarIO (clusterTopology client)
+        topology1 <- clusterTopologySnapshot client
         let time1 = topologyUpdateTime topology1
 
         -- We can't easily force a refresh failure without breaking the cluster,
@@ -172,5 +171,5 @@ spec = describe "Topology refresh" $ do
         _result <- runCmd_ client $ get "refresh:test:verification"
 
         -- Topology should still be valid
-        topology2 <- readTVarIO (clusterTopology client)
+        topology2 <- clusterTopologySnapshot client
         topologyUpdateTime topology2 `shouldSatisfy` (\t -> t >= time1)

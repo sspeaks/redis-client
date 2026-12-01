@@ -25,28 +25,23 @@ module ClusterE2E.Utils
 import           Database.Redis.Client                 (Client (..),
                                                         ConnectionStatus (..),
                                                         PlainTextClient (NotConnectedPlainTextClient))
-import           Database.Redis.Cluster                (ClusterNode (..),
-                                                        ClusterTopology (..),
-                                                        NodeAddress (..),
-                                                        NodeRole (..))
-import           Database.Redis.Cluster.Client         (ClusterClient (..),
+import           Database.Redis.Cluster                (NodeAddress (..))
+import           Database.Redis.Cluster.Client         (ClusterClient,
                                                         ClusterCommandClient,
                                                         ClusterConfig (..),
                                                         createClusterClient,
+                                                        forEachMaster,
                                                         runClusterCommandClient)
 import           Database.Redis.Cluster.ConnectionPool (PoolConfig (..))
 
 import           Control.Concurrent                    (threadDelay)
-import           Control.Concurrent.STM                (readTVarIO)
 import           Control.Exception                     (IOException, evaluate,
                                                         finally, throwIO, try)
 import           Control.Monad                         (void)
 import qualified Control.Monad.State                   as State
 import qualified Data.ByteString                       as BS
-import qualified Data.Map.Strict                       as Map
 import           Database.Redis.Command                (ClientState (..),
-                                                        RedisCommandClient (..),
-                                                        RedisCommands (..))
+                                                        RedisCommandClient (..))
 import           Database.Redis.Resp                   (RespData (..))
 import           E2EHelpers                            (cleanupProcess,
                                                         drainHandle,
@@ -102,24 +97,16 @@ runCmd_ = runCmd
 runRedisCommand_ :: PlainTextClient 'Connected -> RedisCommandClient PlainTextClient RespData -> IO RespData
 runRedisCommand_ = runRedisCommand
 
--- | Count total keys across all master nodes in cluster by querying each master directly
+-- | Count total keys across all master nodes by running DBSIZE on each
 countClusterKeys :: ClusterClient PlainTextClient -> IO Integer
 countClusterKeys client = do
-  -- Get topology and find all master nodes
-  topology <- readTVarIO (clusterTopology client)
-  let masterNodes = [node | node <- Map.elems (topologyNodes topology), nodeRole node == Master]
-
-  -- Query DBSIZE from each master directly and sum the results
-  sizes <- mapM (\node -> do
-    let addr = nodeAddress node
-    conn <- connect (NotConnectedPlainTextClient (nodeHost addr) (Just (nodePort addr)))
-    result <- runRedisCommand conn dbsize
-    close conn
+  results <- forEachMaster client ["DBSIZE"]
+  sizes <- mapM (\(_, result) ->
     case result of
-      RespInteger n -> return n
-      _             -> return 0
-    ) masterNodes
-
+      Right (RespInteger n) -> return n
+      Right _               -> return 0
+      Left err              -> throwIO err
+    ) results
   return $ sum sizes
 
 -- | Delay between CLI commands in microseconds (200ms)

@@ -5,7 +5,6 @@ module Main where
 
 import           Control.Concurrent                    (threadDelay)
 import           Control.Concurrent.Async              (mapConcurrently)
-import           Control.Concurrent.STM                (readTVarIO)
 import           Control.Exception                     (SomeException, bracket,
                                                         bracketOnError, throwIO,
                                                         try)
@@ -25,10 +24,11 @@ import           Database.Redis.Client                 (Client (..),
 import           Database.Redis.Cluster                (ClusterNode (..),
                                                         ClusterTopology (..),
                                                         NodeAddress (..))
-import           Database.Redis.Cluster.Client         (ClusterClient (..),
+import           Database.Redis.Cluster.Client         (ClusterClient,
                                                         ClusterCommandClient,
                                                         ClusterConfig (..),
                                                         closeClusterClient,
+                                                        clusterTopologySnapshot,
                                                         createClusterClient,
                                                         refreshTopology,
                                                         runClusterCommandClient)
@@ -120,7 +120,7 @@ main = hspec $ do
   describe "TLS cluster connector" $ do
     it "discovers advertised node addresses distinct from the certificate hostname" $
       bracket createTLSCluster closeClusterClient $ \client -> do
-        topology <- readTVarIO $ clusterTopology client
+        topology <- clusterTopologySnapshot client
         let hosts = map (nodeHost . nodeAddress) $ Map.elems $ topologyNodes topology
         length hosts `shouldBe` 3
         hosts `shouldSatisfy` all (/= "cluster.redis.test")
@@ -136,10 +136,10 @@ main = hspec $ do
 
     it "refreshes topology over validated TLS" $
       bracket createTLSCluster closeClusterClient $ \client -> do
-        initialUpdate <- topologyUpdateTime <$> readTVarIO (clusterTopology client)
+        initialUpdate <- topologyUpdateTime <$> clusterTopologySnapshot client
         threadDelay 100000
         refreshTopology client
-        refreshedUpdate <- topologyUpdateTime <$> readTVarIO (clusterTopology client)
+        refreshedUpdate <- topologyUpdateTime <$> clusterTopologySnapshot client
         refreshedUpdate `shouldSatisfy` (> initialUpdate)
 
     it "routes concurrent SET/GET operations over validated TLS" $

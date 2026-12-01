@@ -8,7 +8,6 @@ import           ClusterE2E.Utils
 import           Control.Concurrent            (forkIO, threadDelay)
 import           Control.Concurrent.MVar       (newEmptyMVar, putMVar, readMVar,
                                                 takeMVar)
-import           Control.Concurrent.STM        (readTVarIO)
 import           Control.Exception             (bracket, finally, try)
 import           Control.Monad                 (forM_, when)
 import qualified Control.Monad.State           as State
@@ -37,7 +36,7 @@ import           Database.Redis.Cluster        (ClusterNode (..),
                                                 parseClusterSlots)
 import           Database.Redis.Cluster.Client (ClusterClient,
                                                 closeClusterClient,
-                                                clusterTopology,
+                                                clusterTopologySnapshot,
                                                 refreshTopology)
 import           Database.Redis.Command        (ClientState (..),
                                                 RedisClientError (..),
@@ -130,7 +129,7 @@ spec = describe "Cluster Tunnel Mode" $ do
     it "smart mode handles commands that route to different nodes" $
       withSmartProxy $ do
         bracket createTestClusterClient closeClusterClient $ \client -> do
-          topology <- readTVarIO (clusterTopology client)
+          topology <- clusterTopologySnapshot client
           let masterNodes = filter ((== Master) . nodeRole) (Map.elems $ topologyNodes topology)
 
           when (length masterNodes < 2) $
@@ -438,7 +437,7 @@ spec = describe "Cluster Tunnel Mode" $ do
     it "pinned mode creates one listener per cluster node and each works correctly" $
       withPinnedProxy $ do
         bracket createTestClusterClient closeClusterClient $ \client -> do
-          topology <- readTVarIO (clusterTopology client)
+          topology <- clusterTopologySnapshot client
           let masterNodes = filter ((== Master) . nodeRole) (Map.elems $ topologyNodes topology)
 
           length masterNodes `shouldSatisfy` (>= 3)
@@ -513,7 +512,7 @@ spec = describe "Cluster Tunnel Mode" $ do
     it "pinned mode listeners forward to their respective nodes" $
       withPinnedProxy $ do
         bracket createTestClusterClient closeClusterClient $ \client -> do
-          topology <- readTVarIO (clusterTopology client)
+          topology <- clusterTopologySnapshot client
           let masterNodes = filter ((== Master) . nodeRole) (Map.elems $ topologyNodes topology)
 
           when (length masterNodes < 2) $
@@ -551,7 +550,7 @@ spec = describe "Cluster Tunnel Mode" $ do
     it "pinned mode returns MOVED errors for keys not owned by the node" $
       withPinnedProxy $ do
         bracket createTestClusterClient closeClusterClient $ \client -> do
-          topology <- readTVarIO (clusterTopology client)
+          topology <- clusterTopologySnapshot client
           let masterNodes = filter ((== Master) . nodeRole) (Map.elems $ topologyNodes topology)
 
           when (length masterNodes < 2) $
@@ -603,7 +602,7 @@ spec = describe "Cluster Tunnel Mode" $ do
     it "pinned mode rewrites CLUSTER SLOTS addresses to 127.0.0.1" $
       withPinnedProxy $ do
         bracket createTestClusterClient closeClusterClient $ \client -> do
-          topology <- readTVarIO (clusterTopology client)
+          topology <- clusterTopologySnapshot client
           let masterNodes = filter ((== Master) . nodeRole) (Map.elems $ topologyNodes topology)
 
           case masterNodes of
@@ -726,14 +725,14 @@ rawCommand frame = RedisCommandClient $ do
 
 firstMaster :: ClusterClient PlainTextClient -> IO ClusterNode
 firstMaster client = do
-  topology <- readTVarIO (clusterTopology client)
+  topology <- clusterTopologySnapshot client
   case filter ((== Master) . nodeRole) (Map.elems $ topologyNodes topology) of
     node:_ -> pure node
     []     -> expectationFailure "No master nodes found in cluster topology" >> error "unreachable"
 
 twoMasters :: ClusterClient PlainTextClient -> IO (ClusterNode, ClusterNode)
 twoMasters client = do
-  topology <- readTVarIO (clusterTopology client)
+  topology <- clusterTopologySnapshot client
   case filter ((== Master) . nodeRole) (Map.elems $ topologyNodes topology) of
     firstNode:secondNode:_ -> pure (firstNode, secondNode)
     _ -> expectationFailure "Fixture must provide at least two master nodes" >> error "unreachable"
@@ -751,7 +750,7 @@ deleteFromTopologyOwner key =
 
 topologyOwnerForKey :: ClusterClient PlainTextClient -> BS.ByteString -> IO ClusterNode
 topologyOwnerForKey client key = do
-  topology <- readTVarIO (clusterTopology client)
+  topology <- clusterTopologySnapshot client
   let slot = calculateSlot key
   case findNodeAddressForSlot topology slot of
     Nothing ->

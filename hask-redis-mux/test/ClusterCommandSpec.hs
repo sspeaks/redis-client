@@ -60,7 +60,8 @@ import           Database.Redis.Cluster                               (ClusterNo
 import           Database.Redis.Cluster.Client
 import           Database.Redis.Cluster.ConnectionPool                (PoolConfig (..),
                                                                        createPool)
-import           Database.Redis.Cluster.Internal.ClientImplementation (RawClusterRoute (..),
+import           Database.Redis.Cluster.Internal.ClientImplementation (ClusterClient (..),
+                                                                       RawClusterRoute (..),
                                                                        assembleClusterClient,
                                                                        executeRawClusterCommand,
                                                                        executeRawClusterCommandUsingDelay,
@@ -328,6 +329,7 @@ spec = do
   frameForwardingSpec
   rawDispatchReliabilitySpec
   publicValidatedDispatchSpec
+  masterFanOutSpec
 
 -- ---------------------------------------------------------------------------
 -- Mock client (same pattern as MultiplexPoolSpec)
@@ -3041,3 +3043,131 @@ incompleteClusterSlots =
             ]
         ]
     ]
+
+-- ---------------------------------------------------------------------------
+-- Master fan-out and topology snapshots
+-- ---------------------------------------------------------------------------
+
+-- | Masters at node3 and node1 (node IDs in the opposite order to their
+-- addresses) and a replica at node2.
+fanOutTopology :: IO ClusterTopology
+fanOutTopology = do
+  now <- getCurrentTime
+  let firstId = "a-master-at-node3"
+      secondId = "b-master-at-node1"
+      replicaId = "c-replica-at-node2"
+      firstRange = SlotRange 0 8191 firstId []
+      secondRange = SlotRange 8192 16383 secondId []
+      nodes = Map.fromList
+        [ (firstId, ClusterNode firstId node3 Master [firstRange] [])
+        , (secondId, ClusterNode secondId node1 Master [secondRange] [])
+        , (replicaId, ClusterNode replicaId node2 Replica [] [])
+        ]
+  return $ ClusterTopology
+    (V.replicate 8192 firstId <> V.replicate 8192 secondId)
+    (V.replicate 8192 node3 <> V.replicate 8192 node1)
+    nodes
+    now
+
+masterFanOutSpec :: Spec
+masterFanOutSpec = describe "forEachMaster" $ do
+  it "sends the command once to every master and returns replies in address order" $
+    withFakeCluster testClusterConfig fanOutTopology
+      [ onNode node1 ["DBSIZE"] [respond $ RespInteger 1]
+      , onNode node3 ["DBSIZE"] [respond $ RespInteger 3]
+      ] $ \fake client -> do
+        results <- forEachMaster client ["DBSIZE"]
+        map (fmap (either (const Nothing) Just)) results `shouldBe`
+          [ (node1, Just $ RespInteger 1)
+          , (node3, Just $ RespInteger 3)
+          ]
+        calls <- fakeCalls fake
+        length calls `shouldBe` 2
+        callsTo node1 calls `shouldBe` [["DBSIZE"]]
+        callsTo node3 calls `shouldBe` [["DBSIZE"]]
+        callsTo node2 calls `shouldBe` []
+        map callChannel calls `shouldBe` [FrameChannel, FrameChannel]
+
+  it "collects each node's failure without failing fast, retrying or redirecting" $
+    withFakeCluster testClusterConfig fanOutTopology
+      [ onNode node1 ["FLUSHALL"]
+          [respond $ RespError "MOVED 3999 127.0.0.2:6380"]
+      , onNode node3 ["FLUSHALL"] [transportFailure "node3 is down"]
+      ] $ \fake client -> do
+        results <- forEachMaster client ["FLUSHALL"]
+        map fst results `shouldBe` [node1, node3]
+        case map snd results of
+          [ Left (RedisClusterError (RedisMoved 3999 "127.0.0.2" 6380))
+            , Left (RedisTransportError _)
+            ] -> return ()
+          other -> expectationFailure $
+            "unexpected per-node results: " ++ show other
+        calls <- fakeCalls fake
+        callArguments calls `shouldBe` [["FLUSHALL"], ["FLUSHALL"]]
+
+  it "uses the current topology without refreshing a stale one" $
+    withFakeCluster testClusterConfig { clusterTopologyRefreshInterval = 0 }
+      fanOutTopology
+      [ onAnyNode ["PING"] [respond $ RespSimpleString "PONG"]
+      ] $ \fake client -> do
+        results <- forEachMaster client ["PING"]
+        map fst results `shouldBe` [node1, node3]
+        calls <- fakeCalls fake
+        callArguments calls `shouldBe` [["PING"], ["PING"]]
+
+  it "returns no results when the topology has no masters" $ do
+    let replicaOnly = do
+          topology <- fanOutTopology
+          return topology
+            { topologyNodes =
+                Map.filter ((== Replica) . nodeRole) (topologyNodes topology)
+            }
+    withFakeCluster testClusterConfig replicaOnly [] $ \fake client -> do
+      forEachMaster client ["PING"] `shouldReturn` []
+      fakeCalls fake `shouldReturn` []
+
+  it "sends to every master concurrently" $ do
+    arrived <- newTVarIO (0 :: Int)
+    let barrier _ = do
+          atomically $ modifyTVar' arrived (+ 1)
+          atomically $ readTVar arrived >>= check . (>= 2)
+    fake <- withCallHook barrier <$>
+      scriptedCluster [onAnyNode ["PING"] [respond $ RespSimpleString "PONG"]]
+    topology <- fanOutTopology
+    client <- fakeClusterClient testClusterConfig topology fake
+    results <- timeout 2000000 (forEachMaster client ["PING"])
+      `finally` closeClusterClient client
+    fmap (map fst) results `shouldBe` Just [node1, node3]
+
+  it "cancels outstanding node requests when the caller is interrupted" $ do
+    cancelled <- newEmptyMVar
+    let block _ =
+          threadDelay maxBound `Exception.onException` putMVar cancelled ()
+    fake <- withCallHook block <$>
+      scriptedCluster [onAnyNode ["PING"] [respond $ RespSimpleString "PONG"]]
+    topology <- fanOutTopology
+    client <- fakeClusterClient testClusterConfig topology fake
+    interrupted <- timeout 50000 (forEachMaster client ["PING"])
+      `finally` closeClusterClient client
+    fmap (map fst) interrupted `shouldBe` Nothing
+    replicateM_ 2 $
+      timeout 2000000 (takeMVar cancelled) `shouldReturn` Just ()
+
+  describe "clusterTopologySnapshot" $ do
+    it "returns the topology the client was given" $
+      withFakeCluster testClusterConfig fanOutTopology [] $ \_ client -> do
+        snapshot <- clusterTopologySnapshot client
+        Map.keys (topologyNodes snapshot) `shouldBe`
+          ["a-master-at-node3", "b-master-at-node1", "c-replica-at-node2"]
+
+    it "reflects a completed topology refresh" $
+      withFakeCluster testClusterConfig (mkTopology node2)
+        [ onAnyNode ["CLUSTER", "SLOTS"] [respond validClusterSlots]
+        ] $ \_ client -> do
+          initial <- clusterTopologySnapshot client
+          map nodeAddress (Map.elems $ topologyNodes initial)
+            `shouldBe` [node2]
+          refreshTopology client >>= either throwIO return
+          refreshed <- clusterTopologySnapshot client
+          map nodeAddress (Map.elems $ topologyNodes refreshed)
+            `shouldBe` [node1]

@@ -329,6 +329,7 @@ executable redis-client-benchmark
                     , bytestring
                     , containers
                     , hask-redis-mux
+                    , hask-redis-mux:cluster
                     , mtl
                     , network
                     , stm

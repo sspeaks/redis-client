@@ -9,15 +9,21 @@ import           Control.Exception                     (SomeException,
                                                         fromException, throwIO,
                                                         try)
 import           Control.Monad                         (forM_)
-import           Database.Redis.Cluster.Client         (ClusterClient (..),
-                                                        ClusterConfig (..),
+import qualified Control.Monad.State                   as State
+import qualified Data.ByteString                       as BS
+import           Database.Redis.Client                 (PlainTextClient)
+import           Database.Redis.Cluster.Client         (ClusterConfig (..),
                                                         closeClusterClient,
                                                         executeKeyedClusterCommand)
-import           Database.Redis.Cluster.ConnectionPool (ConnectionPoolException (..),
+import           Database.Redis.Cluster.ConnectionPool (ConnectionPool,
+                                                        ConnectionPoolException (..),
                                                         PoolConfig (..),
-                                                        closePool,
+                                                        closePool, createPool,
                                                         withConnection)
-import           Database.Redis.Command                (showBS)
+import           Database.Redis.Command                (ClientState (..),
+                                                        RedisCommandClient (..),
+                                                        showBS)
+import qualified Database.Redis.Command                as Redis
 import           Database.Redis.Resp                   (RespData (..))
 
 import           LibraryE2E.Utils
@@ -85,37 +91,34 @@ spec = describe "ConnectionPool Thread Safety" $ do
 
   describe "Discard on error" $ do
     it "connection is discarded after action throws, subsequent ops work" $ do
-      client <- createTestClient
+      pool <- createPool defaultPoolConfig
 
-      -- First, do a normal operation to warm the pool
-      _ <- executeKeyedClusterCommand client "discard-key" ["SET", "discard-key", "before"]
+      -- Warm the pool with a normal checkout
+      ping pool `shouldReturn` RespSimpleString "PONG"
 
       -- Force an error inside withConnection by throwing in user action
-      let pool = clusterConnectionPool client
       _ <- try (withConnection pool seedNode testConnector $ \_ -> do
         throwIO (userError "intentional test error")
         ) :: IO (Either SomeException ())
 
-      -- Subsequent operations should still work (pool creates fresh connection)
-      result <- executeKeyedClusterCommand client "discard-key" ["GET", "discard-key"]
-      result `shouldBe` Right (RespBulkString "before")
+      -- Subsequent checkouts should still work (pool creates fresh connection)
+      ping pool `shouldReturn` RespSimpleString "PONG"
 
-      flushAllNodes client
-      closeClusterClient client
+      closePool pool
 
   describe "closePool" $ do
     it "is terminal and rejects later checkouts" $ do
-      client <- createTestClient
+      pool <- createPool defaultPoolConfig
 
       -- Warm pool
-      _ <- executeKeyedClusterCommand client "close-test" ["SET", "close-test", "v"]
+      ping pool `shouldReturn` RespSimpleString "PONG"
 
       -- Close the pool
-      closePool (clusterConnectionPool client)
+      closePool pool
 
       result <- try $
         withConnection
-          (clusterConnectionPool client)
+          pool
           seedNode
           testConnector
           (\_ -> return ())
@@ -123,7 +126,13 @@ spec = describe "ConnectionPool Thread Safety" $ do
         Left err -> fromException err == Just ConnectionPoolClosed
         Right () -> False
 
-      closeClusterClient client
+-- | Run PING on a connection checked out from the pool.
+ping :: ConnectionPool PlainTextClient -> IO RespData
+ping pool =
+  withConnection pool seedNode testConnector $ \conn ->
+    State.evalStateT
+      (unRedisCommandClient Redis.ping)
+      (ClientState conn BS.empty)
 
 -- | Helper to check if Either is Right
 isRight :: Either a b -> Bool
