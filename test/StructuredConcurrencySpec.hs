@@ -4,58 +4,69 @@
 
 module Main where
 
-import           ClusterFiller                         (executeClusterFillJob,
-                                                        fillClusterWithData,
-                                                        fillNodeWithDataWithTimeout,
-                                                        withClusterFillClient,
-                                                        withClusterFillConnection)
-import           Control.Concurrent.Async              (Async, async, cancel,
-                                                        waitCatch)
-import           Control.Concurrent.MVar               (newMVar)
-import           Control.Concurrent.STM                (TMVar, TVar, atomically,
-                                                        check, modifyTVar',
-                                                        newEmptyTMVarIO,
-                                                        newTVarIO, putTMVar,
-                                                        readTMVar, readTVar,
-                                                        readTVarIO, retry)
-import           Control.Exception                     (SomeException,
-                                                        fromException, throwIO,
-                                                        try)
-import           Control.Monad                         (when)
-import           Control.Monad.IO.Class                (liftIO)
-import qualified Data.ByteString                       as BS
-import qualified Data.ByteString.Lazy                  as LBS
-import           Data.IORef                            (IORef,
-                                                        atomicModifyIORef',
-                                                        newIORef, readIORef,
-                                                        writeIORef)
-import           Data.List                             (isInfixOf)
-import qualified Data.Map.Strict                       as Map
-import qualified Data.Set                              as Set
-import           Data.Time.Clock                       (getCurrentTime)
-import qualified Data.Vector                           as V
-import           Data.Word                             (Word16)
-import           Database.Redis.Client                 (Client (..),
-                                                        ConnectionStatus (..))
-import           Database.Redis.Cluster                (ClusterNode (..),
-                                                        ClusterTopology (..),
-                                                        NodeAddress (..),
-                                                        NodeRole (..),
-                                                        SlotRange (..))
-import           Database.Redis.Cluster.Client         (ClusterClient (..),
-                                                        ClusterConfig (..))
-import           Database.Redis.Cluster.ConnectionPool (PoolConfig (..))
-import qualified Database.Redis.Cluster.ConnectionPool as CP
-import           Database.Redis.Internal.MultiplexPool (createMultiplexPool)
-import           ProcessLifecycle                      (ChildProcessFailure (..),
-                                                        waitForChildProcesses)
-import           StructuredConcurrency                 (ConcurrentFailure (..),
-                                                        runConcurrentlyFailFast)
-import           System.Exit                           (ExitCode (ExitFailure))
-import           System.Process                        (createProcess,
-                                                        getProcessExitCode,
-                                                        proc)
-import           System.Timeout                        (timeout)
+import           ClusterFiller                                        (executeClusterFillJob,
+                                                                       fillClusterWithData,
+                                                                       fillNodeWithDataWithTimeout,
+                                                                       withClusterFillClient,
+                                                                       withClusterFillConnection)
+import           Control.Concurrent.Async                             (Async,
+                                                                       async,
+                                                                       cancel,
+                                                                       waitCatch)
+import           Control.Concurrent.MVar                              (newMVar)
+import           Control.Concurrent.STM                               (TMVar,
+                                                                       TVar,
+                                                                       atomically,
+                                                                       check,
+                                                                       modifyTVar',
+                                                                       newEmptyTMVarIO,
+                                                                       newTVarIO,
+                                                                       putTMVar,
+                                                                       readTMVar,
+                                                                       readTVar,
+                                                                       readTVarIO,
+                                                                       retry)
+import           Control.Exception                                    (SomeException,
+                                                                       fromException,
+                                                                       throwIO,
+                                                                       try)
+import           Control.Monad                                        (when)
+import           Control.Monad.IO.Class                               (liftIO)
+import qualified Data.ByteString                                      as BS
+import qualified Data.ByteString.Lazy                                 as LBS
+import           Data.IORef                                           (IORef,
+                                                                       atomicModifyIORef',
+                                                                       newIORef,
+                                                                       readIORef,
+                                                                       writeIORef)
+import           Data.List                                            (isInfixOf)
+import qualified Data.Map.Strict                                      as Map
+import qualified Data.Set                                             as Set
+import           Data.Time.Clock                                      (getCurrentTime)
+import qualified Data.Vector                                          as V
+import           Data.Word                                            (Word16)
+import           Database.Redis.Client                                (Client (..),
+                                                                       ConnectionStatus (..))
+import           Database.Redis.Cluster                               (ClusterNode (..),
+                                                                       ClusterTopology (..),
+                                                                       NodeAddress (..),
+                                                                       NodeRole (..),
+                                                                       SlotRange (..))
+import           Database.Redis.Cluster.Client                        (ClusterClient (..),
+                                                                       ClusterConfig (..))
+import           Database.Redis.Cluster.ConnectionPool                (PoolConfig (..))
+import qualified Database.Redis.Cluster.ConnectionPool                as CP
+import           Database.Redis.Cluster.Internal.ClientImplementation (assembleClusterClient)
+import           Database.Redis.Internal.MultiplexPool                (createMultiplexPool)
+import           ProcessLifecycle                                     (ChildProcessFailure (..),
+                                                                       waitForChildProcesses)
+import           StructuredConcurrency                                (ConcurrentFailure (..),
+                                                                       runConcurrentlyFailFast)
+import           System.Exit                                          (ExitCode (ExitFailure))
+import           System.Process                                       (createProcess,
+                                                                       getProcessExitCode,
+                                                                       proc)
+import           System.Timeout                                       (timeout)
 import           Test.Hspec
 
 diagnosticTimeout :: Int
@@ -454,14 +465,8 @@ withSyntheticClusterClient tracker topology workerConnector populateParent actio
       topologyVar <- newTVarIO topology
       refreshLock <- newMVar ()
       muxPool <- createMultiplexPool workerConnector 1
-      pure ClusterClient
-        { clusterTopology = topologyVar
-        , clusterConnectionPool = pool
-        , clusterConfig = testClusterConfig
-        , clusterConnector = workerConnector
-        , clusterRefreshLock = refreshLock
-        , clusterMultiplexPool = muxPool
-        }
+      pure $ assembleClusterClient
+        topologyVar pool testClusterConfig workerConnector refreshLock muxPool
 
 populatedTopology :: IO ClusterTopology
 populatedTopology = do
