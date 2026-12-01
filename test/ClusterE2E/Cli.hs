@@ -12,7 +12,6 @@ import qualified Data.Map.Strict               as Map
 import           Database.Redis.Client         (PlainTextClient (NotConnectedPlainTextClient),
                                                 close, connect)
 import           Database.Redis.Cluster        (ClusterNode (..),
-                                                ClusterTopology,
                                                 NodeAddress (..), NodeRole (..),
                                                 SlotRange (..), calculateSlot,
                                                 findNodeForSlot, topologyNodes)
