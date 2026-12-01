@@ -11,7 +11,6 @@ import           Data.ByteString          (ByteString)
 import qualified Data.ByteString          as BS
 import           Data.List                (sortOn)
 import qualified Data.Map.Strict          as Map
-import qualified Data.Vector              as V
 import           Data.Word                (Word16, Word64)
 import           Database.Redis.Cluster
 import           LibraryE2E.NodeLifecycle (NodeTarget (..))
@@ -162,7 +161,7 @@ rangesMatchTopology topology node =
   all slotMatches $ concatMap rangeSlots $ nodeSlotsServed node
   where
     slotMatches slot =
-      topologySlots topology V.!? fromIntegral slot == Just (nodeId node)
+      findNodeForSlot topology slot == Just (nodeId node)
 
 slotInRanges :: Word16 -> [SlotRange] -> Bool
 slotInRanges slot =

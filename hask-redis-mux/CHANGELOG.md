@@ -2,6 +2,25 @@
 
 ## 0.3.0.0 -- Unreleased
 
+*   **Breaking: `ClusterTopology` is abstract**
+    *   `Database.Redis` and `Database.Redis.Cluster` export `ClusterTopology`
+        with no constructor or fields. `topologySlots` and `topologyAddresses`
+        are gone; `topologyNodes` and `topologyUpdateTime` are now functions
+        with the same types.
+    *   Added `fromSlotRanges`, which builds a topology from node addresses
+        and slot ranges, `ownerOf` (the address that serves a slot; same as
+        `findNodeAddressForSlot`) and `masters`.
+    *   A MOVED reply now records a provisional route for its slot instead
+        of a node with a synthetic `__redis_client_moved__:` ID, and no
+        longer copies two 16384-entry vectors. `topologyNodes` shows the
+        slot on the known node at the new address, or on no node when the
+        address is unknown; `findNodeForSlot` returns that node's ID or
+        `Nothing`.
+    *   Topology refresh asks provisional route targets first, then masters
+        that serve slots, then the seed.
+    *   Nodes that leave the topology are not evicted from the multiplexer
+        pool; the reason is recorded in
+        `Database.Redis.Cluster.Internal.Topology`.
 *   **Shared incremental RESP decoder**
     *   `Database.Redis.Resp` adds incremental decoding: `decodeStep` decodes
         one frame, and `Decoder` (`newDecoder`, `feedDecoder`,

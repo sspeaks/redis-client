@@ -23,17 +23,18 @@ import           Data.List                     (find, isInfixOf)
 import qualified Data.Map.Strict               as Map
 import           Data.Time.Calendar            (fromGregorian)
 import           Data.Time.Clock               (UTCTime (..), getCurrentTime)
-import qualified Data.Vector                   as Vector
 import           Database.Redis.Client         (Client (..),
                                                 ConnectionStatus (Connected),
                                                 PlainTextClient (NotConnectedPlainTextClient),
                                                 close, connect)
 import           Database.Redis.Cluster        (ClusterNode (..),
-                                                ClusterTopology (..),
+                                                ClusterTopology,
                                                 NodeAddress (..), NodeRole (..),
-                                                calculateSlot,
+                                                SlotRange (..), calculateSlot,
                                                 findNodeAddressForSlot,
-                                                parseClusterSlots)
+                                                fromSlotRanges,
+                                                parseClusterSlots,
+                                                topologyNodes)
 import           Database.Redis.Cluster.Client (ClusterClient,
                                                 closeClusterClient,
                                                 clusterTopologySnapshot,
@@ -877,27 +878,34 @@ topologyDiagnostic topology =
       , nodeRole replica == Replica
       ]
 
+fixtureRange :: SlotRange
+fixtureRange = SlotRange 0 16383 "fixture-master" ["fixture-replica"]
+
 fixtureMaster :: ClusterNode
 fixtureMaster =
-  ClusterNode "fixture-master" (NodeAddress "master.example" 6379) Master [] ["fixture-replica"]
+  ClusterNode "fixture-master" (NodeAddress "master.example" 6379) Master
+    [fixtureRange] ["fixture-replica"]
 
 fixtureReplica :: ClusterNode
 fixtureReplica =
-  ClusterNode "fixture-replica" (NodeAddress "replica.example" 6380) Replica [] []
+  ClusterNode "fixture-replica" (NodeAddress "replica.example" 6380) Replica
+    [fixtureRange] []
 
 topologyWithoutReplica :: ClusterTopology
-topologyWithoutReplica = fixtureTopology [fixtureMaster]
+topologyWithoutReplica =
+  fixtureTopology [fixtureMaster] [fixtureRange {slotReplicas = []}]
 
 topologyWithReplica :: ClusterTopology
-topologyWithReplica = fixtureTopology [fixtureMaster, fixtureReplica]
+topologyWithReplica =
+  fixtureTopology [fixtureMaster, fixtureReplica] [fixtureRange]
 
-fixtureTopology :: [ClusterNode] -> ClusterTopology
-fixtureTopology nodes =
-  ClusterTopology
-    Vector.empty
-    Vector.empty
-    (Map.fromList [(nodeId node, node) | node <- nodes])
-    (UTCTime (fromGregorian 2026 1 1) 0)
+fixtureTopology :: [ClusterNode] -> [SlotRange] -> ClusterTopology
+fixtureTopology nodes ranges =
+  either error id $
+    fromSlotRanges
+      (UTCTime (fromGregorian 2026 1 1) 0)
+      [(nodeId node, nodeAddress node) | node <- nodes]
+      ranges
 
 nextTopology :: IORef [ClusterTopology] -> ClusterTopology -> IO ClusterTopology
 nextTopology snapshots fallback =

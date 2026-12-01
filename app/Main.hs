@@ -49,10 +49,10 @@ import           Data.Time.Clock                       (diffUTCTime,
                                                         getCurrentTime)
 import           Data.Word                             (Word64, Word8)
 import           Database.Redis.Cluster                (ClusterNode (..),
-                                                        ClusterTopology (..),
                                                         NodeRole (..),
                                                         calculateSlot,
-                                                        findNodeAddressForSlot)
+                                                        findNodeAddressForSlot,
+                                                        topologyNodes)
 import           Database.Redis.Command                (ClientState (ClientState),
                                                         RedisCommandClient,
                                                         RedisCommands (..),

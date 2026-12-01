@@ -2,17 +2,22 @@
 
 module Main (main) where
 
-import           Control.Exception      (SomeException, evaluate, try)
-import qualified Data.ByteString        as BS
-import qualified Data.ByteString.Char8  as BS8
-import           Data.Either            (isLeft)
-import qualified Data.Map.Strict        as Map
-import           Data.Maybe             (isJust)
-import qualified Data.Set               as Set
-import           Data.Time.Clock        (UTCTime, getCurrentTime)
-import qualified Data.Vector            as V
+import           Control.Exception                        (SomeException,
+                                                           evaluate, try)
+import qualified Data.ByteString                          as BS
+import qualified Data.ByteString.Char8                    as BS8
+import           Data.Either                              (isLeft)
+import qualified Data.Map.Strict                          as Map
+import           Data.Maybe                               (isJust)
+import qualified Data.Set                                 as Set
+import           Data.Time.Clock                          (UTCTime,
+                                                           getCurrentTime)
+import           Data.Time.Clock.POSIX                    (posixSecondsToUTCTime)
 import           Database.Redis.Cluster
-import           Database.Redis.Resp    (RespData (..))
+import           Database.Redis.Cluster.Internal.Topology (applyMoved,
+                                                           commitRefresh,
+                                                           refreshCandidates)
+import           Database.Redis.Resp                      (RespData (..))
 import           Test.Hspec
 
 main :: IO ()
@@ -107,8 +112,6 @@ spec = do
       case parseClusterSlots response currentTime of
         Left err -> expectationFailure $ "Parsing failed: " ++ err
         Right topology -> do
-          V.length (topologySlots topology) `shouldBe` 16384
-          V.length (topologyAddresses topology) `shouldBe` 16384
           Map.size (topologyNodes topology) `shouldBe` 2
           findNodeAddressForSlot topology 0 `shouldBe` Just (NodeAddress "127.0.0.1" 7000)
           findNodeAddressForSlot topology 8191 `shouldBe` Just (NodeAddress "127.0.0.1" 7000)
@@ -317,21 +320,153 @@ spec = do
         malformedTopologyResponses
 
   describe "Node lookup" $ do
-    it "returns Nothing for invalid slots or manually incomplete vectors" $ do
+    it "returns Nothing for invalid or unowned slots" $ do
       currentTime <- getCurrentTime
-      let emptyTopology = ClusterTopology V.empty V.empty Map.empty currentTime
-          sentinelTopology =
-            ClusterTopology
-              (V.replicate 16384 "")
-              (V.replicate 16384 (NodeAddress "" 0))
-              Map.empty
-              currentTime
+      let emptyTopology = either error id $ fromSlotRanges currentTime [] []
+          partialTopology =
+            either error id $ fromSlotRanges currentTime
+              [("node-1", NodeAddress "127.0.0.1" 7000)]
+              [SlotRange 0 0 "node-1" []]
       findNodeForSlot emptyTopology 0 `shouldBe` Nothing
       findNodeAddressForSlot emptyTopology 0 `shouldBe` Nothing
-      findNodeForSlot sentinelTopology 0 `shouldBe` Nothing
-      findNodeAddressForSlot sentinelTopology 0 `shouldBe` Nothing
-      findNodeForSlot sentinelTopology 16384 `shouldBe` Nothing
-      findNodeAddressForSlot sentinelTopology 16384 `shouldBe` Nothing
+      findNodeForSlot partialTopology 1 `shouldBe` Nothing
+      findNodeAddressForSlot partialTopology 1 `shouldBe` Nothing
+      findNodeForSlot partialTopology 16384 `shouldBe` Nothing
+      findNodeAddressForSlot partialTopology 16384 `shouldBe` Nothing
+
+    it "rejects slot ranges with unusable addresses" $ do
+      currentTime <- getCurrentTime
+      fromSlotRanges currentTime
+        [("node-1", NodeAddress "" 7000)]
+        [SlotRange 0 16383 "node-1" []]
+        `shouldSatisfy` isLeft
+      fromSlotRanges currentTime
+        [("node-1", NodeAddress "127.0.0.1" 0)]
+        [SlotRange 0 16383 "node-1" []]
+        `shouldSatisfy` isLeft
+      fromSlotRanges currentTime [] [SlotRange 0 16383 "node-1" []]
+        `shouldSatisfy` isLeft
+
+  describe "Topology construction" $ do
+    it "builds nodes, roles and replicas from slot ranges" $ do
+      let nodes = topologyNodes twoMasters
+      Map.keys nodes `shouldBe` ["master-a", "master-b", "replica-a"]
+      nodeRole <$> Map.lookup "replica-a" nodes `shouldBe` Just Replica
+      nodeReplicas <$> Map.lookup "master-a" nodes `shouldBe` Just ["replica-a"]
+      map nodeId (masters twoMasters) `shouldBe` ["master-a", "master-b"]
+      ownerOf twoMasters 0 `shouldBe` Just addressA
+      ownerOf twoMasters 16383 `shouldBe` Just addressB
+      findNodeForSlot twoMasters 8192 `shouldBe` Just "master-b"
+
+    it "rejects overlapping ranges and nodes with two roles" $ do
+      fromSlotRanges epoch [("a", addressA), ("b", addressB)]
+        [SlotRange 0 10 "a" [], SlotRange 10 20 "b" []]
+        `shouldSatisfy` isLeft
+      fromSlotRanges epoch [("a", addressA), ("b", addressB)]
+        [SlotRange 0 10 "a" ["b"], SlotRange 11 20 "b" []]
+        `shouldSatisfy` isLeft
+
+  describe "MOVED routes" $ do
+    it "routes a moved slot to the new address and leaves others alone" $ do
+      let moved = applyMoved 5 addressC twoMasters
+      ownerOf moved 5 `shouldBe` Just addressC
+      ownerOf moved 4 `shouldBe` Just addressA
+      ownerOf moved 6 `shouldBe` Just addressA
+
+    it "takes the slot from its old owner in the node view" $ do
+      let moved = applyMoved 5 addressC twoMasters
+          rangesOf nodeIdBS =
+            maybe [] nodeSlotsServed $ Map.lookup nodeIdBS (topologyNodes moved)
+      map (\r -> (slotStart r, slotEnd r)) (rangesOf "master-a")
+        `shouldBe` [(0, 4), (6, 8191)]
+      map (\r -> (slotStart r, slotEnd r)) (rangesOf "replica-a")
+        `shouldBe` [(0, 4), (6, 8191)]
+      findNodeForSlot moved 5 `shouldBe` Nothing
+
+    it "gives the slot to the known node at the new address" $ do
+      let moved = applyMoved 5 addressB twoMasters
+          masterB = Map.lookup "master-b" (topologyNodes moved)
+      findNodeForSlot moved 5 `shouldBe` Just "master-b"
+      map (\r -> (slotStart r, slotEnd r)) . nodeSlotsServed <$> masterB
+        `shouldBe` Just [(8192, 16383), (5, 5)]
+
+    it "promotes a replica that a MOVED reply names" $ do
+      let moved = applyMoved 5 addressReplica twoMasters
+      nodeRole <$> Map.lookup "replica-a" (topologyNodes moved)
+        `shouldBe` Just Master
+      findNodeForSlot moved 5 `shouldBe` Just "replica-a"
+
+    it "drops the route when MOVED names the confirmed owner again" $ do
+      let restored = applyMoved 5 addressA $ applyMoved 5 addressC twoMasters
+      restored `shouldBe` twoMasters
+
+    it "ignores slots outside the slot space" $
+      applyMoved 16384 addressC twoMasters `shouldBe` twoMasters
+
+    it "offers route targets as refresh candidates before serving masters" $ do
+      refreshCandidates twoMasters `shouldBe` [addressA, addressB]
+      refreshCandidates (applyMoved 5 addressC twoMasters)
+        `shouldBe` [addressC, addressA, addressB]
+
+    it "stops offering a master whose every slot moved away" $ do
+      let single = fromRanges [("a", addressA)] [SlotRange 0 1 "a" []]
+          moved = applyMoved 0 addressB $ applyMoved 1 addressB single
+      refreshCandidates moved `shouldBe` [addressB]
+
+  describe "Refresh commits" $ do
+    it "keeps routes learned while the snapshot was fetched" $ do
+      let current = applyMoved 5 addressC twoMasters
+          committed = commitRefresh [] twoMasters current
+      ownerOf committed 5 `shouldBe` Just addressC
+
+    it "stops treating a route as provisional once a snapshot confirms it" $ do
+      let current = applyMoved 5 addressC twoMasters
+          confirming =
+            fromRanges [("c", addressC)] [SlotRange 0 16383 "c" []]
+          later = fromRanges [("b", addressB)] [SlotRange 0 16383 "b" []]
+          committed = commitRefresh [] confirming current
+      ownerOf committed 5 `shouldBe` Just addressC
+      committed `shouldBe` confirming
+      ownerOf (commitRefresh [] later committed) 5 `shouldBe` Just addressB
+
+    it "applies explicit routes before the current topology's routes" $ do
+      let current = applyMoved 5 addressC twoMasters
+          committed = commitRefresh [(5, addressB), (6, addressB)] twoMasters current
+      ownerOf committed 5 `shouldBe` Just addressC
+      ownerOf committed 6 `shouldBe` Just addressB
+
+    it "takes the snapshot's nodes and update time" $ do
+      let later = posixSecondsToUTCTime 60
+          refreshed =
+            either error id $
+              fromSlotRanges later [("b", addressB)] [SlotRange 0 16383 "b" []]
+          committed = commitRefresh [] refreshed twoMasters
+      topologyUpdateTime committed `shouldBe` later
+      Map.keys (topologyNodes committed) `shouldBe` ["b"]
+
+epoch :: UTCTime
+epoch = posixSecondsToUTCTime 0
+
+addressA, addressB, addressC, addressReplica :: NodeAddress
+addressA = NodeAddress "10.0.0.1" 7000
+addressB = NodeAddress "10.0.0.2" 7000
+addressC = NodeAddress "10.0.0.3" 7000
+addressReplica = NodeAddress "10.0.0.4" 7000
+
+fromRanges :: [(BS.ByteString, NodeAddress)] -> [SlotRange] -> ClusterTopology
+fromRanges addresses = either error id . fromSlotRanges epoch addresses
+
+-- | Masters A (0-8191, with a replica) and B (8192-16383).
+twoMasters :: ClusterTopology
+twoMasters =
+  fromRanges
+    [ ("master-a", addressA)
+    , ("master-b", addressB)
+    , ("replica-a", addressReplica)
+    ]
+    [ SlotRange 0 8191 "master-a" ["replica-a"]
+    , SlotRange 8192 16383 "master-b" []
+    ]
 
 clusterSlots :: [RespData] -> RespData
 clusterSlots = RespArray
@@ -431,11 +566,7 @@ replaceAt index replacement values =
 
 forceTopology :: ClusterTopology -> Int
 forceTopology topology =
-  V.foldl' (\total nodeIdBS -> total + BS.length nodeIdBS) 0 (topologySlots topology)
-    + V.foldl'
-        (\total address -> total + length (nodeHost address) + nodePort address)
-        0
-        (topologyAddresses topology)
+  length (show topology)
     + Map.foldl'
         (\total node ->
           total

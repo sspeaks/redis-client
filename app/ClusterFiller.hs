@@ -26,10 +26,11 @@ import           Data.Word                          (Word16, Word64)
 import           Database.Redis.Client              (Client (..),
                                                      ConnectionStatus (..))
 import           Database.Redis.Cluster             (ClusterNode (..),
-                                                     ClusterTopology (..),
+                                                     ClusterTopology,
                                                      NodeAddress (..),
                                                      NodeRole (..),
-                                                     SlotRange (..))
+                                                     SlotRange (..),
+                                                     topologyNodes)
 import           Database.Redis.Cluster.Client      (ClusterClient,
                                                      closeClusterClient,
                                                      clusterTopologySnapshot,

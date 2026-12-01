@@ -43,15 +43,15 @@ import           Data.List                                            (isInfixOf
 import qualified Data.Map.Strict                                      as Map
 import qualified Data.Set                                             as Set
 import           Data.Time.Clock                                      (getCurrentTime)
-import qualified Data.Vector                                          as V
 import           Data.Word                                            (Word16)
 import           Database.Redis.Client                                (Client (..),
                                                                        ConnectionStatus (..))
 import           Database.Redis.Cluster                               (ClusterNode (..),
-                                                                       ClusterTopology (..),
+                                                                       ClusterTopology,
                                                                        NodeAddress (..),
                                                                        NodeRole (..),
-                                                                       SlotRange (..))
+                                                                       SlotRange (..),
+                                                                       fromSlotRanges)
 import           Database.Redis.Cluster.Client                        (ClusterClient,
                                                                        ClusterConfig (..))
 import           Database.Redis.Cluster.ConnectionPool                (PoolConfig (..))
@@ -471,22 +471,15 @@ withSyntheticClusterClient tracker topology workerConnector populateParent actio
 populatedTopology :: IO ClusterTopology
 populatedTopology = do
   currentTime <- getCurrentTime
-  pure ClusterTopology
-    { topologySlots = V.replicate 16384 testNodeId
-    , topologyAddresses = V.replicate 16384 testAddress
-    , topologyNodes = Map.singleton testNodeId testNode
-    , topologyUpdateTime = currentTime
-    }
+  either fail pure $
+    fromSlotRanges currentTime
+      [(testNodeId, testAddress)]
+      (nodeSlotsServed testNode)
 
 emptyTopology :: IO ClusterTopology
 emptyTopology = do
   currentTime <- getCurrentTime
-  pure ClusterTopology
-    { topologySlots = V.empty
-    , topologyAddresses = V.empty
-    , topologyNodes = Map.empty
-    , topologyUpdateTime = currentTime
-    }
+  either fail pure $ fromSlotRanges currentTime [] []
 
 testPoolConfig :: PoolConfig
 testPoolConfig = PoolConfig

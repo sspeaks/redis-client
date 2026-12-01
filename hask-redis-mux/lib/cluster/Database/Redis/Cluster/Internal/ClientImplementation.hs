@@ -113,6 +113,7 @@ import           Control.Concurrent.MVar                        (MVar, newMVar,
                                                                  tryTakeMVar)
 import           Control.Concurrent.STM                         (TVar,
                                                                  atomically,
+                                                                 modifyTVar',
                                                                  newTVarIO,
                                                                  readTVarIO)
 import           Control.Exception                              (Exception,
@@ -135,7 +136,6 @@ import qualified Data.ByteString                                as BS
 import qualified Data.ByteString.Builder                        as Builder
 import qualified Data.ByteString.Char8                          as BS8
 import           Data.List                                      (foldl')
-import qualified Data.Map.Strict                                as Map
 import           Data.Time.Clock                                (NominalDiffTime,
                                                                  diffUTCTime,
                                                                  getCurrentTime)
@@ -143,11 +143,9 @@ import           Data.Word                                      (Word16)
 import           Database.Redis.Client                          (Client (..),
                                                                  ConnectionStatus (..))
 import           Database.Redis.Cluster                         (ClusterNode (..),
-                                                                 ClusterTopology (..),
+                                                                 ClusterTopology,
                                                                  NodeAddress (..),
-                                                                 NodeRole (..),
                                                                  calculateSlot,
-                                                                 findNodeAddressForSlot,
                                                                  parseClusterSlots)
 import           Database.Redis.Cluster.ConnectionPool          (ConnectionPool,
                                                                  ConnectionPoolException (..),
@@ -159,8 +157,12 @@ import           Database.Redis.Cluster.ConnectionPool          (ConnectionPool,
 import           Database.Redis.Cluster.Internal.CommandGrammar (CommandFrameRouting (..),
                                                                  classifyCommandFrame,
                                                                  renderCommandGrammarError)
-import           Database.Redis.Cluster.Internal.Topology       (commitRefreshedTopology,
-                                                                 patchMovedSlot)
+import           Database.Redis.Cluster.Internal.Topology       (applyMoved,
+                                                                 commitRefresh,
+                                                                 masters,
+                                                                 ownerOf,
+                                                                 refreshCandidates,
+                                                                 topologyUpdateTime)
 import           Database.Redis.Command                         (ClientReplyModeUnsupported (..),
                                                                  ClientReplyValues (ON),
                                                                  ClientState (..),
@@ -739,21 +741,15 @@ refreshTopologyFromCandidates client preferred protectedPatches = do
   where
     doRefresh = do
       baseline <- readTVarIO $ clusterTopology client
-      tryCandidates baseline $ refreshCandidates baseline
+      tryCandidates baseline $ candidatesFor baseline
 
-    refreshCandidates topology =
+    candidatesFor topology =
       take candidateLimit $ uniqueAddresses $
         preferred
-          ++ knownMasters topology
+          ++ refreshCandidates topology
           ++ [clusterSeedNode $ clusterConfig client]
 
     candidateLimit = max 1 $ clusterMaxRetries $ clusterConfig client
-
-    knownMasters topology =
-      [ nodeAddress node
-      | node <- masterNodes topology
-      , not $ null $ nodeSlotsServed node
-      ]
 
     uniqueAddresses = foldl'
       (\addresses address ->
@@ -769,8 +765,10 @@ refreshTopologyFromCandidates client preferred protectedPatches = do
       result <- fetchTopology candidate
       case result of
         Right topology -> do
-          atomically $ commitRefreshedTopology
-            (clusterTopology client) protectedPatches topology
+          -- Read, merge and write in one transaction so a concurrent MOVED
+          -- route cannot be lost between those steps.
+          atomically $ modifyTVar' (clusterTopology client) $
+            commitRefresh protectedPatches topology
           return $ Right ()
         Left err ->
           case candidates of
@@ -907,11 +905,7 @@ askingFrame = encodeCommandBuilder ["ASKING"]
 -- | Masters in the topology, in node-ID order. Every master selection in
 -- the client derives from this list.
 masterNodes :: ClusterTopology -> [ClusterNode]
-masterNodes topology =
-  [ node
-  | node <- Map.elems $ topologyNodes topology
-  , nodeRole node == Master
-  ]
+masterNodes = masters
 
 -- | The node a keyless command runs on: the first master.
 keylessTarget :: ClusterTopology -> Either RedisClientError NodeAddress
@@ -975,7 +969,7 @@ runClusterAttempts delayAction client target attemptOnNode =
             Right () -> do
               topology <- readTVarIO (clusterTopology client)
               return $
-                case findNodeAddressForSlot topology slot of
+                case ownerOf topology slot of
                   Nothing -> Left $ RedisClusterError $
                     RedisTopologyFailure $ "No node found for slot " ++ show slot
                   Just address -> Right address
@@ -1116,7 +1110,8 @@ withRetryAndRefreshPolicyUsing retryPolicy delayAction
             Left err@(RedisClusterError (RedisMoved slot host port))
               | retryPolicy == KeyedRetryPolicy -> do
                   let address = NodeAddress host port
-                  atomically $ patchMovedSlot (clusterTopology client) slot address
+                  atomically $ modifyTVar' (clusterTopology client) $
+                    applyMoved slot address
                   retryImmediately err $ RouteMoved slot address
             Left err@(RedisClusterError (RedisAsk _ host port))
               | retryPolicy == KeyedRetryPolicy ->

@@ -5,9 +5,8 @@ module LibraryE2E.ApiTests (spec) where
 
 import qualified Data.Map.Strict               as Map
 import           Database.Redis.Client         (PlainTextClient)
-import           Database.Redis.Cluster        (ClusterNode (..),
-                                                ClusterTopology (..),
-                                                NodeRole (..))
+import           Database.Redis.Cluster        (ClusterNode (..), NodeRole (..),
+                                                topologyNodes)
 import           Database.Redis.Cluster.Client (ClusterClient,
                                                 ClusterCommandClient,
                                                 closeClusterClient,
