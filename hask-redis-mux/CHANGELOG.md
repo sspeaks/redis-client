@@ -23,10 +23,14 @@
         closed by its owner. The client still does not reconnect; see ADR-0007.
 *   **Commands are derived from one descriptor interpreter**
     *   `RedisCommands` gains `interpretCommandDescriptor`, its only required
-        method. Every command method has a default built from
-        `redisCommandDefinitions`, so a backend implements one method instead
-        of about ninety, and adding a command no longer touches the
-        sequential, standalone and cluster backends.
+        method. Every command method has a default that builds its
+        `CommandDescriptor`, so a backend implements one method instead of
+        about ninety, and adding a command touches only its class method and
+        the generated metadata, not the sequential, standalone and cluster
+        backends.
+    *   The unreleased `RedisCommandDefinitions` record and
+        `redisCommandDefinitions` are removed from `Database.Redis.Command`;
+        each descriptor is defined in its `RedisCommands` method default.
     *   **Breaking for custom backends:** an instance of `RedisCommands` must
         define `interpretCommandDescriptor`.
 

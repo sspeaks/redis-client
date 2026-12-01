@@ -17,8 +17,6 @@ module Database.Redis.Command
   , RedisCommands (..)
   , CommandDescriptor (..)
   , CommandRoute (..)
-  , RedisCommandDefinitions (..)
-  , redisCommandDefinitions
   , ClientReplyValues (..)
   , ClientReplyModeUnsupported (..)
   , ClientReplyUncertainWrite (..)
@@ -149,209 +147,214 @@ class (MonadIO m) => RedisCommands m where
   {-# MINIMAL interpretCommandDescriptor #-}
   -- | Send one shared 'CommandDescriptor' and return its raw reply. This is
   -- the only method a backend has to implement: every command below is
-  -- derived from it and from 'redisCommandDefinitions'.
+  -- derived from it by building its descriptor in the method default.
   interpretCommandDescriptor :: CommandDescriptor -> m RespData
 
   -- | Authenticate the current standalone physical connection. Cluster
   -- clients reject this operation; use construction-time cluster credentials.
   auth :: (FromResp a) => ByteString -> ByteString -> m a
-  auth a1 a2 =
-    interpretCommandDescriptorAs (definedAuth redisCommandDefinitions a1 a2)
+  auth username password =
+    interpretCommandDescriptorAs $
+      if BS8.null username || username == "default"
+        then keylessCommand ["AUTH", password]
+        else keylessCommand ["HELLO", "2", "AUTH", username, password]
   ping :: (FromResp a) => m a
   ping =
-    interpretCommandDescriptorAs (definedPing redisCommandDefinitions)
+    interpretCommandDescriptorAs (keylessCommand ["PING"])
   set :: (FromResp a) => ByteString -> ByteString -> m a
-  set a1 a2 =
-    interpretCommandDescriptorAs (definedSet redisCommandDefinitions a1 a2)
+  set key value =
+    interpretCommandDescriptorAs (keyedCommand key ["SET", key, value])
   get :: (FromResp a) => ByteString -> m a
-  get a1 =
-    interpretCommandDescriptorAs (definedGet redisCommandDefinitions a1)
+  get key =
+    interpretCommandDescriptorAs (keyedCommand key ["GET", key])
   mget :: (FromResp a) => [ByteString] -> m a
-  mget a1 =
-    interpretCommandDescriptorAs (definedMget redisCommandDefinitions a1)
+  mget keys =
+    interpretCommandDescriptorAs (keysCommand keys ("MGET" : keys))
   setnx :: (FromResp a) => ByteString -> ByteString -> m a
-  setnx a1 a2 =
-    interpretCommandDescriptorAs (definedSetnx redisCommandDefinitions a1 a2)
+  setnx key value =
+    interpretCommandDescriptorAs (keyedCommand key ["SETNX", key, value])
   decr :: (FromResp a) => ByteString -> m a
-  decr a1 =
-    interpretCommandDescriptorAs (definedDecr redisCommandDefinitions a1)
+  decr key =
+    interpretCommandDescriptorAs (keyedCommand key ["DECR", key])
   psetex :: (FromResp a) => ByteString -> Int -> ByteString -> m a
-  psetex a1 a2 a3 =
-    interpretCommandDescriptorAs (definedPsetex redisCommandDefinitions a1 a2 a3)
+  psetex key milliseconds value =
+    interpretCommandDescriptorAs (keyedCommand key ["PSETEX", key, showBS milliseconds, value])
   bulkSet :: (FromResp a) => [(ByteString, ByteString)] -> m a
-  bulkSet a1 =
-    interpretCommandDescriptorAs (definedBulkSet redisCommandDefinitions a1)
+  bulkSet pairs =
+    interpretCommandDescriptorAs $
+      let frame = ["MSET"] <> concatMap (\(key, value) -> [key, value]) pairs
+      in keysCommand (fst <$> pairs) frame
   flushAll :: (FromResp a) => m a
   flushAll =
-    interpretCommandDescriptorAs (definedFlushAll redisCommandDefinitions)
+    interpretCommandDescriptorAs (keylessCommand ["FLUSHALL"])
   dbsize :: (FromResp a) => m a
   dbsize =
-    interpretCommandDescriptorAs (definedDbsize redisCommandDefinitions)
+    interpretCommandDescriptorAs (keylessCommand ["DBSIZE"])
   del :: (FromResp a) => [ByteString] -> m a
-  del a1 =
-    interpretCommandDescriptorAs (definedDel redisCommandDefinitions a1)
+  del keys =
+    interpretCommandDescriptorAs (keysCommand keys ("DEL" : keys))
   exists :: (FromResp a) => [ByteString] -> m a
-  exists a1 =
-    interpretCommandDescriptorAs (definedExists redisCommandDefinitions a1)
+  exists keys =
+    interpretCommandDescriptorAs (keysCommand keys ("EXISTS" : keys))
   incr :: (FromResp a) => ByteString -> m a
-  incr a1 =
-    interpretCommandDescriptorAs (definedIncr redisCommandDefinitions a1)
+  incr key =
+    interpretCommandDescriptorAs (keyedCommand key ["INCR", key])
   append :: (FromResp a) => ByteString -> ByteString -> m a
-  append a1 a2 =
-    interpretCommandDescriptorAs (definedAppend redisCommandDefinitions a1 a2)
+  append key value =
+    interpretCommandDescriptorAs (metadataCommand ["APPEND", key, value])
   strlen :: (FromResp a) => ByteString -> m a
-  strlen a1 =
-    interpretCommandDescriptorAs (definedStrlen redisCommandDefinitions a1)
+  strlen key =
+    interpretCommandDescriptorAs (metadataCommand ["STRLEN", key])
   setex :: (FromResp a) => ByteString -> Int -> ByteString -> m a
-  setex a1 a2 a3 =
-    interpretCommandDescriptorAs (definedSetex redisCommandDefinitions a1 a2 a3)
+  setex key seconds value =
+    interpretCommandDescriptorAs (metadataCommand ["SETEX", key, showBS seconds, value])
   incrby :: (FromResp a) => ByteString -> Int -> m a
-  incrby a1 a2 =
-    interpretCommandDescriptorAs (definedIncrby redisCommandDefinitions a1 a2)
+  incrby key amount =
+    interpretCommandDescriptorAs (metadataCommand ["INCRBY", key, showBS amount])
   decrby :: (FromResp a) => ByteString -> Int -> m a
-  decrby a1 a2 =
-    interpretCommandDescriptorAs (definedDecrby redisCommandDefinitions a1 a2)
+  decrby key amount =
+    interpretCommandDescriptorAs (metadataCommand ["DECRBY", key, showBS amount])
   incrbyfloat :: (FromResp a) => ByteString -> Double -> m a
-  incrbyfloat a1 a2 =
-    interpretCommandDescriptorAs (definedIncrbyfloat redisCommandDefinitions a1 a2)
+  incrbyfloat key amount =
+    interpretCommandDescriptorAs (metadataCommand ["INCRBYFLOAT", key, showBS amount])
   getdel :: (FromResp a) => ByteString -> m a
-  getdel a1 =
-    interpretCommandDescriptorAs (definedGetdel redisCommandDefinitions a1)
+  getdel key =
+    interpretCommandDescriptorAs (metadataCommand ["GETDEL", key])
   getex :: (FromResp a) => ByteString -> [ByteString] -> m a
-  getex a1 a2 =
-    interpretCommandDescriptorAs (definedGetex redisCommandDefinitions a1 a2)
+  getex key opts =
+    interpretCommandDescriptorAs (metadataCommand (["GETEX", key] ++ opts))
   hset :: (FromResp a) => ByteString -> ByteString -> ByteString -> m a
-  hset a1 a2 a3 =
-    interpretCommandDescriptorAs (definedHset redisCommandDefinitions a1 a2 a3)
+  hset key field value =
+    interpretCommandDescriptorAs (keyedCommand key ["HSET", key, field, value])
   hget :: (FromResp a) => ByteString -> ByteString -> m a
-  hget a1 a2 =
-    interpretCommandDescriptorAs (definedHget redisCommandDefinitions a1 a2)
+  hget key field =
+    interpretCommandDescriptorAs (keyedCommand key ["HGET", key, field])
   hmget :: (FromResp a) => ByteString -> [ByteString] -> m a
-  hmget a1 a2 =
-    interpretCommandDescriptorAs (definedHmget redisCommandDefinitions a1 a2)
+  hmget key fields =
+    interpretCommandDescriptorAs (keyedCommand key ("HMGET" : key : fields))
   hexists :: (FromResp a) => ByteString -> ByteString -> m a
-  hexists a1 a2 =
-    interpretCommandDescriptorAs (definedHexists redisCommandDefinitions a1 a2)
+  hexists key field =
+    interpretCommandDescriptorAs (keyedCommand key ["HEXISTS", key, field])
   lpush :: (FromResp a) => ByteString -> [ByteString] -> m a
-  lpush a1 a2 =
-    interpretCommandDescriptorAs (definedLpush redisCommandDefinitions a1 a2)
+  lpush key values =
+    interpretCommandDescriptorAs (keyedCommand key ("LPUSH" : key : values))
   lrange :: (FromResp a) => ByteString -> Int -> Int -> m a
-  lrange a1 a2 a3 =
-    interpretCommandDescriptorAs (definedLrange redisCommandDefinitions a1 a2 a3)
+  lrange key start stop =
+    interpretCommandDescriptorAs (keyedCommand key ["LRANGE", key, showBS start, showBS stop])
   expire :: (FromResp a) => ByteString -> Int -> m a
-  expire a1 a2 =
-    interpretCommandDescriptorAs (definedExpire redisCommandDefinitions a1 a2)
+  expire key seconds =
+    interpretCommandDescriptorAs (keyedCommand key ["EXPIRE", key, showBS seconds])
   ttl :: (FromResp a) => ByteString -> m a
-  ttl a1 =
-    interpretCommandDescriptorAs (definedTtl redisCommandDefinitions a1)
+  ttl key =
+    interpretCommandDescriptorAs (keyedCommand key ["TTL", key])
   persist :: (FromResp a) => ByteString -> m a
-  persist a1 =
-    interpretCommandDescriptorAs (definedPersist redisCommandDefinitions a1)
+  persist key =
+    interpretCommandDescriptorAs (metadataCommand ["PERSIST", key])
   keyType :: (FromResp a) => ByteString -> m a
-  keyType a1 =
-    interpretCommandDescriptorAs (definedKeyType redisCommandDefinitions a1)
+  keyType key =
+    interpretCommandDescriptorAs (metadataCommand ["TYPE", key])
   rename :: (FromResp a) => ByteString -> ByteString -> m a
-  rename a1 a2 =
-    interpretCommandDescriptorAs (definedRename redisCommandDefinitions a1 a2)
+  rename key newkey =
+    interpretCommandDescriptorAs (keysCommand [key, newkey] ["RENAME", key, newkey])
   renamenx :: (FromResp a) => ByteString -> ByteString -> m a
-  renamenx a1 a2 =
-    interpretCommandDescriptorAs (definedRenamenx redisCommandDefinitions a1 a2)
+  renamenx key newkey =
+    interpretCommandDescriptorAs (keysCommand [key, newkey] ["RENAMENX", key, newkey])
   unlink :: (FromResp a) => [ByteString] -> m a
-  unlink a1 =
-    interpretCommandDescriptorAs (definedUnlink redisCommandDefinitions a1)
+  unlink keys =
+    interpretCommandDescriptorAs (requiredKeysCommand keys ("UNLINK" : keys))
   pfadd :: (FromResp a) => ByteString -> [ByteString] -> m a
-  pfadd a1 a2 =
-    interpretCommandDescriptorAs (definedPfadd redisCommandDefinitions a1 a2)
+  pfadd key elements =
+    interpretCommandDescriptorAs (metadataCommand ("PFADD" : key : elements))
   pfcount :: (FromResp a) => [ByteString] -> m a
-  pfcount a1 =
-    interpretCommandDescriptorAs (definedPfcount redisCommandDefinitions a1)
+  pfcount keys =
+    interpretCommandDescriptorAs (requiredKeysCommand keys ("PFCOUNT" : keys))
   pfmerge :: (FromResp a) => ByteString -> [ByteString] -> m a
-  pfmerge a1 a2 =
-    interpretCommandDescriptorAs (definedPfmerge redisCommandDefinitions a1 a2)
+  pfmerge destkey sourcekeys =
+    interpretCommandDescriptorAs (keysCommand (destkey : sourcekeys) ("PFMERGE" : destkey : sourcekeys))
   rpush :: (FromResp a) => ByteString -> [ByteString] -> m a
-  rpush a1 a2 =
-    interpretCommandDescriptorAs (definedRpush redisCommandDefinitions a1 a2)
+  rpush key values =
+    interpretCommandDescriptorAs (keyedCommand key ("RPUSH" : key : values))
   lpop :: (FromResp a) => ByteString -> m a
-  lpop a1 =
-    interpretCommandDescriptorAs (definedLpop redisCommandDefinitions a1)
+  lpop key =
+    interpretCommandDescriptorAs (keyedCommand key ["LPOP", key])
   rpop :: (FromResp a) => ByteString -> m a
-  rpop a1 =
-    interpretCommandDescriptorAs (definedRpop redisCommandDefinitions a1)
+  rpop key =
+    interpretCommandDescriptorAs (keyedCommand key ["RPOP", key])
   sadd :: (FromResp a) => ByteString -> [ByteString] -> m a
-  sadd a1 a2 =
-    interpretCommandDescriptorAs (definedSadd redisCommandDefinitions a1 a2)
+  sadd key members =
+    interpretCommandDescriptorAs (keyedCommand key ("SADD" : key : members))
   smembers :: (FromResp a) => ByteString -> m a
-  smembers a1 =
-    interpretCommandDescriptorAs (definedSmembers redisCommandDefinitions a1)
+  smembers key =
+    interpretCommandDescriptorAs (keyedCommand key ["SMEMBERS", key])
   scard :: (FromResp a) => ByteString -> m a
-  scard a1 =
-    interpretCommandDescriptorAs (definedScard redisCommandDefinitions a1)
+  scard key =
+    interpretCommandDescriptorAs (keyedCommand key ["SCARD", key])
   sismember :: (FromResp a) => ByteString -> ByteString -> m a
-  sismember a1 a2 =
-    interpretCommandDescriptorAs (definedSismember redisCommandDefinitions a1 a2)
+  sismember key member =
+    interpretCommandDescriptorAs (keyedCommand key ["SISMEMBER", key, member])
   srem :: (FromResp a) => ByteString -> [ByteString] -> m a
-  srem a1 a2 =
-    interpretCommandDescriptorAs (definedSrem redisCommandDefinitions a1 a2)
+  srem key members =
+    interpretCommandDescriptorAs (metadataCommand ("SREM" : key : members))
   sdiff :: (FromResp a) => [ByteString] -> m a
-  sdiff a1 =
-    interpretCommandDescriptorAs (definedSdiff redisCommandDefinitions a1)
+  sdiff keys =
+    interpretCommandDescriptorAs (requiredKeysCommand keys ("SDIFF" : keys))
   sinter :: (FromResp a) => [ByteString] -> m a
-  sinter a1 =
-    interpretCommandDescriptorAs (definedSinter redisCommandDefinitions a1)
+  sinter keys =
+    interpretCommandDescriptorAs (requiredKeysCommand keys ("SINTER" : keys))
   sunion :: (FromResp a) => [ByteString] -> m a
-  sunion a1 =
-    interpretCommandDescriptorAs (definedSunion redisCommandDefinitions a1)
+  sunion keys =
+    interpretCommandDescriptorAs (requiredKeysCommand keys ("SUNION" : keys))
   spop :: (FromResp a) => ByteString -> m a
-  spop a1 =
-    interpretCommandDescriptorAs (definedSpop redisCommandDefinitions a1)
+  spop key =
+    interpretCommandDescriptorAs (metadataCommand ["SPOP", key])
   srandmember :: (FromResp a) => ByteString -> m a
-  srandmember a1 =
-    interpretCommandDescriptorAs (definedSrandmember redisCommandDefinitions a1)
+  srandmember key =
+    interpretCommandDescriptorAs (metadataCommand ["SRANDMEMBER", key])
   hdel :: (FromResp a) => ByteString -> [ByteString] -> m a
-  hdel a1 a2 =
-    interpretCommandDescriptorAs (definedHdel redisCommandDefinitions a1 a2)
+  hdel key fields =
+    interpretCommandDescriptorAs (keyedCommand key ("HDEL" : key : fields))
   hkeys :: (FromResp a) => ByteString -> m a
-  hkeys a1 =
-    interpretCommandDescriptorAs (definedHkeys redisCommandDefinitions a1)
+  hkeys key =
+    interpretCommandDescriptorAs (keyedCommand key ["HKEYS", key])
   hvals :: (FromResp a) => ByteString -> m a
-  hvals a1 =
-    interpretCommandDescriptorAs (definedHvals redisCommandDefinitions a1)
+  hvals key =
+    interpretCommandDescriptorAs (keyedCommand key ["HVALS", key])
   hgetall :: (FromResp a) => ByteString -> m a
-  hgetall a1 =
-    interpretCommandDescriptorAs (definedHgetall redisCommandDefinitions a1)
+  hgetall key =
+    interpretCommandDescriptorAs (metadataCommand ["HGETALL", key])
   hlen :: (FromResp a) => ByteString -> m a
-  hlen a1 =
-    interpretCommandDescriptorAs (definedHlen redisCommandDefinitions a1)
+  hlen key =
+    interpretCommandDescriptorAs (metadataCommand ["HLEN", key])
   hsetnx :: (FromResp a) => ByteString -> ByteString -> ByteString -> m a
-  hsetnx a1 a2 a3 =
-    interpretCommandDescriptorAs (definedHsetnx redisCommandDefinitions a1 a2 a3)
+  hsetnx key field value =
+    interpretCommandDescriptorAs (metadataCommand ["HSETNX", key, field, value])
   hincrby :: (FromResp a) => ByteString -> ByteString -> Int -> m a
-  hincrby a1 a2 a3 =
-    interpretCommandDescriptorAs (definedHincrby redisCommandDefinitions a1 a2 a3)
+  hincrby key field amount =
+    interpretCommandDescriptorAs (metadataCommand ["HINCRBY", key, field, showBS amount])
   hincrbyfloat :: (FromResp a) => ByteString -> ByteString -> Double -> m a
-  hincrbyfloat a1 a2 a3 =
-    interpretCommandDescriptorAs (definedHincrbyfloat redisCommandDefinitions a1 a2 a3)
+  hincrbyfloat key field amount =
+    interpretCommandDescriptorAs (metadataCommand ["HINCRBYFLOAT", key, field, showBS amount])
   llen :: (FromResp a) => ByteString -> m a
-  llen a1 =
-    interpretCommandDescriptorAs (definedLlen redisCommandDefinitions a1)
+  llen key =
+    interpretCommandDescriptorAs (keyedCommand key ["LLEN", key])
   lindex :: (FromResp a) => ByteString -> Int -> m a
-  lindex a1 a2 =
-    interpretCommandDescriptorAs (definedLindex redisCommandDefinitions a1 a2)
+  lindex key index =
+    interpretCommandDescriptorAs (keyedCommand key ["LINDEX", key, showBS index])
   linsert :: (FromResp a) => ByteString -> ByteString -> ByteString -> ByteString -> m a
-  linsert a1 a2 a3 a4 =
-    interpretCommandDescriptorAs (definedLinsert redisCommandDefinitions a1 a2 a3 a4)
+  linsert key pos pivot element =
+    interpretCommandDescriptorAs (metadataCommand ["LINSERT", key, pos, pivot, element])
   lset :: (FromResp a) => ByteString -> Int -> ByteString -> m a
-  lset a1 a2 a3 =
-    interpretCommandDescriptorAs (definedLset redisCommandDefinitions a1 a2 a3)
+  lset key index element =
+    interpretCommandDescriptorAs (metadataCommand ["LSET", key, showBS index, element])
   ltrim :: (FromResp a) => ByteString -> Int -> Int -> m a
-  ltrim a1 a2 a3 =
-    interpretCommandDescriptorAs (definedLtrim redisCommandDefinitions a1 a2 a3)
+  ltrim key start stop =
+    interpretCommandDescriptorAs (metadataCommand ["LTRIM", key, showBS start, showBS stop])
   lrem :: (FromResp a) => ByteString -> Int -> ByteString -> m a
-  lrem a1 a2 a3 =
-    interpretCommandDescriptorAs (definedLrem redisCommandDefinitions a1 a2 a3)
+  lrem key count element =
+    interpretCommandDescriptorAs (metadataCommand ["LREM", key, showBS count, element])
   clientSetInfo :: (FromResp a) => [ByteString] -> m a
-  clientSetInfo a1 =
-    interpretCommandDescriptorAs (definedClientSetInfo redisCommandDefinitions a1)
+  clientSetInfo args =
+    interpretCommandDescriptorAs (keylessCommand (["CLIENT", "SETINFO"] ++ args))
   -- | Change Redis reply behavior for the current physical connection.
   --
   -- @ON@ returns its server reply. @OFF@ is supported only by a dedicated
@@ -372,72 +375,100 @@ class (MonadIO m) => RedisCommands m where
   -- atomically bind it to the command whose reply Redis suppresses.
   clientReply :: ClientReplyValues -> m (Maybe RespData)
   clientReply ON =
-    Just <$> interpretCommandDescriptor
-      (definedClientReplyOn redisCommandDefinitions)
+    Just <$> interpretCommandDescriptor clientReplyOnCommand
   clientReply mode = liftIO $ throwIO $ ClientReplyModeUnsupported mode
   zadd :: (FromResp a) => ByteString -> [(Int, ByteString)] -> m a
-  zadd a1 a2 =
-    interpretCommandDescriptorAs (definedZadd redisCommandDefinitions a1 a2)
+  zadd key members =
+    interpretCommandDescriptorAs $
+      let payload = concatMap (\(score, member) -> [showBS score, member]) members
+      in keyedCommand key ("ZADD" : key : payload)
   zrange :: (FromResp a) => ByteString -> Int -> Int -> Bool -> m a
-  zrange a1 a2 a3 a4 =
-    interpretCommandDescriptorAs (definedZrange redisCommandDefinitions a1 a2 a3 a4)
+  zrange key start stop withScores =
+    interpretCommandDescriptorAs $
+      let base = ["ZRANGE", key, showBS start, showBS stop]
+      in keyedCommand key (if withScores then base ++ ["WITHSCORES"] else base)
   zrem :: (FromResp a) => ByteString -> [ByteString] -> m a
-  zrem a1 a2 =
-    interpretCommandDescriptorAs (definedZrem redisCommandDefinitions a1 a2)
+  zrem key members =
+    interpretCommandDescriptorAs (metadataCommand ("ZREM" : key : members))
   zcard :: (FromResp a) => ByteString -> m a
-  zcard a1 =
-    interpretCommandDescriptorAs (definedZcard redisCommandDefinitions a1)
+  zcard key =
+    interpretCommandDescriptorAs (metadataCommand ["ZCARD", key])
   zscore :: (FromResp a) => ByteString -> ByteString -> m a
-  zscore a1 a2 =
-    interpretCommandDescriptorAs (definedZscore redisCommandDefinitions a1 a2)
+  zscore key member =
+    interpretCommandDescriptorAs (metadataCommand ["ZSCORE", key, member])
   zrank :: (FromResp a) => ByteString -> ByteString -> m a
-  zrank a1 a2 =
-    interpretCommandDescriptorAs (definedZrank redisCommandDefinitions a1 a2)
+  zrank key member =
+    interpretCommandDescriptorAs (metadataCommand ["ZRANK", key, member])
   zrevrank :: (FromResp a) => ByteString -> ByteString -> m a
-  zrevrank a1 a2 =
-    interpretCommandDescriptorAs (definedZrevrank redisCommandDefinitions a1 a2)
+  zrevrank key member =
+    interpretCommandDescriptorAs (metadataCommand ["ZREVRANK", key, member])
   zcount :: (FromResp a) => ByteString -> ByteString -> ByteString -> m a
-  zcount a1 a2 a3 =
-    interpretCommandDescriptorAs (definedZcount redisCommandDefinitions a1 a2 a3)
+  zcount key minScore maxScore =
+    interpretCommandDescriptorAs (metadataCommand ["ZCOUNT", key, minScore, maxScore])
   zincrby :: (FromResp a) => ByteString -> Double -> ByteString -> m a
-  zincrby a1 a2 a3 =
-    interpretCommandDescriptorAs (definedZincrby redisCommandDefinitions a1 a2 a3)
+  zincrby key increment member =
+    interpretCommandDescriptorAs (metadataCommand ["ZINCRBY", key, showBS increment, member])
   zrangestore :: (FromResp a) => ByteString -> ByteString -> ByteString -> ByteString -> [ByteString] -> m a
-  zrangestore a1 a2 a3 a4 a5 =
-    interpretCommandDescriptorAs (definedZrangestore redisCommandDefinitions a1 a2 a3 a4 a5)
+  zrangestore dest source minVal maxVal options =
+    interpretCommandDescriptorAs (metadataCommand (["ZRANGESTORE", dest, source, minVal, maxVal] ++ options))
   geoadd :: (FromResp a) => ByteString -> [(Double, Double, ByteString)] -> m a
-  geoadd a1 a2 =
-    interpretCommandDescriptorAs (definedGeoadd redisCommandDefinitions a1 a2)
+  geoadd key entries =
+    interpretCommandDescriptorAs $
+      let payload = concatMap (\(lon, lat, member) -> [showBS lon, showBS lat, member]) entries
+      in keyedCommand key ("GEOADD" : key : payload)
   geodist :: (FromResp a) => ByteString -> ByteString -> ByteString -> Maybe GeoUnit -> m a
-  geodist a1 a2 a3 a4 =
-    interpretCommandDescriptorAs (definedGeodist redisCommandDefinitions a1 a2 a3 a4)
+  geodist key member1 member2 unit =
+    interpretCommandDescriptorAs $
+      let unitPart = maybe [] (\u -> [geoUnitKeyword u]) unit
+      in keyedCommand key (["GEODIST", key, member1, member2] ++ unitPart)
   geohash :: (FromResp a) => ByteString -> [ByteString] -> m a
-  geohash a1 a2 =
-    interpretCommandDescriptorAs (definedGeohash redisCommandDefinitions a1 a2)
+  geohash key members =
+    interpretCommandDescriptorAs (keyedCommand key ("GEOHASH" : key : members))
   geopos :: (FromResp a) => ByteString -> [ByteString] -> m a
-  geopos a1 a2 =
-    interpretCommandDescriptorAs (definedGeopos redisCommandDefinitions a1 a2)
+  geopos key members =
+    interpretCommandDescriptorAs (keyedCommand key ("GEOPOS" : key : members))
   georadius :: (FromResp a) => ByteString -> Double -> Double -> Double -> GeoUnit -> [GeoRadiusFlag] -> m a
-  georadius a1 a2 a3 a4 a5 a6 =
-    interpretCommandDescriptorAs (definedGeoradius redisCommandDefinitions a1 a2 a3 a4 a5 a6)
+  georadius key lon lat radius unit flags =
+    interpretCommandDescriptorAs $
+      let base = ["GEORADIUS", key, showBS lon, showBS lat, showBS radius, geoUnitKeyword unit]
+      in metadataCommand (base ++ concatMap geoRadiusFlagToList flags)
   georadiusRo :: (FromResp a) => ByteString -> Double -> Double -> Double -> GeoUnit -> [GeoRadiusFlag] -> m a
-  georadiusRo a1 a2 a3 a4 a5 a6 =
-    interpretCommandDescriptorAs (definedGeoradiusRo redisCommandDefinitions a1 a2 a3 a4 a5 a6)
+  georadiusRo key lon lat radius unit flags =
+    interpretCommandDescriptorAs $
+      let base = ["GEORADIUS_RO", key, showBS lon, showBS lat, showBS radius, geoUnitKeyword unit]
+      in metadataCommand (base ++ concatMap geoRadiusFlagToList flags)
   georadiusByMember :: (FromResp a) => ByteString -> ByteString -> Double -> GeoUnit -> [GeoRadiusFlag] -> m a
-  georadiusByMember a1 a2 a3 a4 a5 =
-    interpretCommandDescriptorAs (definedGeoradiusByMember redisCommandDefinitions a1 a2 a3 a4 a5)
+  georadiusByMember key member radius unit flags =
+    interpretCommandDescriptorAs $
+      let base = ["GEORADIUSBYMEMBER", key, member, showBS radius, geoUnitKeyword unit]
+      in metadataCommand (base ++ concatMap geoRadiusFlagToList flags)
   georadiusByMemberRo :: (FromResp a) => ByteString -> ByteString -> Double -> GeoUnit -> [GeoRadiusFlag] -> m a
-  georadiusByMemberRo a1 a2 a3 a4 a5 =
-    interpretCommandDescriptorAs (definedGeoradiusByMemberRo redisCommandDefinitions a1 a2 a3 a4 a5)
+  georadiusByMemberRo key member radius unit flags =
+    interpretCommandDescriptorAs $
+      let base = ["GEORADIUSBYMEMBER_RO", key, member, showBS radius, geoUnitKeyword unit]
+      in metadataCommand (base ++ concatMap geoRadiusFlagToList flags)
   geosearch :: (FromResp a) => ByteString -> GeoSearchFrom -> GeoSearchBy -> [GeoSearchOption] -> m a
-  geosearch a1 a2 a3 a4 =
-    interpretCommandDescriptorAs (definedGeosearch redisCommandDefinitions a1 a2 a3 a4)
+  geosearch key fromSpec bySpec options =
+    interpretCommandDescriptorAs $
+      metadataCommand
+        ( ["GEOSEARCH", key]
+          ++ geoSearchFromToList fromSpec
+          ++ geoSearchByToList bySpec
+          ++ concatMap geoSearchOptionToList options
+        )
   geosearchstore :: (FromResp a) => ByteString -> ByteString -> GeoSearchFrom -> GeoSearchBy -> [GeoSearchOption] -> Bool -> m a
-  geosearchstore a1 a2 a3 a4 a5 a6 =
-    interpretCommandDescriptorAs (definedGeosearchstore redisCommandDefinitions a1 a2 a3 a4 a5 a6)
+  geosearchstore dest source fromSpec bySpec options storeDist =
+    interpretCommandDescriptorAs $
+      let base = ["GEOSEARCHSTORE", dest, source]
+              ++ geoSearchFromToList fromSpec
+              ++ geoSearchByToList bySpec
+              ++ concatMap geoSearchOptionToList options
+      in keysCommand
+           [dest, source]
+           (if storeDist then base ++ ["STOREDIST"] else base)
   clusterSlots :: (FromResp a) => m a
   clusterSlots =
-    interpretCommandDescriptorAs (definedClusterSlots redisCommandDefinitions)
+    interpretCommandDescriptorAs (keylessCommand ["CLUSTER", "SLOTS"])
 
 -- | Run a command descriptor through the backend and convert its reply.
 interpretCommandDescriptorAs
@@ -462,100 +493,6 @@ data CommandDescriptor = CommandDescriptor
   }
   deriving (Eq, Show)
 
--- | Centralized definitions for every public Redis command.
-data RedisCommandDefinitions command = RedisCommandDefinitions
-  { definedAuth                :: ByteString -> ByteString -> command
-  , definedPing                :: command
-  , definedSet                 :: ByteString -> ByteString -> command
-  , definedGet                 :: ByteString -> command
-  , definedMget                :: [ByteString] -> command
-  , definedSetnx               :: ByteString -> ByteString -> command
-  , definedDecr                :: ByteString -> command
-  , definedAppend              :: ByteString -> ByteString -> command
-  , definedStrlen              :: ByteString -> command
-  , definedSetex               :: ByteString -> Int -> ByteString -> command
-  , definedIncrby              :: ByteString -> Int -> command
-  , definedDecrby              :: ByteString -> Int -> command
-  , definedIncrbyfloat         :: ByteString -> Double -> command
-  , definedGetdel              :: ByteString -> command
-  , definedGetex               :: ByteString -> [ByteString] -> command
-  , definedPsetex              :: ByteString -> Int -> ByteString -> command
-  , definedBulkSet             :: [(ByteString, ByteString)] -> command
-  , definedFlushAll            :: command
-  , definedDbsize              :: command
-  , definedDel                 :: [ByteString] -> command
-  , definedExists              :: [ByteString] -> command
-  , definedIncr                :: ByteString -> command
-  , definedHset                :: ByteString -> ByteString -> ByteString -> command
-  , definedHget                :: ByteString -> ByteString -> command
-  , definedHmget               :: ByteString -> [ByteString] -> command
-  , definedHexists             :: ByteString -> ByteString -> command
-  , definedLpush               :: ByteString -> [ByteString] -> command
-  , definedLrange              :: ByteString -> Int -> Int -> command
-  , definedExpire              :: ByteString -> Int -> command
-  , definedTtl                 :: ByteString -> command
-  , definedPersist             :: ByteString -> command
-  , definedKeyType             :: ByteString -> command
-  , definedRename              :: ByteString -> ByteString -> command
-  , definedRenamenx            :: ByteString -> ByteString -> command
-  , definedUnlink              :: [ByteString] -> command
-  , definedPfadd               :: ByteString -> [ByteString] -> command
-  , definedPfcount             :: [ByteString] -> command
-  , definedPfmerge             :: ByteString -> [ByteString] -> command
-  , definedRpush               :: ByteString -> [ByteString] -> command
-  , definedLpop                :: ByteString -> command
-  , definedRpop                :: ByteString -> command
-  , definedSadd                :: ByteString -> [ByteString] -> command
-  , definedSmembers            :: ByteString -> command
-  , definedScard               :: ByteString -> command
-  , definedSismember           :: ByteString -> ByteString -> command
-  , definedSrem                :: ByteString -> [ByteString] -> command
-  , definedSdiff               :: [ByteString] -> command
-  , definedSinter              :: [ByteString] -> command
-  , definedSunion              :: [ByteString] -> command
-  , definedSpop                :: ByteString -> command
-  , definedSrandmember         :: ByteString -> command
-  , definedHdel                :: ByteString -> [ByteString] -> command
-  , definedHkeys               :: ByteString -> command
-  , definedHvals               :: ByteString -> command
-  , definedHgetall             :: ByteString -> command
-  , definedHlen                :: ByteString -> command
-  , definedHsetnx              :: ByteString -> ByteString -> ByteString -> command
-  , definedHincrby             :: ByteString -> ByteString -> Int -> command
-  , definedHincrbyfloat        :: ByteString -> ByteString -> Double -> command
-  , definedLlen                :: ByteString -> command
-  , definedLindex              :: ByteString -> Int -> command
-  , definedLinsert             :: ByteString -> ByteString -> ByteString -> ByteString -> command
-  , definedLset                :: ByteString -> Int -> ByteString -> command
-  , definedLtrim               :: ByteString -> Int -> Int -> command
-  , definedLrem                :: ByteString -> Int -> ByteString -> command
-  , definedClientSetInfo       :: [ByteString] -> command
-  , definedClientReplyOn       :: command
-  , definedClientReplyOff      :: command
-  , definedClientReplySkip     :: command
-  , definedZadd                :: ByteString -> [(Int, ByteString)] -> command
-  , definedZrange              :: ByteString -> Int -> Int -> Bool -> command
-  , definedZrem                :: ByteString -> [ByteString] -> command
-  , definedZcard               :: ByteString -> command
-  , definedZscore              :: ByteString -> ByteString -> command
-  , definedZrank               :: ByteString -> ByteString -> command
-  , definedZrevrank            :: ByteString -> ByteString -> command
-  , definedZcount              :: ByteString -> ByteString -> ByteString -> command
-  , definedZincrby             :: ByteString -> Double -> ByteString -> command
-  , definedZrangestore         :: ByteString -> ByteString -> ByteString -> ByteString -> [ByteString] -> command
-  , definedGeoadd              :: ByteString -> [(Double, Double, ByteString)] -> command
-  , definedGeodist             :: ByteString -> ByteString -> ByteString -> Maybe GeoUnit -> command
-  , definedGeohash             :: ByteString -> [ByteString] -> command
-  , definedGeopos              :: ByteString -> [ByteString] -> command
-  , definedGeoradius           :: ByteString -> Double -> Double -> Double -> GeoUnit -> [GeoRadiusFlag] -> command
-  , definedGeoradiusRo         :: ByteString -> Double -> Double -> Double -> GeoUnit -> [GeoRadiusFlag] -> command
-  , definedGeoradiusByMember   :: ByteString -> ByteString -> Double -> GeoUnit -> [GeoRadiusFlag] -> command
-  , definedGeoradiusByMemberRo :: ByteString -> ByteString -> Double -> GeoUnit -> [GeoRadiusFlag] -> command
-  , definedGeosearch           :: ByteString -> GeoSearchFrom -> GeoSearchBy -> [GeoSearchOption] -> command
-  , definedGeosearchstore      :: ByteString -> ByteString -> GeoSearchFrom -> GeoSearchBy -> [GeoSearchOption] -> Bool -> command
-  , definedClusterSlots        :: command
-  }
-
 keylessCommand :: [ByteString] -> CommandDescriptor
 keylessCommand frame =
   CommandDescriptor frame CommandKeyless
@@ -578,137 +515,12 @@ metadataCommand :: [ByteString] -> CommandDescriptor
 metadataCommand frame =
   CommandDescriptor frame CommandByMetadata
 
-redisCommandDefinitions :: RedisCommandDefinitions CommandDescriptor
-redisCommandDefinitions =
-  RedisCommandDefinitions
-    { definedAuth = \username password ->
-        if BS8.null username || username == "default"
-          then keylessCommand ["AUTH", password]
-          else keylessCommand ["HELLO", "2", "AUTH", username, password]
-    , definedPing = keylessCommand ["PING"]
-    , definedSet = \key value -> keyedCommand key ["SET", key, value]
-    , definedGet = \key -> keyedCommand key ["GET", key]
-    , definedMget = \keys -> keysCommand keys ("MGET" : keys)
-    , definedSetnx = \key value -> keyedCommand key ["SETNX", key, value]
-    , definedDecr = \key -> keyedCommand key ["DECR", key]
-    , definedAppend = \key value -> metadataCommand ["APPEND", key, value]
-    , definedStrlen = \key -> metadataCommand ["STRLEN", key]
-    , definedSetex = \key seconds value -> metadataCommand ["SETEX", key, showBS seconds, value]
-    , definedIncrby = \key amount -> metadataCommand ["INCRBY", key, showBS amount]
-    , definedDecrby = \key amount -> metadataCommand ["DECRBY", key, showBS amount]
-    , definedIncrbyfloat = \key amount -> metadataCommand ["INCRBYFLOAT", key, showBS amount]
-    , definedGetdel = \key -> metadataCommand ["GETDEL", key]
-    , definedGetex = \key opts -> metadataCommand (["GETEX", key] ++ opts)
-    , definedPsetex = \key milliseconds value -> keyedCommand key ["PSETEX", key, showBS milliseconds, value]
-    , definedBulkSet = \pairs ->
-        let frame = ["MSET"] <> concatMap (\(key, value) -> [key, value]) pairs
-        in keysCommand (fst <$> pairs) frame
-    , definedFlushAll = keylessCommand ["FLUSHALL"]
-    , definedDbsize = keylessCommand ["DBSIZE"]
-    , definedDel = \keys -> keysCommand keys ("DEL" : keys)
-    , definedExists = \keys -> keysCommand keys ("EXISTS" : keys)
-    , definedIncr = \key -> keyedCommand key ["INCR", key]
-    , definedHset = \key field value -> keyedCommand key ["HSET", key, field, value]
-    , definedHget = \key field -> keyedCommand key ["HGET", key, field]
-    , definedHmget = \key fields -> keyedCommand key ("HMGET" : key : fields)
-    , definedHexists = \key field -> keyedCommand key ["HEXISTS", key, field]
-    , definedLpush = \key values -> keyedCommand key ("LPUSH" : key : values)
-    , definedLrange = \key start stop -> keyedCommand key ["LRANGE", key, showBS start, showBS stop]
-    , definedExpire = \key seconds -> keyedCommand key ["EXPIRE", key, showBS seconds]
-    , definedTtl = \key -> keyedCommand key ["TTL", key]
-    , definedPersist = \key -> metadataCommand ["PERSIST", key]
-    , definedKeyType = \key -> metadataCommand ["TYPE", key]
-    , definedRename = \key newkey -> keysCommand [key, newkey] ["RENAME", key, newkey]
-    , definedRenamenx = \key newkey -> keysCommand [key, newkey] ["RENAMENX", key, newkey]
-    , definedUnlink = \keys -> requiredKeysCommand keys ("UNLINK" : keys)
-    , definedPfadd = \key elements -> metadataCommand ("PFADD" : key : elements)
-    , definedPfcount = \keys -> requiredKeysCommand keys ("PFCOUNT" : keys)
-    , definedPfmerge = \destkey sourcekeys -> keysCommand (destkey : sourcekeys) ("PFMERGE" : destkey : sourcekeys)
-    , definedRpush = \key values -> keyedCommand key ("RPUSH" : key : values)
-    , definedLpop = \key -> keyedCommand key ["LPOP", key]
-    , definedRpop = \key -> keyedCommand key ["RPOP", key]
-    , definedSadd = \key members -> keyedCommand key ("SADD" : key : members)
-    , definedSmembers = \key -> keyedCommand key ["SMEMBERS", key]
-    , definedScard = \key -> keyedCommand key ["SCARD", key]
-    , definedSismember = \key member -> keyedCommand key ["SISMEMBER", key, member]
-    , definedSrem = \key members -> metadataCommand ("SREM" : key : members)
-    , definedSdiff = \keys -> requiredKeysCommand keys ("SDIFF" : keys)
-    , definedSinter = \keys -> requiredKeysCommand keys ("SINTER" : keys)
-    , definedSunion = \keys -> requiredKeysCommand keys ("SUNION" : keys)
-    , definedSpop = \key -> metadataCommand ["SPOP", key]
-    , definedSrandmember = \key -> metadataCommand ["SRANDMEMBER", key]
-    , definedHdel = \key fields -> keyedCommand key ("HDEL" : key : fields)
-    , definedHkeys = \key -> keyedCommand key ["HKEYS", key]
-    , definedHvals = \key -> keyedCommand key ["HVALS", key]
-    , definedHgetall = \key -> metadataCommand ["HGETALL", key]
-    , definedHlen = \key -> metadataCommand ["HLEN", key]
-    , definedHsetnx = \key field value -> metadataCommand ["HSETNX", key, field, value]
-    , definedHincrby = \key field amount -> metadataCommand ["HINCRBY", key, field, showBS amount]
-    , definedHincrbyfloat = \key field amount -> metadataCommand ["HINCRBYFLOAT", key, field, showBS amount]
-    , definedLlen = \key -> keyedCommand key ["LLEN", key]
-    , definedLindex = \key index -> keyedCommand key ["LINDEX", key, showBS index]
-    , definedLinsert = \key pos pivot element -> metadataCommand ["LINSERT", key, pos, pivot, element]
-    , definedLset = \key index element -> metadataCommand ["LSET", key, showBS index, element]
-    , definedLtrim = \key start stop -> metadataCommand ["LTRIM", key, showBS start, showBS stop]
-    , definedLrem = \key count element -> metadataCommand ["LREM", key, showBS count, element]
-    , definedClientSetInfo = \args -> keylessCommand (["CLIENT", "SETINFO"] ++ args)
-    , definedClientReplyOn = keylessCommand ["CLIENT", "REPLY", "ON"]
-    , definedClientReplyOff = keylessCommand ["CLIENT", "REPLY", "OFF"]
-    , definedClientReplySkip = keylessCommand ["CLIENT", "REPLY", "SKIP"]
-    , definedZadd = \key members ->
-        let payload = concatMap (\(score, member) -> [showBS score, member]) members
-        in keyedCommand key ("ZADD" : key : payload)
-    , definedZrange = \key start stop withScores ->
-        let base = ["ZRANGE", key, showBS start, showBS stop]
-        in keyedCommand key (if withScores then base ++ ["WITHSCORES"] else base)
-    , definedZrem = \key members -> metadataCommand ("ZREM" : key : members)
-    , definedZcard = \key -> metadataCommand ["ZCARD", key]
-    , definedZscore = \key member -> metadataCommand ["ZSCORE", key, member]
-    , definedZrank = \key member -> metadataCommand ["ZRANK", key, member]
-    , definedZrevrank = \key member -> metadataCommand ["ZREVRANK", key, member]
-    , definedZcount = \key minScore maxScore -> metadataCommand ["ZCOUNT", key, minScore, maxScore]
-    , definedZincrby = \key increment member -> metadataCommand ["ZINCRBY", key, showBS increment, member]
-    , definedZrangestore = \dest source minVal maxVal options ->
-        metadataCommand (["ZRANGESTORE", dest, source, minVal, maxVal] ++ options)
-    , definedGeoadd = \key entries ->
-        let payload = concatMap (\(lon, lat, member) -> [showBS lon, showBS lat, member]) entries
-        in keyedCommand key ("GEOADD" : key : payload)
-    , definedGeodist = \key member1 member2 unit ->
-        let unitPart = maybe [] (\u -> [geoUnitKeyword u]) unit
-        in keyedCommand key (["GEODIST", key, member1, member2] ++ unitPart)
-    , definedGeohash = \key members -> keyedCommand key ("GEOHASH" : key : members)
-    , definedGeopos = \key members -> keyedCommand key ("GEOPOS" : key : members)
-    , definedGeoradius = \key lon lat radius unit flags ->
-        let base = ["GEORADIUS", key, showBS lon, showBS lat, showBS radius, geoUnitKeyword unit]
-        in metadataCommand (base ++ concatMap geoRadiusFlagToList flags)
-    , definedGeoradiusRo = \key lon lat radius unit flags ->
-        let base = ["GEORADIUS_RO", key, showBS lon, showBS lat, showBS radius, geoUnitKeyword unit]
-        in metadataCommand (base ++ concatMap geoRadiusFlagToList flags)
-    , definedGeoradiusByMember = \key member radius unit flags ->
-        let base = ["GEORADIUSBYMEMBER", key, member, showBS radius, geoUnitKeyword unit]
-        in metadataCommand (base ++ concatMap geoRadiusFlagToList flags)
-    , definedGeoradiusByMemberRo = \key member radius unit flags ->
-        let base = ["GEORADIUSBYMEMBER_RO", key, member, showBS radius, geoUnitKeyword unit]
-        in metadataCommand (base ++ concatMap geoRadiusFlagToList flags)
-    , definedGeosearch = \key fromSpec bySpec options ->
-        metadataCommand
-          ( [ "GEOSEARCH"
-            , key
-            ]
-            ++ geoSearchFromToList fromSpec
-            ++ geoSearchByToList bySpec
-            ++ concatMap geoSearchOptionToList options
-          )
-    , definedGeosearchstore = \dest source fromSpec bySpec options storeDist ->
-        let base = ["GEOSEARCHSTORE", dest, source]
-                ++ geoSearchFromToList fromSpec
-                ++ geoSearchByToList bySpec
-                ++ concatMap geoSearchOptionToList options
-        in keysCommand
-             [dest, source]
-             (if storeDist then base ++ ["STOREDIST"] else base)
-    , definedClusterSlots = keylessCommand ["CLUSTER", "SLOTS"]
-    }
+-- | @CLIENT REPLY@ descriptors. They have no command method of their own:
+-- 'clientReply' and 'sendClientReplySkipAndCommand' send them.
+clientReplyOnCommand, clientReplyOffCommand, clientReplySkipCommand :: CommandDescriptor
+clientReplyOnCommand = keylessCommand ["CLIENT", "REPLY", "ON"]
+clientReplyOffCommand = keylessCommand ["CLIENT", "REPLY", "OFF"]
+clientReplySkipCommand = keylessCommand ["CLIENT", "REPLY", "SKIP"]
 
 -- | Authenticate with the legacy/default Redis user while retaining RESP2.
 authenticatePassword
@@ -830,7 +642,8 @@ sendClientReplySkipAndCommand
 sendClientReplySkipAndCommand args = do
   ClientState !client _ <- State.get
   let builder =
-        encode (wrapInRay ["CLIENT", "REPLY", "SKIP"]) <> encode (wrapInRay args)
+        encode (wrapInRay (commandDescriptorFrame clientReplySkipCommand))
+          <> encode (wrapInRay args)
   liftIO $ sendSkipAndCommand client (Builder.toLazyByteString builder)
 
 -- | Transfer a reply-suppression pair while owning the connection on every
@@ -1041,10 +854,10 @@ instance (Client client) => RedisCommands (RedisCommandClient client) where
   clientReply val = do
     case val of
       ON ->
-        Just <$> executeCommandDescriptor (definedClientReplyOn redisCommandDefinitions)
+        Just <$> executeCommandDescriptor clientReplyOnCommand
       OFF -> do
         sendCommandWithoutReply
-          (commandDescriptorFrame $ definedClientReplyOff redisCommandDefinitions)
+          (commandDescriptorFrame clientReplyOffCommand)
         return Nothing
       SKIP -> liftIO $ throwIO (ClientReplyModeUnsupported SKIP)
 
