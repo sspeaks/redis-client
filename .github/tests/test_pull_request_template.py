@@ -15,7 +15,6 @@ REQUIRED_ROWS = (
     "Reconnect behavior",
     "Redirect behavior",
     "Live-fixture needs",
-    "Required specialist reviewers",
     "Intentionally untested paths",
     "Nix-first build",
     "Targeted tests",
@@ -55,6 +54,12 @@ class PullRequestTemplateTest(unittest.TestCase):
         for prompt in REQUIRED_ROWS:
             with self.subTest(prompt=prompt):
                 self.assertRegex(self.rows[prompt], re.compile(r"\bN/A\b"))
+
+    def test_does_not_name_reviewers_from_the_retired_factory_setup(self):
+        self.assertNotIn("specialist reviewer", self.template.lower())
+        for agent in ("Fact Checker", "Rai"):
+            with self.subTest(agent=agent):
+                self.assertNotRegex(self.template, rf"\b{agent}\b")
 
 
 if __name__ == "__main__":
