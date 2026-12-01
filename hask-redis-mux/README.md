@@ -49,19 +49,23 @@ remain available from their named modules. The legacy top-level package
 library retains its internal multiplexing re-exports for source compatibility,
 but they are intentionally not part of the `Database.Redis` facade.
 
-### Multiplexer backpressure and response-slot retention
+### Multiplexer backpressure and response-mailbox retention
 
-Multiplexed clients retain at most **256 idle response slots** per client pool.
-Slots are striped by capability and return to the stripe where they were
-acquired, preserving local reuse even when cancellation cleanup runs on another
-thread. Slots allocated during a traffic burst above that cap are released to
-the runtime after their response or failure is observed; they are never reused
-before completion.
+Each command submitted to a multiplexer gets a *response mailbox*, where the
+reader thread delivers that command's response. (A response mailbox has
+nothing to do with a cluster hash slot.) Each multiplexer owns its own
+mailbox pool and retains at most **256 idle response mailboxes**, set by
+`multiplexerMailboxRetention` in `MultiplexerConfig`; callers never create or
+pass a pool. Mailboxes are striped by capability and return to the stripe
+where they were acquired, preserving local reuse even when cancellation
+cleanup runs on another thread. Mailboxes allocated during a traffic burst
+above that cap are released to the runtime after their response or failure
+is observed; they are never reused before completion.
 
-The slot-pool cap bounds post-burst retention, while the separate admission cap
-below bounds total outstanding commands. The pool cap was selected as 16 slots
-across each of the 16 capability stripes: sufficient for the normal
-low-concurrency path while avoiding a permanently retained slot for every
+The retention cap bounds post-burst retention, while the separate admission
+cap below bounds total outstanding commands. The cap was selected as 16
+mailboxes across each of the 16 capability stripes: sufficient for the normal
+low-concurrency path while avoiding a permanently retained mailbox for every
 transient request in large bursts.
 
 Each multiplexer also applies bounded backpressure before queue admission:
@@ -77,13 +81,13 @@ Each multiplexer also applies bounded backpressure before queue admission:
 
 `SlotPoolBurstBench` exercises 64, 1,024, and 4,096 outstanding commands plus
 a 1,024-command cancellation burst with RTS statistics enabled. On the
-reference local run, the 4,096-command burst retained 256 slots, allocated
+reference local run, the 4,096-command burst retained 256 mailboxes, allocated
 17,814,464 bytes, reached 8,388,608 bytes peak residency, settled at 590,792
 bytes live after GC, and
 completed at 857k operations/second with 0.24 microseconds p99 wait latency.
-The cancellation burst retained the same 256 slots, allocated 3,339,312 bytes,
+The cancellation burst retained the same 256 mailboxes, allocated 3,339,312 bytes,
 and settled at 0.21 MiB
-after GC. These synthetic transport measurements isolate slot lifecycle costs;
+after GC. These synthetic transport measurements isolate mailbox lifecycle costs;
 they are not Redis network throughput claims.
 
 `MultiplexerBackpressureBench` drives 8,192 concurrent 4 KiB `SET` commands

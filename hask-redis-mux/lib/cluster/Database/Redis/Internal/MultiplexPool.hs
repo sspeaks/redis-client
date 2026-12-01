@@ -22,7 +22,8 @@ module Database.Redis.Internal.MultiplexPool
   , submitToNode
   , submitToNodeWithAsking
   , submitToNodeAsync
-  , waitSlotResult
+  , ResponseMailbox
+  , awaitResponse
   , getMultiplexPoolMuxStats
   , closeMultiplexPool
   ) where
@@ -48,16 +49,15 @@ import           Database.Redis.Cluster              (NodeAddress (..))
 import           Database.Redis.Connector            (Connector)
 import           Database.Redis.Internal.Multiplexer (Multiplexer,
                                                       MultiplexerStats,
-                                                      ResponseSlot, SlotPool,
+                                                      ResponseMailbox,
+                                                      awaitResponse,
                                                       createMultiplexerFromConnectorWithHandoffHook,
-                                                      createSlotPool,
                                                       destroyMultiplexer,
                                                       isMultiplexerAlive,
                                                       readMultiplexerStats,
+                                                      submitCommand,
                                                       submitCommandAsync,
-                                                      submitCommandPairPooled,
-                                                      submitCommandPooled,
-                                                      waitSlot)
+                                                      submitCommandBatch)
 import           Database.Redis.RedisError           (RedisClientError (..),
                                                       RedisFailure (..),
                                                       RedisLifecycleFailure (..),
@@ -87,14 +87,12 @@ data NodeMuxes = NodeMuxes
 -- | A pool of multiplexers, N per node address (round-robin selected).
 -- Uses IORef for fast lock-free reads on the hot path,
 -- with MVar protecting creation/replacement (exclusive writes).
--- Includes a per-pool SlotPool for ResponseSlot reuse.
 data MultiplexPool client = MultiplexPool
   { poolNodesRef    :: !(IORef (Map NodeAddress NodeMuxes))  -- fast reads
   , poolNodesLock   :: !(MVar ())                            -- protects writes
   , poolClosed      :: !(IORef Bool)                         -- terminal state
   , poolConnector   :: !(Connector client)
   , poolHandoffHook :: !(client 'Connected -> IO ())
-  , poolSlotPool    :: !SlotPool                             -- reusable ResponseSlots
   , poolMuxCount    :: !Int                                  -- multiplexers per node
   }
 
@@ -122,9 +120,8 @@ createMultiplexPoolWithHandoffHook connector handoffHook muxCnt = do
   nodesRef <- newIORef Map.empty
   nodesLock <- newMVar ()
   closed <- newIORef False
-  slotPool <- createSlotPool 256
   return $
-    MultiplexPool nodesRef nodesLock closed connector handoffHook slotPool
+    MultiplexPool nodesRef nodesLock closed connector handoffHook
       (max 1 muxCnt)
 
 -- | Submit a pre-encoded RESP command (as a Builder) to the multiplexer for a given node.
@@ -138,9 +135,9 @@ submitToNode
   -> IO RespData
 submitToNode pool addr cmdBuilder = do
   mux <- getMultiplexer pool addr
-  submitCommandPooled (poolSlotPool pool) mux cmdBuilder
+  submitCommand mux cmdBuilder
     `catch` retryAfterDeadMultiplexer pool addr mux
-      (\newMux -> submitCommandPooled (poolSlotPool pool) newMux cmdBuilder)
+      (\newMux -> submitCommand newMux cmdBuilder)
 {-# INLINE submitToNode #-}
 
 -- | Submit an ASKING command followed by a real command atomically to a node.
@@ -156,30 +153,29 @@ submitToNodeWithAsking
   -> IO RespData
 submitToNodeWithAsking pool addr askingBuilder cmdBuilder = do
   mux <- getMultiplexer pool addr
-  submitCommandPairPooled (poolSlotPool pool) mux askingBuilder cmdBuilder
-    `catch` retryAfterDeadMultiplexer pool addr mux
-      (\newMux ->
-        submitCommandPairPooled
-          (poolSlotPool pool) newMux askingBuilder cmdBuilder)
+  submitAsking mux
+    `catch` retryAfterDeadMultiplexer pool addr mux submitAsking
+  where
+    -- The ASKING response is discarded; only the command's response returns.
+    submitAsking target = do
+      responses <- submitCommandBatch target [askingBuilder, cmdBuilder]
+      case responses of
+        [_, resp] -> return resp
+        _         -> fail "submitToNodeWithAsking: expected two responses"
 {-# INLINE submitToNodeWithAsking #-}
 
--- | Async version of submitToNode: enqueue the command and return a ResponseSlot.
--- Caller must later call 'waitSlotResult' to get the response.
+-- | Async version of submitToNode: enqueue the command and return its
+-- 'ResponseMailbox'. Caller must later call 'awaitResponse' on it.
 submitToNodeAsync
   :: (Client client)
   => MultiplexPool client
   -> NodeAddress
   -> Builder.Builder
-  -> IO ResponseSlot
+  -> IO ResponseMailbox
 submitToNodeAsync pool addr cmdBuilder = do
   mux <- getMultiplexer pool addr
-  submitCommandAsync (poolSlotPool pool) mux cmdBuilder
+  submitCommandAsync mux cmdBuilder
 {-# INLINE submitToNodeAsync #-}
-
--- | Wait for an async submission's result and release the slot.
-waitSlotResult :: MultiplexPool client -> ResponseSlot -> IO RespData
-waitSlotResult pool slot = waitSlot (poolSlotPool pool) slot
-{-# INLINE waitSlotResult #-}
 
 getMultiplexPoolMuxStats :: MultiplexPool client -> IO [MultiplexerStats]
 getMultiplexPoolMuxStats pool = do

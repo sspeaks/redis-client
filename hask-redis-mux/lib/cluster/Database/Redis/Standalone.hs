@@ -60,11 +60,9 @@ import           Database.Redis.Connector            (Connector,
                                                       clusterPlaintextConnector)
 import           Database.Redis.Internal.Multiplexer (Multiplexer,
                                                       MultiplexerException (..),
-                                                      SlotPool,
                                                       createMultiplexerFromConnector,
-                                                      createSlotPool,
                                                       destroyMultiplexer,
-                                                      submitCommandPooled)
+                                                      submitCommand)
 import           Database.Redis.RedisError           (RedisClientError (..),
                                                       RedisLifecycleFailure (..),
                                                       tryRedisClient)
@@ -99,10 +97,9 @@ defaultStandaloneConfig = StandaloneConfig
   , standaloneMultiplexerCount = 1
   }
 
--- | A standalone Redis client backed by a multiplexer and slot pool.
+-- | A standalone Redis client backed by a multiplexer.
 data StandaloneClient = StandaloneClient
   { standaloneMux    :: !Multiplexer
-  , standalonePool   :: !SlotPool
   , standaloneClosed :: !(IORef Bool)
     -- ^ Set once 'closeStandaloneClient' runs. It tells a user close apart
     -- from a transport failure, which also leaves the multiplexer dead.
@@ -133,10 +130,9 @@ createStandaloneClientFromConfig config = do
 
 newStandaloneClient :: Multiplexer -> IO StandaloneClient
 newStandaloneClient mux = do
-  pool <- createSlotPool 256
-    `onException` closeStandaloneMux mux
   closed <- newIORef False
-  return $ StandaloneClient mux pool closed
+    `onException` closeStandaloneMux mux
+  return $ StandaloneClient mux closed
 
 -- | Close the standalone client, destroying the underlying multiplexer.
 -- The owned plaintext or TLS transport is closed exactly once. Closure is
@@ -280,7 +276,7 @@ submitMuxDescriptor :: CommandDescriptor -> StandaloneCommandClient RespData
 submitMuxDescriptor descriptor = do
   client <- StandaloneCommandClient ask
   let cmdBuilder = encodeCommandBuilder (commandDescriptorFrame descriptor)
-  liftIO $ submitCommandPooled (standalonePool client) (standaloneMux client) cmdBuilder
+  liftIO $ submitCommand (standaloneMux client) cmdBuilder
 
 instance RedisCommands StandaloneCommandClient where
   interpretCommandDescriptor = submitMuxDescriptor

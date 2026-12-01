@@ -74,9 +74,11 @@ runBench mode = do
       burstDelayUs = 2000
       config =
         case mode of
-          Baseline -> MultiplexerConfig totalCommands totalCommands
+          Baseline -> defaultMultiplexerConfig
+            { multiplexerAdmissionLimit = totalCommands
+            , multiplexerWriterBatchLimit = totalCommands
+            }
           Bounded  -> defaultMultiplexerConfig
-  pool <- createSlotPool 256
   batchSizes <- newIORef []
   sendCount <- newIORef 0
   maxBatch <- newIORef 0
@@ -92,7 +94,7 @@ runBench mode = do
       threadDelay burstDelayUs
   let runProducer index = do
         startedAt <- getMonotonicTimeNSec
-        _ <- submitCommandPooled pool mux (setCommand payloadBytes index)
+        _ <- submitCommand mux (setCommand payloadBytes index)
         finishedAt <- getMonotonicTimeNSec
         return (finishedAt - startedAt)
   latencies <- mapConcurrently runProducer [1 .. totalCommands]

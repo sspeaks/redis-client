@@ -61,11 +61,11 @@ import           Database.Redis.Command                (ClientState (ClientState
                                                         parseWith)
 import           Database.Redis.Connector              (Connector)
 import           Database.Redis.Internal.MultiplexPool (MultiplexPool,
+                                                        awaitResponse,
                                                         closeMultiplexPool,
                                                         createMultiplexPool,
                                                         submitToNode,
-                                                        submitToNodeAsync,
-                                                        waitSlotResult)
+                                                        submitToNodeAsync)
 import           Database.Redis.Resp                   (Encodable (encode),
                                                         RespData (RespArray, RespBulkString))
 import           Filler                                (fillCacheWithData,
@@ -670,7 +670,7 @@ benchWorker muxPool clusterClient op tid kSize vSize duration opsCounter = mask 
       now <- getCurrentTime
       let elapsed = realToFrac (diffUTCTime now startTime) :: Double
       when (elapsed < fromIntegral duration) $ do
-        withSubmittedSlots (waitSlotResult muxPool) $ \submitted waitSubmitted -> do
+        withSubmittedSlots awaitResponse $ \submitted waitSubmitted -> do
           slots <- fireBatch topology counter batchSz [] submitted
           let completedCount = length slots
           mapM_ waitSubmitted slots
