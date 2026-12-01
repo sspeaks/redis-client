@@ -1,23 +1,35 @@
-{-# LANGUAGE DeriveDataTypeable #-}
+{-# LANGUAGE DeriveDataTypeable        #-}
+{-# LANGUAGE ExistentialQuantification #-}
 
 -- | Unified public errors returned by Redis command runners.
 --
 -- Synchronous exceptions caught at a public runner boundary are retained as
 -- 'SomeException' causes. Asynchronous exceptions are never converted to
 -- 'Left'; 'tryRedisClient' rethrows them so cancellation remains effective.
+--
+-- Every runner classifies failures with the one function
+-- 'classifyRedisFailure'. Library exceptions that have a public meaning
+-- (a dead multiplexer, a closed pool, an uncertain write, ...) declare it
+-- once with a 'RedisFailure' instance, so the same exception becomes the same
+-- 'RedisClientError' whichever runner observed it.
 module Database.Redis.RedisError
   ( RedisClientError (..)
   , RedisProtocolFailure (..)
   , RedisClusterFailure (..)
   , RedisLifecycleFailure (..)
   , tryRedisClient
+  , classifyRedisFailure
+    -- * Classified library exceptions
+  , RedisFailure (..)
+  , SomeRedisFailure (..)
+  , redisFailureToException
+  , redisFailureFromException
   ) where
 
-import           Control.Exception   (Exception, SomeAsyncException,
-                                      SomeException, displayException,
-                                      fromException, throwIO, try)
+import           Control.Exception   (Exception (..), SomeAsyncException,
+                                      SomeException, throwIO, try)
 import           Data.ByteString     (ByteString)
-import           Data.Typeable       (Typeable, typeOf)
+import           Data.Typeable       (Typeable, cast, typeOf)
 import           Data.Word           (Word16)
 import           Database.Redis.Resp (RespData)
 
@@ -117,8 +129,8 @@ sameException left right =
 
 instance Exception RedisClientError
 
--- | Convert a synchronous exception to the public root error while preserving
--- an already-classified 'RedisClientError'. Cancellation is rethrown.
+-- | Convert a synchronous exception to the public root error with
+-- 'classifyRedisFailure'. Cancellation is rethrown.
 tryRedisClient :: IO a -> IO (Either RedisClientError a)
 tryRedisClient action = do
   result <- try action
@@ -127,7 +139,47 @@ tryRedisClient action = do
     Left (exception :: SomeException) ->
       case fromException exception of
         Just async -> throwIO (async :: SomeAsyncException)
-        Nothing ->
-          case fromException exception of
-            Just redisError -> pure $ Left redisError
-            Nothing         -> pure $ Left $ RedisTransportError exception
+        Nothing    -> pure $ Left $ classifyRedisFailure exception
+
+-- | The single synchronous failure classifier shared by every public runner.
+--
+-- An already-classified 'RedisClientError' is kept, a library exception with a
+-- 'RedisFailure' instance uses that classification, and anything else is a
+-- 'RedisTransportError' that retains its cause. Callers must rethrow
+-- asynchronous exceptions before classifying; 'tryRedisClient' does.
+classifyRedisFailure :: SomeException -> RedisClientError
+classifyRedisFailure exception
+  | Just redisError <- fromException exception = redisError
+  | Just (SomeRedisFailure failure) <- fromException exception =
+      redisFailure failure
+  | otherwise = RedisTransportError exception
+
+-- | A library exception with a fixed public classification.
+--
+-- Instances also define their 'Exception' methods with
+-- 'redisFailureToException' and 'redisFailureFromException', which places
+-- them under 'SomeRedisFailure' in the exception hierarchy. Catching the
+-- concrete exception type keeps working.
+class (Exception failure) => RedisFailure failure where
+  redisFailure :: failure -> RedisClientError
+
+-- | The parent of every classified library exception.
+data SomeRedisFailure = forall failure. (RedisFailure failure) =>
+  SomeRedisFailure failure
+
+instance Show SomeRedisFailure where
+  showsPrec precedence (SomeRedisFailure failure) = showsPrec precedence failure
+
+instance Exception SomeRedisFailure where
+  displayException (SomeRedisFailure failure) = displayException failure
+
+-- | 'toException' for a 'RedisFailure' instance.
+redisFailureToException :: (RedisFailure failure) => failure -> SomeException
+redisFailureToException = toException . SomeRedisFailure
+
+-- | 'fromException' for a 'RedisFailure' instance.
+redisFailureFromException
+  :: (RedisFailure failure) => SomeException -> Maybe failure
+redisFailureFromException exception = do
+  SomeRedisFailure failure <- fromException exception
+  cast failure

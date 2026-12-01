@@ -9,14 +9,200 @@ import           Database.Redis.Cluster                         (calculateSlot)
 import           Database.Redis.Cluster.Internal.CommandGrammar (CommandFrameRouting (..),
                                                                  classifyCommandFrame,
                                                                  renderCommandGrammarError)
+import           Database.Redis.Command                         (CommandDescriptor (..),
+                                                                 CommandRoute (..),
+                                                                 GeoRadiusFlag (..),
+                                                                 GeoSearchBy (..),
+                                                                 GeoSearchFrom (..),
+                                                                 GeoSearchOption (..),
+                                                                 GeoUnit (..),
+                                                                 RedisCommandDefinitions (..),
+                                                                 redisCommandDefinitions)
 import           System.Timeout                                 (timeout)
 import           Test.Hspec
+import           Test.QuickCheck                                (Gen, Property,
+                                                                 arbitrary,
+                                                                 choose,
+                                                                 counterexample,
+                                                                 elements,
+                                                                 forAll, listOf,
+                                                                 listOf1, oneof,
+                                                                 property,
+                                                                 sublistOf,
+                                                                 (===))
 
 main :: IO ()
 main = hspec spec
 
 spec :: Spec
-spec =
+spec = do
+    grammarSpec
+    descriptorRouteSpec
+
+-- | Hand-coded descriptor routes skip grammar validation in the cluster
+-- client, so each one is checked against the generated command metadata.
+descriptorRouteSpec :: Spec
+descriptorRouteSpec =
+    describe "hand-coded descriptor routes" $
+        forM_ descriptorGenerators $ \(name, generator) ->
+            it ("agree with the command metadata for " ++ name) $
+                property $ forAll generator routeAgreesWithMetadata
+
+-- | A keyless route must classify as keyless, and a keyed route must name
+-- exactly the keys the metadata extracts. Metadata routes are classified by
+-- the grammar itself, so only their frame validity is checked.
+routeAgreesWithMetadata :: CommandDescriptor -> Property
+routeAgreesWithMetadata descriptor =
+    counterexample ("frame: " ++ show frame) $
+        case (commandDescriptorRoute descriptor, classifyCommandFrame frame) of
+            (_, Left grammarError) ->
+                counterexample (renderCommandGrammarError grammarError) False
+            (CommandKeyless, Right routing) -> routing === FrameKeyless
+            (CommandByKey key, Right routing) -> routingKeys routing === Just [key]
+            (CommandByKeys keys, Right routing) -> routingKeys routing === Just keys
+            (CommandByMetadata, Right _) -> property True
+  where
+    frame = commandDescriptorFrame descriptor
+    routingKeys FrameKeyless             = Nothing
+    routingKeys (FrameSingleSlot _ keys) = Just keys
+    routingKeys (FrameCrossSlot keys)    = Just keys
+
+-- | Valid arguments for every command in 'redisCommandDefinitions'. Multi-key
+-- commands get at least one key; an empty key list is the documented
+-- ADR-0003 exception and is covered by the grammar examples above.
+descriptorGenerators :: [(String, Gen CommandDescriptor)]
+descriptorGenerators =
+    [ ("AUTH", definedAuth defs <$> elements ["", "default", "acl-user"] <*> bytes)
+    , ("PING", pure $ definedPing defs)
+    , ("SET", definedSet defs <$> key <*> bytes)
+    , ("GET", definedGet defs <$> key)
+    , ("MGET", definedMget defs <$> keys)
+    , ("SETNX", definedSetnx defs <$> key <*> bytes)
+    , ("DECR", definedDecr defs <$> key)
+    , ("APPEND", definedAppend defs <$> key <*> bytes)
+    , ("STRLEN", definedStrlen defs <$> key)
+    , ("SETEX", definedSetex defs <$> key <*> int <*> bytes)
+    , ("INCRBY", definedIncrby defs <$> key <*> int)
+    , ("DECRBY", definedDecrby defs <$> key <*> int)
+    , ("INCRBYFLOAT", definedIncrbyfloat defs <$> key <*> double)
+    , ("GETDEL", definedGetdel defs <$> key)
+    , ("GETEX", definedGetex defs <$> key <*> getexOptions)
+    , ("PSETEX", definedPsetex defs <$> key <*> int <*> bytes)
+    , ("MSET", definedBulkSet defs <$> listOf1 ((,) <$> key <*> bytes))
+    , ("FLUSHALL", pure $ definedFlushAll defs)
+    , ("DBSIZE", pure $ definedDbsize defs)
+    , ("DEL", definedDel defs <$> keys)
+    , ("EXISTS", definedExists defs <$> keys)
+    , ("INCR", definedIncr defs <$> key)
+    , ("HSET", definedHset defs <$> key <*> bytes <*> bytes)
+    , ("HGET", definedHget defs <$> key <*> bytes)
+    , ("HMGET", definedHmget defs <$> key <*> listOf1 bytes)
+    , ("HEXISTS", definedHexists defs <$> key <*> bytes)
+    , ("LPUSH", definedLpush defs <$> key <*> listOf1 bytes)
+    , ("LRANGE", definedLrange defs <$> key <*> int <*> int)
+    , ("EXPIRE", definedExpire defs <$> key <*> int)
+    , ("TTL", definedTtl defs <$> key)
+    , ("PERSIST", definedPersist defs <$> key)
+    , ("TYPE", definedKeyType defs <$> key)
+    , ("RENAME", definedRename defs <$> key <*> key)
+    , ("RENAMENX", definedRenamenx defs <$> key <*> key)
+    , ("UNLINK", definedUnlink defs <$> keys)
+    , ("PFADD", definedPfadd defs <$> key <*> listOf bytes)
+    , ("PFCOUNT", definedPfcount defs <$> keys)
+    , ("PFMERGE", definedPfmerge defs <$> key <*> listOf key)
+    , ("RPUSH", definedRpush defs <$> key <*> listOf1 bytes)
+    , ("LPOP", definedLpop defs <$> key)
+    , ("RPOP", definedRpop defs <$> key)
+    , ("SADD", definedSadd defs <$> key <*> listOf1 bytes)
+    , ("SMEMBERS", definedSmembers defs <$> key)
+    , ("SCARD", definedScard defs <$> key)
+    , ("SISMEMBER", definedSismember defs <$> key <*> bytes)
+    , ("SREM", definedSrem defs <$> key <*> listOf1 bytes)
+    , ("SDIFF", definedSdiff defs <$> keys)
+    , ("SINTER", definedSinter defs <$> keys)
+    , ("SUNION", definedSunion defs <$> keys)
+    , ("SPOP", definedSpop defs <$> key)
+    , ("SRANDMEMBER", definedSrandmember defs <$> key)
+    , ("HDEL", definedHdel defs <$> key <*> listOf1 bytes)
+    , ("HKEYS", definedHkeys defs <$> key)
+    , ("HVALS", definedHvals defs <$> key)
+    , ("HGETALL", definedHgetall defs <$> key)
+    , ("HLEN", definedHlen defs <$> key)
+    , ("HSETNX", definedHsetnx defs <$> key <*> bytes <*> bytes)
+    , ("HINCRBY", definedHincrby defs <$> key <*> bytes <*> int)
+    , ("HINCRBYFLOAT", definedHincrbyfloat defs <$> key <*> bytes <*> double)
+    , ("LLEN", definedLlen defs <$> key)
+    , ("LINDEX", definedLindex defs <$> key <*> int)
+    , ("LINSERT", definedLinsert defs <$> key <*> elements ["BEFORE", "AFTER"] <*> bytes <*> bytes)
+    , ("LSET", definedLset defs <$> key <*> int <*> bytes)
+    , ("LTRIM", definedLtrim defs <$> key <*> int <*> int)
+    , ("LREM", definedLrem defs <$> key <*> int <*> bytes)
+    , ("CLIENT SETINFO", definedClientSetInfo defs <$> clientInfo)
+    , ("CLIENT REPLY ON", pure $ definedClientReplyOn defs)
+    , ("CLIENT REPLY OFF", pure $ definedClientReplyOff defs)
+    , ("CLIENT REPLY SKIP", pure $ definedClientReplySkip defs)
+    , ("ZADD", definedZadd defs <$> key <*> listOf1 ((,) <$> int <*> bytes))
+    , ("ZRANGE", definedZrange defs <$> key <*> int <*> int <*> arbitrary)
+    , ("ZREM", definedZrem defs <$> key <*> listOf1 bytes)
+    , ("ZCARD", definedZcard defs <$> key)
+    , ("ZSCORE", definedZscore defs <$> key <*> bytes)
+    , ("ZRANK", definedZrank defs <$> key <*> bytes)
+    , ("ZREVRANK", definedZrevrank defs <$> key <*> bytes)
+    , ("ZCOUNT", definedZcount defs <$> key <*> scoreBound <*> scoreBound)
+    , ("ZINCRBY", definedZincrby defs <$> key <*> double <*> bytes)
+    , ("ZRANGESTORE", definedZrangestore defs <$> key <*> key <*> scoreBound <*> scoreBound <*> elements [[], ["BYSCORE"], ["BYSCORE", "REV"]])
+    , ("GEOADD", definedGeoadd defs <$> key <*> listOf1 ((,,) <$> longitude <*> latitude <*> bytes))
+    , ("GEODIST", definedGeodist defs <$> key <*> bytes <*> bytes <*> oneof [pure Nothing, Just <$> geoUnit])
+    , ("GEOHASH", definedGeohash defs <$> key <*> listOf bytes)
+    , ("GEOPOS", definedGeopos defs <$> key <*> listOf bytes)
+    , ("GEORADIUS", definedGeoradius defs <$> key <*> longitude <*> latitude <*> radius <*> geoUnit <*> radiusFlags)
+    , ("GEORADIUS_RO", definedGeoradiusRo defs <$> key <*> longitude <*> latitude <*> radius <*> geoUnit <*> readOnlyRadiusFlags)
+    , ("GEORADIUSBYMEMBER", definedGeoradiusByMember defs <$> key <*> bytes <*> radius <*> geoUnit <*> radiusFlags)
+    , ("GEORADIUSBYMEMBER_RO", definedGeoradiusByMemberRo defs <$> key <*> bytes <*> radius <*> geoUnit <*> readOnlyRadiusFlags)
+    , ("GEOSEARCH", definedGeosearch defs <$> key <*> searchFrom <*> searchBy <*> searchOptions)
+    , ("GEOSEARCHSTORE", definedGeosearchstore defs <$> key <*> key <*> searchFrom <*> searchBy <*> storeOptions <*> arbitrary)
+    , ("CLUSTER SLOTS", pure $ definedClusterSlots defs)
+    ]
+  where
+    defs = redisCommandDefinitions
+    -- Hash tags make same-slot key sets as likely as cross-slot ones.
+    key = elements ["a", "b", "{tag}:a", "{tag}:b", "", "\0\255"]
+    keys = listOf1 key
+    bytes = BS.pack <$> listOf arbitrary
+    int = arbitrary :: Gen Int
+    double = choose (-1000, 1000) :: Gen Double
+    longitude = choose (-180, 180)
+    latitude = choose (-85, 85)
+    radius = choose (0, 1000)
+    scoreBound = elements ["-inf", "+inf", "0", "1.5", "(2"]
+    geoUnit = elements [Meters, Kilometers, Miles, Feet]
+    getexOptions = elements [[], ["PERSIST"], ["EX", "10"], ["PX", "10"]]
+    clientInfo = (\name value -> [name, value]) <$> elements ["LIB-NAME", "LIB-VER"] <*> elements ["redis-client", "1.0"]
+    -- Each option at most once, in Redis' documented order.
+    options withFlags countFlag orderFlags =
+        (\flags count order -> flags ++ count ++ order)
+            <$> sublistOf withFlags
+            <*> elements [[], [countFlag 5 False], [countFlag 5 True]]
+            <*> elements ([] : map pure orderFlags)
+    readOnlyRadiusFlags =
+        options [GeoWithCoord, GeoWithDist, GeoWithHash] GeoRadiusCount [GeoRadiusAsc, GeoRadiusDesc]
+    radiusFlags = oneof
+        [ readOnlyRadiusFlags
+        , (\flags store -> flags ++ [store])
+            <$> options [] GeoRadiusCount [GeoRadiusAsc, GeoRadiusDesc]
+            <*> oneof [GeoRadiusStore <$> key, GeoRadiusStoreDist <$> key]
+        ]
+    searchFrom = oneof [GeoFromLonLat <$> longitude <*> latitude, GeoFromMember <$> bytes]
+    searchBy = oneof
+        [ GeoByRadius <$> radius <*> geoUnit
+        , GeoByBox <$> radius <*> radius <*> geoUnit
+        ]
+    searchOptions =
+        options [GeoSearchWithCoord, GeoSearchWithDist, GeoSearchWithHash] GeoSearchCount [GeoSearchAsc, GeoSearchDesc]
+    storeOptions = options [] GeoSearchCount [GeoSearchAsc, GeoSearchDesc]
+
+grammarSpec :: Spec
+grammarSpec =
     describe "metadata-driven command grammar" $ do
         it "extracts fixed binary keys without changing bytes and matches command case" $ do
             let binaryKey = BS.pack [0, 123, 255, 125]

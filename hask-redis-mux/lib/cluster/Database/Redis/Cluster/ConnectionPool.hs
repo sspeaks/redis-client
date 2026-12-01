@@ -26,30 +26,40 @@ module Database.Redis.Cluster.ConnectionPool
   )
 where
 
-import           Control.Concurrent       (forkIOWithUnmask)
-import           Control.Concurrent.MVar  (MVar, modifyMVarMasked, newEmptyMVar,
-                                           newMVar, putMVar, readMVar, takeMVar,
-                                           withMVar)
-import           Control.Exception        (Exception, SomeException, mask,
-                                           mask_, onException, throwIO,
-                                           toException, try,
-                                           uninterruptibleMask_)
-import           Control.Monad            (forM_)
-import           Data.IORef               (IORef, atomicModifyIORef', newIORef,
-                                           readIORef, writeIORef)
-import           Data.Map.Strict          (Map)
-import qualified Data.Map.Strict          as Map
-import           Data.Typeable            (Typeable)
-import           Database.Redis.Client    (Client (..), ConnectionStatus (..))
-import           Database.Redis.Cluster   (NodeAddress (..))
-import           Database.Redis.Connector (ConnectionPhase (..), Connector,
-                                           withConnectionTimeout)
+import           Control.Concurrent        (forkIOWithUnmask)
+import           Control.Concurrent.MVar   (MVar, modifyMVarMasked,
+                                            newEmptyMVar, newMVar, putMVar,
+                                            readMVar, takeMVar, withMVar)
+import           Control.Exception         (Exception (..), SomeException, mask,
+                                            mask_, onException, throwIO,
+                                            toException, try,
+                                            uninterruptibleMask_)
+import           Control.Monad             (forM_)
+import           Data.IORef                (IORef, atomicModifyIORef', newIORef,
+                                            readIORef, writeIORef)
+import           Data.Map.Strict           (Map)
+import qualified Data.Map.Strict           as Map
+import           Data.Typeable             (Typeable)
+import           Database.Redis.Client     (Client (..), ConnectionStatus (..))
+import           Database.Redis.Cluster    (NodeAddress (..))
+import           Database.Redis.Connector  (ConnectionPhase (..), Connector,
+                                            withConnectionTimeout)
+import           Database.Redis.RedisError (RedisClientError (..),
+                                            RedisFailure (..),
+                                            RedisLifecycleFailure (..),
+                                            redisFailureFromException,
+                                            redisFailureToException)
 
 -- | Exception thrown when a terminally closed connection pool is used.
 data ConnectionPoolException = ConnectionPoolClosed
   deriving (Eq, Show, Typeable)
 
-instance Exception ConnectionPoolException
+instance Exception ConnectionPoolException where
+  toException = redisFailureToException
+  fromException = redisFailureFromException
+
+instance RedisFailure ConnectionPoolException where
+  redisFailure ConnectionPoolClosed = RedisLifecycleError RedisClientClosed
 
 -- | A point-in-time view of one node's logical pool accounting.
 data ConnectionPoolStats = ConnectionPoolStats

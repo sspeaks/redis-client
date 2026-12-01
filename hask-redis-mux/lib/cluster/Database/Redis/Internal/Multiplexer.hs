@@ -50,8 +50,8 @@ import           Control.Concurrent            (ThreadId, forkIO,
 import           Control.Concurrent.MVar       (MVar, modifyMVar, newEmptyMVar,
                                                 newMVar, putMVar, readMVar,
                                                 takeMVar, tryPutMVar, withMVar)
-import           Control.Exception             (Exception, SomeException, catch,
-                                                finally, mask, mask_,
+import           Control.Exception             (Exception (..), SomeException,
+                                                catch, finally, mask, mask_,
                                                 onException, throwIO,
                                                 toException, try,
                                                 uninterruptibleMask_)
@@ -74,6 +74,11 @@ import           Database.Redis.Client         (Client (..),
                                                 ConnectionStatus (..))
 import           Database.Redis.Cluster        (NodeAddress)
 import           Database.Redis.Connector      (Connector)
+import           Database.Redis.RedisError     (RedisClientError (..),
+                                                RedisFailure (..),
+                                                RedisProtocolFailure (..),
+                                                redisFailureFromException,
+                                                redisFailureToException)
 import           Database.Redis.Resp           (DecodeError (..),
                                                 DecodeLimit (..),
                                                 DecodeStep (..), RespData,
@@ -88,7 +93,17 @@ data MultiplexerException
   | MultiplexerConnectionClosed
   deriving (Show, Typeable)
 
-instance Exception MultiplexerException
+instance Exception MultiplexerException where
+  toException = redisFailureToException
+  fromException = redisFailureFromException
+
+instance RedisFailure MultiplexerException where
+  redisFailure failure =
+    case failure of
+      MultiplexerDead _ -> RedisTransportError $ toException failure
+      MultiplexerParseError message ->
+        RedisProtocolError $ RedisParseFailure message
+      MultiplexerConnectionClosed -> RedisProtocolError RedisConnectionClosed
 
 data MultiplexerConfig = MultiplexerConfig
   { multiplexerAdmissionLimit   :: !Int

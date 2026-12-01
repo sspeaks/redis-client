@@ -45,97 +45,19 @@ module Database.Redis.Standalone
 import           Control.Exception                   (SomeAsyncException,
                                                       SomeException, bracket,
                                                       fromException, mask,
-                                                      onException, throwIO,
-                                                      toException, try)
+                                                      onException, throwIO, try)
 import           Control.Monad.IO.Class              (MonadIO (..))
 import           Control.Monad.Reader                (ReaderT, ask, runReaderT)
-import           Data.ByteString                     (ByteString)
+import           Data.IORef                          (IORef, atomicWriteIORef,
+                                                      newIORef, readIORef)
 import           Database.Redis.Client               (Client, PlainTextClient)
 import           Database.Redis.Cluster              (NodeAddress (..))
-import           Database.Redis.Command              (ClientReplyModeUnsupported (..),
-                                                      ClientReplyValues (..),
-                                                      CommandDescriptor,
+import           Database.Redis.Command              (CommandDescriptor,
                                                       RedisCommands (..),
                                                       commandDescriptorFrame,
-                                                      convertResp,
-                                                      definedAppend,
-                                                      definedAuth,
-                                                      definedBulkSet,
-                                                      definedClientReplyOn,
-                                                      definedClientSetInfo,
-                                                      definedClusterSlots,
-                                                      definedDbsize,
-                                                      definedDecr,
-                                                      definedDecrby, definedDel,
-                                                      definedExists,
-                                                      definedExpire,
-                                                      definedFlushAll,
-                                                      definedGeoadd,
-                                                      definedGeodist,
-                                                      definedGeohash,
-                                                      definedGeopos,
-                                                      definedGeoradius,
-                                                      definedGeoradiusByMember,
-                                                      definedGeoradiusByMemberRo,
-                                                      definedGeoradiusRo,
-                                                      definedGeosearch,
-                                                      definedGeosearchstore,
-                                                      definedGet, definedGetdel,
-                                                      definedGetex, definedHdel,
-                                                      definedHexists,
-                                                      definedHget,
-                                                      definedHgetall,
-                                                      definedHincrby,
-                                                      definedHincrbyfloat,
-                                                      definedHkeys, definedHlen,
-                                                      definedHmget, definedHset,
-                                                      definedHsetnx,
-                                                      definedHvals, definedIncr,
-                                                      definedIncrby,
-                                                      definedIncrbyfloat,
-                                                      definedKeyType,
-                                                      definedLindex,
-                                                      definedLinsert,
-                                                      definedLlen, definedLpop,
-                                                      definedLpush,
-                                                      definedLrange,
-                                                      definedLrem, definedLset,
-                                                      definedLtrim, definedMget,
-                                                      definedPersist,
-                                                      definedPfadd,
-                                                      definedPfcount,
-                                                      definedPfmerge,
-                                                      definedPing,
-                                                      definedPsetex,
-                                                      definedRename,
-                                                      definedRenamenx,
-                                                      definedRpop, definedRpush,
-                                                      definedSadd, definedScard,
-                                                      definedSdiff, definedSet,
-                                                      definedSetex,
-                                                      definedSetnx,
-                                                      definedSinter,
-                                                      definedSismember,
-                                                      definedSmembers,
-                                                      definedSpop,
-                                                      definedSrandmember,
-                                                      definedSrem,
-                                                      definedStrlen,
-                                                      definedSunion, definedTtl,
-                                                      definedUnlink,
-                                                      definedZadd, definedZcard,
-                                                      definedZcount,
-                                                      definedZincrby,
-                                                      definedZrange,
-                                                      definedZrangestore,
-                                                      definedZrank, definedZrem,
-                                                      definedZrevrank,
-                                                      definedZscore,
-                                                      encodeCommandBuilder,
-                                                      redisCommandDefinitions)
+                                                      encodeCommandBuilder)
 import           Database.Redis.Connector            (Connector,
                                                       clusterPlaintextConnector)
-import           Database.Redis.FromResp             (FromResp (..))
 import           Database.Redis.Internal.Multiplexer (Multiplexer,
                                                       MultiplexerException (..),
                                                       SlotPool,
@@ -145,7 +67,6 @@ import           Database.Redis.Internal.Multiplexer (Multiplexer,
                                                       submitCommandPooled)
 import           Database.Redis.RedisError           (RedisClientError (..),
                                                       RedisLifecycleFailure (..),
-                                                      RedisProtocolFailure (..),
                                                       tryRedisClient)
 import           Database.Redis.Resp                 (RespData)
 
@@ -180,8 +101,11 @@ defaultStandaloneConfig = StandaloneConfig
 
 -- | A standalone Redis client backed by a multiplexer and slot pool.
 data StandaloneClient = StandaloneClient
-  { standaloneMux  :: !Multiplexer
-  , standalonePool :: !SlotPool
+  { standaloneMux    :: !Multiplexer
+  , standalonePool   :: !SlotPool
+  , standaloneClosed :: !(IORef Bool)
+    -- ^ Set once 'closeStandaloneClient' runs. It tells a user close apart
+    -- from a transport failure, which also leaves the multiplexer dead.
   }
 
 -- | Create a standalone multiplexed client by connecting to a single Redis node.
@@ -195,9 +119,7 @@ createStandaloneClient
   -> IO StandaloneClient
 createStandaloneClient connector addr = do
   mux <- createMultiplexerFromConnector connector addr
-  pool <- createSlotPool 256
-    `onException` closeStandaloneMux mux
-  return $ StandaloneClient mux pool
+  newStandaloneClient mux
 
 -- | Create a standalone client from a 'StandaloneConfig'.
 createStandaloneClientFromConfig
@@ -207,17 +129,24 @@ createStandaloneClientFromConfig
 createStandaloneClientFromConfig config = do
   mux <- createMultiplexerFromConnector
     (standaloneConnector config) (standaloneNodeAddress config)
+  newStandaloneClient mux
+
+newStandaloneClient :: Multiplexer -> IO StandaloneClient
+newStandaloneClient mux = do
   pool <- createSlotPool 256
     `onException` closeStandaloneMux mux
-  return $ StandaloneClient mux pool
+  closed <- newIORef False
+  return $ StandaloneClient mux pool closed
 
 -- | Close the standalone client, destroying the underlying multiplexer.
 -- The owned plaintext or TLS transport is closed exactly once. Closure is
--- terminal and idempotent; later commands fail instead of reconnecting.
+-- terminal and idempotent; later commands fail with 'RedisClientClosed'
+-- instead of reconnecting.
 --
 -- Consider using 'withStandaloneClient' instead for automatic cleanup.
 closeStandaloneClient :: StandaloneClient -> IO ()
-closeStandaloneClient client =
+closeStandaloneClient client = do
+  atomicWriteIORef (standaloneClosed client) True
   closeStandaloneMux (standaloneMux client)
 
 closeStandaloneMux :: Multiplexer -> IO ()
@@ -277,53 +206,44 @@ runRedis config action = mask $ \restore -> do
     Left (setupFailure :: SomeException) ->
       rethrowAsyncOr $ RedisLifecycleError $ RedisSetupFailure setupFailure
     Right client -> do
-      outcome <- try $ restore $ runReaderT
-        (unStandaloneCommandClient action) client
+      -- Cancellation is rethrown by the runner; close before it propagates.
+      outcome <- restore (runStandaloneClient client action)
+        `onException` (try (closeStandaloneClient client)
+                         :: IO (Either SomeException ()))
       cleanup <- try $ closeStandaloneClient client
-      case outcome of
-        Left (failure :: SomeException) ->
-          case fromException failure of
-            Just async -> throwIO (async :: SomeAsyncException)
-            Nothing ->
-              let primary = exceptionToClientError failure
-              in case cleanup of
-                Right () -> pure $ Left primary
-                Left cleanupFailure ->
-                  rethrowAsyncOr $ RedisLifecycleError $
-                    RedisActionCleanupFailure primary cleanupFailure
-        Right value ->
-          case cleanup of
-            Right () -> pure $ Right value
-            Left cleanupFailure ->
-              rethrowAsyncOr $ RedisLifecycleError $
-                RedisCleanupFailure cleanupFailure
+      case (outcome, cleanup) of
+        (_, Right ()) -> pure outcome
+        (Left primary, Left cleanupFailure) ->
+          rethrowAsyncOr $ RedisLifecycleError $
+            RedisActionCleanupFailure primary cleanupFailure
+        (Right _, Left cleanupFailure) ->
+          rethrowAsyncOr $ RedisLifecycleError $
+            RedisCleanupFailure cleanupFailure
 
 -- | Monad for executing Redis commands on a standalone client.
 newtype StandaloneCommandClient a = StandaloneCommandClient
   { unStandaloneCommandClient :: ReaderT StandaloneClient IO a }
 
 -- | Run Redis commands against the standalone client.
+--
+-- Failures are classified like every other runner. After the client is
+-- closed, a command reports 'RedisClientClosed'. A transport failure also
+-- leaves the multiplexer dead, but it is not a close: later commands report
+-- 'RedisTransportError' and the client does not reconnect.
 runStandaloneClient
   :: StandaloneClient
   -> StandaloneCommandClient a
   -> IO (Either RedisClientError a)
 runStandaloneClient client (StandaloneCommandClient action) = do
   result <- tryRedisClient $ runReaderT action client
-  pure $ case result of
+  case result of
     Left (RedisTransportError cause)
-      | Just (MultiplexerDead _) <- fromException cause ->
-          Left $ RedisLifecycleError RedisClientClosed
-      | Just (MultiplexerParseError message) <- fromException cause ->
-          Left $ RedisProtocolError $ RedisParseFailure message
-      | Just MultiplexerConnectionClosed <- fromException cause ->
-          Left $ RedisProtocolError RedisConnectionClosed
-    _ -> result
-
-exceptionToClientError :: SomeException -> RedisClientError
-exceptionToClientError exception =
-  case fromException exception of
-    Just redisError -> redisError
-    Nothing         -> RedisTransportError exception
+      | Just (MultiplexerDead _) <- fromException cause -> do
+          closed <- readIORef (standaloneClosed client)
+          pure $ if closed
+            then Left $ RedisLifecycleError RedisClientClosed
+            else result
+    _ -> pure result
 
 rethrowAsyncOr :: RedisClientError -> IO (Either RedisClientError a)
 rethrowAsyncOr redisError =
@@ -354,206 +274,13 @@ instance MonadIO StandaloneCommandClient where
 instance MonadFail StandaloneCommandClient where
   fail = StandaloneCommandClient . liftIO . Prelude.fail
 
--- | Submit a command via the multiplexer backend.
-submitMux :: [ByteString] -> StandaloneCommandClient RespData
-submitMux args = do
+-- | The standalone descriptor interpreter: send the frame through the
+-- multiplexer.
+submitMuxDescriptor :: CommandDescriptor -> StandaloneCommandClient RespData
+submitMuxDescriptor descriptor = do
   client <- StandaloneCommandClient ask
-  let cmdBuilder = encodeCommandBuilder args
+  let cmdBuilder = encodeCommandBuilder (commandDescriptorFrame descriptor)
   liftIO $ submitCommandPooled (standalonePool client) (standaloneMux client) cmdBuilder
 
--- | Submit a command and convert the result via 'FromResp'.
-submitMuxAs :: (FromResp a) => [ByteString] -> StandaloneCommandClient a
-submitMuxAs args = submitMux args >>= convertResp
-
-submitMuxDescriptorAs :: (FromResp a) => CommandDescriptor -> StandaloneCommandClient a
-submitMuxDescriptorAs =
-  submitMuxAs . commandDescriptorFrame
-
 instance RedisCommands StandaloneCommandClient where
-  auth username password =
-    submitMuxDescriptorAs (definedAuth redisCommandDefinitions username password)
-  ping =
-    submitMuxDescriptorAs (definedPing redisCommandDefinitions)
-  set key value =
-    submitMuxDescriptorAs (definedSet redisCommandDefinitions key value)
-  get key =
-    submitMuxDescriptorAs (definedGet redisCommandDefinitions key)
-  mget keys =
-    submitMuxDescriptorAs (definedMget redisCommandDefinitions keys)
-  setnx key value =
-    submitMuxDescriptorAs (definedSetnx redisCommandDefinitions key value)
-  decr key =
-    submitMuxDescriptorAs (definedDecr redisCommandDefinitions key)
-  append key value =
-    submitMuxDescriptorAs (definedAppend redisCommandDefinitions key value)
-  strlen key =
-    submitMuxDescriptorAs (definedStrlen redisCommandDefinitions key)
-  setex key seconds value =
-    submitMuxDescriptorAs (definedSetex redisCommandDefinitions key seconds value)
-  incrby key amount =
-    submitMuxDescriptorAs (definedIncrby redisCommandDefinitions key amount)
-  decrby key amount =
-    submitMuxDescriptorAs (definedDecrby redisCommandDefinitions key amount)
-  incrbyfloat key amount =
-    submitMuxDescriptorAs (definedIncrbyfloat redisCommandDefinitions key amount)
-  getdel key =
-    submitMuxDescriptorAs (definedGetdel redisCommandDefinitions key)
-  getex key opts =
-    submitMuxDescriptorAs (definedGetex redisCommandDefinitions key opts)
-  psetex key milliseconds value =
-    submitMuxDescriptorAs (definedPsetex redisCommandDefinitions key milliseconds value)
-  bulkSet pairs =
-    submitMuxDescriptorAs (definedBulkSet redisCommandDefinitions pairs)
-  flushAll =
-    submitMuxDescriptorAs (definedFlushAll redisCommandDefinitions)
-  dbsize =
-    submitMuxDescriptorAs (definedDbsize redisCommandDefinitions)
-  del keys =
-    submitMuxDescriptorAs (definedDel redisCommandDefinitions keys)
-  exists keys =
-    submitMuxDescriptorAs (definedExists redisCommandDefinitions keys)
-  incr key =
-    submitMuxDescriptorAs (definedIncr redisCommandDefinitions key)
-  hset key field value =
-    submitMuxDescriptorAs (definedHset redisCommandDefinitions key field value)
-  hget key field =
-    submitMuxDescriptorAs (definedHget redisCommandDefinitions key field)
-  hmget key fields =
-    submitMuxDescriptorAs (definedHmget redisCommandDefinitions key fields)
-  hexists key field =
-    submitMuxDescriptorAs (definedHexists redisCommandDefinitions key field)
-  lpush key values =
-    submitMuxDescriptorAs (definedLpush redisCommandDefinitions key values)
-  lrange key start stop =
-    submitMuxDescriptorAs (definedLrange redisCommandDefinitions key start stop)
-  expire key seconds =
-    submitMuxDescriptorAs (definedExpire redisCommandDefinitions key seconds)
-  ttl key =
-    submitMuxDescriptorAs (definedTtl redisCommandDefinitions key)
-  persist key =
-    submitMuxDescriptorAs (definedPersist redisCommandDefinitions key)
-  keyType key =
-    submitMuxDescriptorAs (definedKeyType redisCommandDefinitions key)
-  rename key newkey =
-    submitMuxDescriptorAs (definedRename redisCommandDefinitions key newkey)
-  renamenx key newkey =
-    submitMuxDescriptorAs (definedRenamenx redisCommandDefinitions key newkey)
-  unlink keys =
-    submitMuxDescriptorAs (definedUnlink redisCommandDefinitions keys)
-  pfadd key elements =
-    submitMuxDescriptorAs (definedPfadd redisCommandDefinitions key elements)
-  pfcount keys =
-    submitMuxDescriptorAs (definedPfcount redisCommandDefinitions keys)
-  pfmerge destkey sourcekeys =
-    submitMuxDescriptorAs (definedPfmerge redisCommandDefinitions destkey sourcekeys)
-  rpush key values =
-    submitMuxDescriptorAs (definedRpush redisCommandDefinitions key values)
-  lpop key =
-    submitMuxDescriptorAs (definedLpop redisCommandDefinitions key)
-  rpop key =
-    submitMuxDescriptorAs (definedRpop redisCommandDefinitions key)
-  sadd key members =
-    submitMuxDescriptorAs (definedSadd redisCommandDefinitions key members)
-  smembers key =
-    submitMuxDescriptorAs (definedSmembers redisCommandDefinitions key)
-  scard key =
-    submitMuxDescriptorAs (definedScard redisCommandDefinitions key)
-  sismember key member =
-    submitMuxDescriptorAs (definedSismember redisCommandDefinitions key member)
-  srem key members =
-    submitMuxDescriptorAs (definedSrem redisCommandDefinitions key members)
-  sdiff keys =
-    submitMuxDescriptorAs (definedSdiff redisCommandDefinitions keys)
-  sinter keys =
-    submitMuxDescriptorAs (definedSinter redisCommandDefinitions keys)
-  sunion keys =
-    submitMuxDescriptorAs (definedSunion redisCommandDefinitions keys)
-  spop key =
-    submitMuxDescriptorAs (definedSpop redisCommandDefinitions key)
-  srandmember key =
-    submitMuxDescriptorAs (definedSrandmember redisCommandDefinitions key)
-  hdel key fields =
-    submitMuxDescriptorAs (definedHdel redisCommandDefinitions key fields)
-  hkeys key =
-    submitMuxDescriptorAs (definedHkeys redisCommandDefinitions key)
-  hvals key =
-    submitMuxDescriptorAs (definedHvals redisCommandDefinitions key)
-  hgetall key =
-    submitMuxDescriptorAs (definedHgetall redisCommandDefinitions key)
-  hlen key =
-    submitMuxDescriptorAs (definedHlen redisCommandDefinitions key)
-  hsetnx key field value =
-    submitMuxDescriptorAs (definedHsetnx redisCommandDefinitions key field value)
-  hincrby key field amount =
-    submitMuxDescriptorAs (definedHincrby redisCommandDefinitions key field amount)
-  hincrbyfloat key field amount =
-    submitMuxDescriptorAs (definedHincrbyfloat redisCommandDefinitions key field amount)
-  llen key =
-    submitMuxDescriptorAs (definedLlen redisCommandDefinitions key)
-  lindex key index =
-    submitMuxDescriptorAs (definedLindex redisCommandDefinitions key index)
-  linsert key pos pivot element =
-    submitMuxDescriptorAs (definedLinsert redisCommandDefinitions key pos pivot element)
-  lset key index element =
-    submitMuxDescriptorAs (definedLset redisCommandDefinitions key index element)
-  ltrim key start stop =
-    submitMuxDescriptorAs (definedLtrim redisCommandDefinitions key start stop)
-  lrem key count element =
-    submitMuxDescriptorAs (definedLrem redisCommandDefinitions key count element)
-  clientSetInfo args =
-    submitMuxDescriptorAs (definedClientSetInfo redisCommandDefinitions args)
-  clusterSlots =
-    submitMuxDescriptorAs (definedClusterSlots redisCommandDefinitions)
-
-  clientReply ON =
-    Just <$> submitMux
-      (commandDescriptorFrame $ definedClientReplyOn redisCommandDefinitions)
-  clientReply val =
-    liftIO $ throwIO $ RedisLifecycleError $
-      RedisUnsupportedOperation $ toException $ ClientReplyModeUnsupported val
-  zadd key members =
-    submitMuxDescriptorAs (definedZadd redisCommandDefinitions key members)
-  zrange key start stop withScores =
-    submitMuxDescriptorAs (definedZrange redisCommandDefinitions key start stop withScores)
-  zrem key members =
-    submitMuxDescriptorAs (definedZrem redisCommandDefinitions key members)
-  zcard key =
-    submitMuxDescriptorAs (definedZcard redisCommandDefinitions key)
-  zscore key member =
-    submitMuxDescriptorAs (definedZscore redisCommandDefinitions key member)
-  zrank key member =
-    submitMuxDescriptorAs (definedZrank redisCommandDefinitions key member)
-  zrevrank key member =
-    submitMuxDescriptorAs (definedZrevrank redisCommandDefinitions key member)
-  zcount key minScore maxScore =
-    submitMuxDescriptorAs (definedZcount redisCommandDefinitions key minScore maxScore)
-  zincrby key increment member =
-    submitMuxDescriptorAs (definedZincrby redisCommandDefinitions key increment member)
-  zrangestore dst src minVal maxVal opts =
-    submitMuxDescriptorAs (definedZrangestore redisCommandDefinitions dst src minVal maxVal opts)
-  geoadd key entries =
-    submitMuxDescriptorAs (definedGeoadd redisCommandDefinitions key entries)
-  geodist key member1 member2 unit =
-    submitMuxDescriptorAs (definedGeodist redisCommandDefinitions key member1 member2 unit)
-  geohash key members =
-    submitMuxDescriptorAs (definedGeohash redisCommandDefinitions key members)
-  geopos key members =
-    submitMuxDescriptorAs (definedGeopos redisCommandDefinitions key members)
-  georadius key lon lat radius unit flags =
-    submitMuxDescriptorAs
-      (definedGeoradius redisCommandDefinitions key lon lat radius unit flags)
-  georadiusRo key lon lat radius unit flags =
-    submitMuxDescriptorAs
-      (definedGeoradiusRo redisCommandDefinitions key lon lat radius unit flags)
-  georadiusByMember key member radius unit flags =
-    submitMuxDescriptorAs
-      (definedGeoradiusByMember redisCommandDefinitions key member radius unit flags)
-  georadiusByMemberRo key member radius unit flags =
-    submitMuxDescriptorAs
-      (definedGeoradiusByMemberRo redisCommandDefinitions key member radius unit flags)
-  geosearch key fromSpec bySpec options =
-    submitMuxDescriptorAs
-      (definedGeosearch redisCommandDefinitions key fromSpec bySpec options)
-  geosearchstore dest src fromSpec bySpec options storeDist =
-    submitMuxDescriptorAs
-      (definedGeosearchstore redisCommandDefinitions dest src fromSpec bySpec options storeDist)
+  interpretCommandDescriptor = submitMuxDescriptor

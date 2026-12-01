@@ -35,14 +35,12 @@ module ClusterFakeNode
     -- * Replies
   , respond
   , transportFailure
+  , thrownFailure
   ) where
 
-import           Control.Exception                                    (SomeAsyncException,
-                                                                       SomeException,
-                                                                       fromException,
+import           Control.Exception                                    (Exception,
                                                                        throwIO,
-                                                                       toException,
-                                                                       try)
+                                                                       toException)
 import           Control.Monad.IO.Class                               (liftIO)
 import qualified Control.Monad.State                                  as State
 import           Data.ByteString                                      (ByteString)
@@ -64,7 +62,8 @@ import           Database.Redis.Cluster.Internal.ClientImplementation (Asking (.
                                                                        newClusterClientWithTransport)
 import           Database.Redis.Command                               (ClientState (..),
                                                                        RedisCommandClient (..))
-import           Database.Redis.RedisError                            (RedisClientError (..))
+import           Database.Redis.RedisError                            (RedisClientError (..),
+                                                                       tryRedisClient)
 import           Database.Redis.Resp                                  (Encodable (..),
                                                                        RespData (..),
                                                                        parseStrict)
@@ -135,34 +134,34 @@ fakeNodeTransport :: FakeCluster s -> NodeTransport FakeConnection
 fakeNodeTransport fake =
   NodeTransport
     { sendFrame = \address asking frame ->
-        case frameArguments (builderBytes frame) of
-          Left message -> return $ Left $ malformedFrame message
-          Right arguments ->
-            case asking of
-              WithoutAsking -> exchange fake FrameChannel address arguments
-              WithAsking -> do
-                askingReply <- exchange fake FrameChannel address ["ASKING"]
-                case askingReply of
-                  Left failure -> return $ Left failure
-                  Right _      -> exchange fake FrameChannel address arguments
+        tryRedisClient $
+          case frameArguments (builderBytes frame) of
+            Left message -> throwIO $ malformedFrame message
+            Right arguments ->
+              case asking of
+                WithoutAsking ->
+                  exchange fake FrameChannel address arguments >>= answerOrThrow
+                WithAsking -> do
+                  _ <- exchange fake FrameChannel address ["ASKING"]
+                    >>= answerOrThrow
+                  exchange fake FrameChannel address arguments >>= answerOrThrow
     , withNodeSession = \address action -> do
         pending <- newIORef BS.empty
         let connection =
               FakeConnection (exchange fake SessionChannel address) pending
-        outcome <- try $
+        tryRedisClient $
           State.evalStateT
             (unRedisCommandClient action)
             (ClientState connection BS.empty)
-        case outcome of
-          Right value -> return $ Right value
-          Left (exception :: SomeException)
-            | Just async <- fromException exception ->
-                throwIO (async :: SomeAsyncException)
-            | Just redisError <- fromException exception ->
-                return $ Left redisError
-            | otherwise ->
-                return $ Left $ RedisTransportError exception
     }
+
+-- | Raise a scripted failure the way a real transport does: a transport
+-- failure throws its raw cause, so the production classifier sees what a
+-- socket or multiplexer would have thrown.
+answerOrThrow :: FakeReply -> IO RespData
+answerOrThrow (Right value)                      = return value
+answerOrThrow (Left (RedisTransportError cause)) = throwIO cause
+answerOrThrow (Left failure)                     = throwIO failure
 
 -- | A cluster client whose every node is served by the fake.
 fakeClusterClient
@@ -188,12 +187,9 @@ instance Client FakeConnection where
     case frameArguments (LBS.toStrict bytes) of
       Left message -> throwIO $ malformedFrame message
       Right arguments -> do
-        answered <- answer arguments
-        case answered of
-          Left failure -> throwIO failure
-          Right value ->
-            atomicModifyIORef' pending $ \queued ->
-              (queued <> builderBytes (encode value), ())
+        value <- answer arguments >>= answerOrThrow
+        atomicModifyIORef' pending $ \queued ->
+          (queued <> builderBytes (encode value), ())
   receive (FakeConnection _ pending) = liftIO $ do
     queued <- atomicModifyIORef' pending $ \current -> (BS.empty, current)
     if BS.null queued
@@ -272,3 +268,8 @@ respond = Right
 transportFailure :: String -> FakeReply
 transportFailure message =
   Left $ RedisTransportError $ toException $ userError message
+
+-- | A node whose transport throws this exception, as a socket or
+-- multiplexer would.
+thrownFailure :: (Exception failure) => failure -> FakeReply
+thrownFailure = Left . RedisTransportError . toException

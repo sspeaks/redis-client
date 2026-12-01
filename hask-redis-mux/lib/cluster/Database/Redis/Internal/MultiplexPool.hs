@@ -28,7 +28,7 @@ module Database.Redis.Internal.MultiplexPool
   ) where
 
 import           Control.Concurrent.MVar             (MVar, modifyMVar, newMVar)
-import           Control.Exception                   (Exception,
+import           Control.Exception                   (Exception (..),
                                                       SomeAsyncException,
                                                       SomeException, catch,
                                                       fromException, mask_,
@@ -58,13 +58,23 @@ import           Database.Redis.Internal.Multiplexer (Multiplexer,
                                                       submitCommandPairPooled,
                                                       submitCommandPooled,
                                                       waitSlot)
+import           Database.Redis.RedisError           (RedisClientError (..),
+                                                      RedisFailure (..),
+                                                      RedisLifecycleFailure (..),
+                                                      redisFailureFromException,
+                                                      redisFailureToException)
 import           Database.Redis.Resp                 (RespData)
 
 -- | Exception thrown when a terminally closed multiplexer pool is used.
 data MultiplexPoolException = MultiplexPoolClosed
   deriving (Eq, Show, Typeable)
 
-instance Exception MultiplexPoolException
+instance Exception MultiplexPoolException where
+  toException = redisFailureToException
+  fromException = redisFailureFromException
+
+instance RedisFailure MultiplexPoolException where
+  redisFailure MultiplexPoolClosed = RedisLifecycleError RedisClientClosed
 
 -- | Per-node multiplexer group with its own round-robin counter.
 -- Keeping the counter per-node eliminates cross-node CAS contention
