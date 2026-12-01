@@ -47,7 +47,7 @@ data RunState = RunState
     allowHighScaleFill         :: Bool,
     dataGBs                    :: Int,
     flush                      :: Bool,
-    flushConfirmation          :: Maybe String,
+    forceFlush                 :: Bool,
     serial                     :: Bool,
     numConnections             :: Maybe Int,
     useCluster                 :: Bool,
@@ -74,7 +74,7 @@ defaultRunState = RunState
   , allowHighScaleFill = False
   , dataGBs = 0
   , flush = False
-  , flushConfirmation = Nothing
+  , forceFlush = False
   , serial = False
   , numConnections = Just 2
   , useCluster = False

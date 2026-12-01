@@ -110,8 +110,8 @@ options =
     Option [] ["allow-insecure-plaintext-auth"] (NoArg (\opt -> return $ opt {allowInsecurePlaintextAuth = True})) "Allow credentials over plaintext and emit a warning",
     Option [] ["verbose-pinned-proxy-traffic"] (NoArg (\opt -> return $ opt {pinnedProxyVerboseTraffic = True})) "Emit per-request pinned-proxy payload previews (debug only)",
     Option ['d'] ["data"] (ReqArg (setInt "Data amount" (\value opt -> opt {dataGBs = value})) "GBs") "Random data amount to send in GB",
-    Option ['f'] ["flush"] (NoArg (\opt -> return $ opt {flush = True})) "Request a destructive FLUSHALL; requires confirmation",
-    Option [] ["confirm-flush"] (ReqArg (\arg opt -> return $ opt {flushConfirmation = Just arg}) "TARGET") "Non-interactive acknowledgement of the exact displayed flush target",
+    Option ['f'] ["flush"] (NoArg (\opt -> return $ opt {flush = True})) "Request a destructive FLUSHALL; asks y/N first",
+    Option [] ["force-flush"] (NoArg (\opt -> return $ opt {flush = True, forceFlush = True})) "Like --flush, but without the y/N prompt (needed without a terminal)",
     Option ['s'] ["serial"] (NoArg (\opt -> return $ opt {serial = True})) "Run in serial mode (no concurrency)",
     Option ['n'] ["connections"] (ReqArg (setInt "Connection count" (\value opt -> opt {numConnections = Just value})) "NUM") "Number of parallel connections per process (default: 2; maximum: 16 without --allow-high-scale-fill)",
     Option ['c'] ["cluster"] (NoArg (\opt -> return $ opt {useCluster = True})) "Use Redis Cluster mode",
@@ -274,7 +274,7 @@ fill state = do
       masterCount
   when (flush state) $ do
     let target = canonicalFlushTarget (host state) (port state) (useTLS state) (useCluster state)
-    confirmation <- confirmFlush (flushConfirmation state) target
+    confirmation <- confirmFlush (forceFlush state) target
     case confirmation of
       Left message -> hPutStrLn stderr message >> exitFailure
       Right ()     -> pure ()

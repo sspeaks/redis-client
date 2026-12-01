@@ -1,5 +1,6 @@
 module Main where
 
+import           Data.List         (isInfixOf)
 import           FlushConfirmation
 import           Test.Hspec
 
@@ -21,22 +22,23 @@ main = hspec $ do
   describe "confirmation policy" $ do
     let target = "redis://localhost:6379?tls=false&scope=single-node"
 
-    it "rejects a missing non-interactive acknowledgement" $
-      nonInteractiveConfirmation Nothing target `shouldSatisfy` isLeft
+    it "refuses a non-interactive flush without --force-flush" $
+      nonInteractiveConfirmation False target `shouldSatisfy` isLeft
 
-    it "rejects a mismatched non-interactive acknowledgement" $
-      nonInteractiveConfirmation (Just "redis://localhost:6380?tls=false&scope=single-node") target
-        `shouldSatisfy` isLeft
+    it "names --force-flush when refusing a non-interactive flush" $
+      nonInteractiveConfirmation False target
+        `shouldSatisfy` either ("--force-flush" `isInfixOf`) (const False)
 
-    it "accepts only an exact non-interactive acknowledgement" $
-      nonInteractiveConfirmation (Just target) target `shouldBe` Right ()
+    it "accepts a non-interactive flush with --force-flush" $
+      nonInteractiveConfirmation True target `shouldBe` Right ()
 
-    it "rejects interactive EOF cancellation and mismatched input" $ do
-      interactiveConfirmation Nothing target `shouldSatisfy` isLeft
-      interactiveConfirmation (Just "no") target `shouldSatisfy` isLeft
+    it "accepts y and yes in any case, ignoring surrounding spaces" $
+      mapM_ (\answer -> interactiveConfirmation (Just answer) target `shouldBe` Right ())
+        ["y", "Y", "yes", "YES", "Yes", "  y  "]
 
-    it "accepts an exact interactive response" $
-      interactiveConfirmation (Just target) target `shouldBe` Right ()
+    it "cancels on EOF, an empty answer, no, or anything else" $
+      mapM_ (\answer -> interactiveConfirmation answer target `shouldSatisfy` isLeft)
+        [Nothing, Just "", Just "n", Just "no", Just "N", Just "yep", Just target]
 
 isLeft :: Either a b -> Bool
 isLeft (Left _) = True

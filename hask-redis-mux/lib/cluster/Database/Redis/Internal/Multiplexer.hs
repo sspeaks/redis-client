@@ -11,10 +11,10 @@
 -- 'submitCommand'; the FIFO ordering guarantee of Redis pipelining ensures
 -- correct response demultiplexing without message IDs.
 --
--- Each submitted command gets a 'ResponseMailbox': the place the reader thread
+-- Each submitted command gets a 'ResponseChannel': the place the reader thread
 -- delivers that command's response. The multiplexer owns a pool of reusable
--- mailboxes sized by 'multiplexerMailboxRetention'; callers never create or
--- pass one. (A response mailbox is unrelated to a cluster hash slot.)
+-- channels sized by 'multiplexerChannelRetention'; callers never create or
+-- pass one. (A response channel is unrelated to a cluster hash slot.)
 --
 -- @
 -- mux <- createMultiplexer conn recv
@@ -28,7 +28,7 @@ module Database.Redis.Internal.Multiplexer
   , MultiplexerConfig (..)
   , MultiplexerStats (..)
   , MultiplexerException (..)
-  , ResponseMailbox
+  , ResponseChannel
   , defaultMultiplexerConfig
   , createMultiplexer
   , createMultiplexerWithConfig
@@ -39,7 +39,7 @@ module Database.Redis.Internal.Multiplexer
   , submitCommandBatch
   , submitCommandAsync
   , awaitResponse
-  , sameResponseMailbox
+  , sameResponseChannel
   , destroyMultiplexer
   , isMultiplexerAlive
   ) where
@@ -110,16 +110,16 @@ data MultiplexerConfig = MultiplexerConfig
     -- ^ Most commands outstanding at once, queued plus in flight.
   , multiplexerWriterBatchLimit :: !Int
     -- ^ Most commands the writer sends in one batch.
-  , multiplexerMailboxRetention :: !Int
-    -- ^ Most idle response mailboxes the multiplexer keeps for reuse.
+  , multiplexerChannelRetention :: !Int
+    -- ^ Most idle response channels the multiplexer keeps for reuse.
   }
 
 data MultiplexerStats = MultiplexerStats
   { muxStatsAdmissionLimit     :: !Int
   , muxStatsWriterBatchLimit   :: !Int
-  , muxStatsMailboxRetention   :: !Int
-  , muxStatsRetainedMailboxes  :: !Int
-    -- ^ Idle response mailboxes currently kept for reuse.
+  , muxStatsChannelRetention   :: !Int
+  , muxStatsRetainedChannels   :: !Int
+    -- ^ Idle response channels currently kept for reuse.
   , muxStatsOutstanding        :: !Int
   , muxStatsPeakOutstanding    :: !Int
   , statsCurrentQueuedCommands :: !Int
@@ -130,100 +130,100 @@ data MultiplexerStats = MultiplexerStats
   deriving (Eq, Show)
 
 -- | Production defaults (ADR-0001): bound outstanding commands to 4,096, each
--- writer drain to 512 commands, and idle response mailboxes to 256.
+-- writer drain to 512 commands, and idle response channels to 256.
 defaultMultiplexerConfig :: MultiplexerConfig
 defaultMultiplexerConfig = MultiplexerConfig
   { multiplexerAdmissionLimit = 4096
   , multiplexerWriterBatchLimit = 512
-  , multiplexerMailboxRetention = 256
+  , multiplexerChannelRetention = 256
   }
 
--- | Response mailbox: where the reader delivers one command's response.
+-- | Response channel: where the reader delivers one command's response.
 -- The reader writes the result to the IORef, then signals the MVar.
 -- The caller waits on the MVar, then reads the IORef.
 -- This avoids the heavier MVar write+wakeup pattern for the result itself.
--- A mailbox records the pool stripe it returns to, so releasing it needs no
+-- A channel records the pool stripe it returns to, so releasing it needs no
 -- pool argument.
-data ResponseMailbox = ResponseMailbox
-  { mailboxResult    :: !(IORef (Maybe (Either SomeException RespData)))
-  , mailboxSignal    :: !(MVar ())
-  , mailboxStripe    :: !(IORef [ResponseMailbox])
-  , mailboxStripeCap :: !Int
+data ResponseChannel = ResponseChannel
+  { channelResult    :: !(IORef (Maybe (Either SomeException RespData)))
+  , channelSignal    :: !(MVar ())
+  , channelStripe    :: !(IORef [ResponseChannel])
+  , channelStripeCap :: !Int
   }
 
-instance Eq ResponseMailbox where
-  left == right = mailboxSignal left == mailboxSignal right
+instance Eq ResponseChannel where
+  left == right = channelSignal left == channelSignal right
 
--- | Test and diagnostics identity for a pooled response mailbox.
-sameResponseMailbox :: ResponseMailbox -> ResponseMailbox -> Bool
-sameResponseMailbox = (==)
+-- | Test and diagnostics identity for a pooled response channel.
+sameResponseChannel :: ResponseChannel -> ResponseChannel -> Bool
+sameResponseChannel = (==)
 
--- | Striped pool of pre-allocated response mailboxes, owned by one
+-- | Striped pool of pre-allocated response channels, owned by one
 -- multiplexer. Uses multiple IORef-based stacks indexed by capability (core)
 -- to reduce CAS contention between threads on different cores.
-data MailboxPool = MailboxPool
-  { mpStripes    :: !(V.Vector (IORef [ResponseMailbox]))
+data ChannelPool = ChannelPool
+  { mpStripes    :: !(V.Vector (IORef [ResponseChannel]))
   , mpStripeCaps :: !(V.Vector Int)
   , mpNumStripes :: !Int
   }
 
--- | Create a striped pool retaining at most @n@ mailboxes across all stripes.
-newMailboxPool :: Int -> IO MailboxPool
-newMailboxPool n = do
+-- | Create a striped pool retaining at most @n@ channels across all stripes.
+newChannelPool :: Int -> IO ChannelPool
+newChannelPool n = do
   let numStripes = 16
       retentionCap = max 1 n
-      (perStripe, extraMailboxes) = retentionCap `divMod` numStripes
+      (perStripe, extraChannels) = retentionCap `divMod` numStripes
       stripeCaps = V.generate numStripes $ \index ->
-        perStripe + if index < extraMailboxes then 1 else 0
+        perStripe + if index < extraChannels then 1 else 0
   stripes <- V.mapM (const $ newIORef []) stripeCaps
   V.forM_ (V.zip stripes stripeCaps) $ \(stripe, stripeCap) -> do
-    mailboxes <- mapM (const $ newMailbox stripe stripeCap) [1..stripeCap]
-    writeIORef stripe mailboxes
-  return $ MailboxPool stripes stripeCaps numStripes
+    channels <- mapM (const $ newChannel stripe stripeCap) [1..stripeCap]
+    writeIORef stripe channels
+  return $ ChannelPool stripes stripeCaps numStripes
 
-newMailbox :: IORef [ResponseMailbox] -> Int -> IO ResponseMailbox
-newMailbox stripe stripeCap = do
+newChannel :: IORef [ResponseChannel] -> Int -> IO ResponseChannel
+newChannel stripe stripeCap = do
   r <- newIORef Nothing
   s <- newEmptyMVar
-  return $ ResponseMailbox r s stripe stripeCap
-{-# INLINE newMailbox #-}
+  return $ ResponseChannel r s stripe stripeCap
+{-# INLINE newChannel #-}
 
--- | Acquire a mailbox from the current capability's stripe, or allocate a
+-- | Acquire a channel from the current capability's stripe, or allocate a
 -- fresh one homed on that stripe if it is empty. Resets the result to Nothing.
-acquireMailbox :: MailboxPool -> IO ResponseMailbox
-acquireMailbox pool = do
+acquireChannel :: ChannelPool -> IO ResponseChannel
+acquireChannel pool = do
   tid <- myThreadId
   (cap, _) <- GHC.threadCapability tid
   let !index = cap `mod` mpNumStripes pool
       stripe = mpStripes pool V.! index
-  mMailbox <- atomicModifyIORef' stripe $ \case
+  mChannel <- atomicModifyIORef' stripe $ \case
     []     -> ([], Nothing)
     (x:xs) -> (xs, Just x)
-  case mMailbox of
-    Just mailbox -> do
-      writeIORef (mailboxResult mailbox) Nothing
-      return mailbox
-    Nothing -> newMailbox stripe (mpStripeCaps pool V.! index)
-{-# INLINE acquireMailbox #-}
+  case mChannel of
+    Just channel -> do
+      writeIORef (channelResult channel) Nothing
+      return channel
+    Nothing -> newChannel stripe (mpStripeCaps pool V.! index)
+{-# INLINE acquireChannel #-}
 
--- | Return a mailbox to its home stripe for reuse, unless the stripe is full.
-releaseMailbox :: ResponseMailbox -> IO ()
-releaseMailbox mailbox =
-  atomicModifyIORef' (mailboxStripe mailbox) $ \mailboxes ->
-    if length mailboxes < mailboxStripeCap mailbox
-      then (mailbox : mailboxes, ())
-      else (mailboxes, ())
-{-# INLINE releaseMailbox #-}
+-- | Return a channel to its home stripe for reuse, unless the stripe is full.
+releaseChannel :: ResponseChannel -> IO ()
+releaseChannel channel =
+  atomicModifyIORef' (channelStripe channel) $ \channels ->
+    if length channels < channelStripeCap channel
+      then (channel : channels, ())
+      else (channels, ())
+{-# INLINE releaseChannel #-}
 
--- | Number of idle mailboxes currently retained for reuse.
-retainedMailboxCount :: MailboxPool -> IO Int
-retainedMailboxCount pool =
+-- | Number of idle channels currently retained for reuse.
+retainedChannelCount :: ChannelPool -> IO Int
+retainedChannelCount pool =
   sum <$> mapM (fmap length . readIORef) (V.toList $ mpStripes pool)
 
--- | A command waiting to be sent, paired with a response mailbox.
+-- | A command waiting to be sent, paired with a response channel.
 data PendingCommand = PendingCommand
   { pcBuilder :: !Builder.Builder
-  , pcMailbox :: !ResponseMailbox
+  , pcChannel :: !ResponseChannel
   }
 
 data AdmissionControl = AdmissionControl
@@ -366,7 +366,7 @@ removeAdmissionWaiter waiter = go Seq.empty
 sameAdmissionWaiter :: AdmissionWaiter -> AdmissionWaiter -> Bool
 sameAdmissionWaiter left right = awSignal left == awSignal right
 
--- | SPSC queue for pending response mailboxes.
+-- | SPSC queue for pending response channels.
 -- Writer is sole producer, reader is sole consumer.
 -- Uses IORef + MVar signaling instead of STM TQueue.
 data PendingQueue = PendingQueue
@@ -376,9 +376,9 @@ data PendingQueue = PendingQueue
   }
 
 data PendingQueueState = PendingQueueState
-  { pqsQueued      :: !(Seq ResponseMailbox)
+  { pqsQueued      :: !(Seq ResponseChannel)
   , pqsQueuedCount :: !Int
-  , pqsActive      :: !(Seq ResponseMailbox)
+  , pqsActive      :: !(Seq ResponseChannel)
   , pqsActiveCount :: !Int
   }
 
@@ -389,15 +389,15 @@ newPendingQueue = do
   signal <- newEmptyMVar
   return $ PendingQueue state highWater signal
 
--- | Enqueue a Seq of response mailboxes directly (avoids Seq.fromList conversion).
-pendingEnqueueSeq :: PendingQueue -> Seq ResponseMailbox -> IO ()
-pendingEnqueueSeq pq newMailboxes = do
-  let queuedCount = Seq.length newMailboxes
+-- | Enqueue a Seq of response channels directly (avoids Seq.fromList conversion).
+pendingEnqueueSeq :: PendingQueue -> Seq ResponseChannel -> IO ()
+pendingEnqueueSeq pq newChannels = do
+  let queuedCount = Seq.length newChannels
   current <- atomicModifyIORef' (pqState pq) $ \state ->
     let updatedQueued = pqsQueuedCount state + queuedCount
         currentTotal = updatedQueued + pqsActiveCount state
     in ( state
-           { pqsQueued = pqsQueued state <> newMailboxes
+           { pqsQueued = pqsQueued state <> newChannels
            , pqsQueuedCount = updatedQueued
            }
        , currentTotal
@@ -406,32 +406,32 @@ pendingEnqueueSeq pq newMailboxes = do
   void $ tryPutMVar (pqSignal pq) ()
 {-# INLINE pendingEnqueueSeq #-}
 
--- | Dequeue one response mailbox (reader thread only — single consumer).
+-- | Dequeue one response channel (reader thread only — single consumer).
 -- Blocks if empty.
-pendingDequeue :: PendingQueue -> IO ResponseMailbox
+pendingDequeue :: PendingQueue -> IO ResponseChannel
 pendingDequeue pq = do
-  mMailbox <- atomicModifyIORef' (pqState pq) $ \state ->
+  mChannel <- atomicModifyIORef' (pqState pq) $ \state ->
     case Seq.viewl (pqsQueued state) of
       Seq.EmptyL -> (state, Nothing)
-      mailbox Seq.:< rest ->
+      channel Seq.:< rest ->
         ( state
             { pqsQueued = rest
             , pqsQueuedCount = pqsQueuedCount state - 1
-            , pqsActive = pqsActive state Seq.|> mailbox
+            , pqsActive = pqsActive state Seq.|> channel
             , pqsActiveCount = pqsActiveCount state + 1
             }
-        , Just mailbox
+        , Just channel
         )
-  case mMailbox of
-    Just mailbox -> return mailbox
+  case mChannel of
+    Just channel -> return channel
     Nothing -> do
       takeMVar (pqSignal pq)
       pendingDequeue pq
 {-# INLINE pendingDequeue #-}
 
--- | Non-blocking dequeue of up to N response mailboxes.
+-- | Non-blocking dequeue of up to N response channels.
 -- Returns empty Seq if none available.
-pendingDequeueUpTo :: PendingQueue -> Int -> IO (Seq ResponseMailbox)
+pendingDequeueUpTo :: PendingQueue -> Int -> IO (Seq ResponseChannel)
 pendingDequeueUpTo pq n = do
   atomicModifyIORef' (pqState pq) $ \state ->
     let (taken, rest) = Seq.splitAt n (pqsQueued state)
@@ -446,7 +446,7 @@ pendingDequeueUpTo pq n = do
        )
 {-# INLINE pendingDequeueUpTo #-}
 
--- | Remove the oldest reader-owned mailbox after it has been completed.
+-- | Remove the oldest reader-owned channel after it has been completed.
 pendingCompleteOne :: PendingQueue -> IO ()
 pendingCompleteOne pq =
   atomicModifyIORef' (pqState pq) $ \state ->
@@ -461,13 +461,13 @@ pendingCompleteOne pq =
         )
 {-# INLINE pendingCompleteOne #-}
 
--- | Drain all queued and reader-owned mailboxes (for error propagation).
-pendingDrainAll :: PendingQueue -> IO [ResponseMailbox]
+-- | Drain all queued and reader-owned channels (for error propagation).
+pendingDrainAll :: PendingQueue -> IO [ResponseChannel]
 pendingDrainAll pq = do
-  mailboxes <- atomicModifyIORef' (pqState pq) $ \state ->
-    let allMailboxes = pqsActive state <> pqsQueued state
-    in (PendingQueueState Seq.empty 0 Seq.empty 0, allMailboxes)
-  return $ foldr (:) [] mailboxes
+  channels <- atomicModifyIORef' (pqState pq) $ \state ->
+    let allChannels = pqsActive state <> pqsQueued state
+    in (PendingQueueState Seq.empty 0 Seq.empty 0, allChannels)
+  return $ foldr (:) [] channels
 
 updateHighWater :: IORef Int -> Int -> IO ()
 updateHighWater highWater current =
@@ -617,7 +617,7 @@ commandDrainAll cq =
 -- | A multiplexer wrapping a single Redis connection.
 data Multiplexer = Multiplexer
   { muxConfig       :: !MultiplexerConfig
-  , muxMailboxes    :: !MailboxPool
+  , muxChannels     :: !ChannelPool
   , muxAdmission    :: !AdmissionControl
   , muxCommandQueue :: !CommandQueue
   , muxPendingQueue :: !PendingQueue
@@ -688,7 +688,7 @@ createMultiplexerWithConfig config conn recv = mask_ $ do
     `onException` (closeTransport transport `catch` \(_ :: SomeException) -> return ())
   where
     build transport = do
-      mailboxes    <- newMailboxPool (multiplexerMailboxRetention config)
+      channels    <- newChannelPool (multiplexerChannelRetention config)
       admission    <- newAdmissionControl (multiplexerAdmissionLimit config)
       cmdQueue     <- newCommandQueue
       pendingQueue <- newPendingQueue
@@ -718,7 +718,7 @@ createMultiplexerWithConfig config conn recv = mask_ $ do
           readMVar readerDone
 
       return $ Multiplexer
-        config mailboxes admission cmdQueue pendingQueue writerId readerId writerDone readerDone
+        config channels admission cmdQueue pendingQueue writerId readerId writerDone readerDone
         alive lifecycle destroyLock transport
 
 -- | Acquire a connected transport and transfer it to a multiplexer without an
@@ -754,13 +754,13 @@ readMultiplexerStats mux = do
   pendingState <- readIORef (pqState $ muxPendingQueue mux)
   queueHighWater <- readIORef (cqHighWater $ muxCommandQueue mux)
   inFlightHighWater <- readIORef (pqHighWater $ muxPendingQueue mux)
-  retained <- retainedMailboxCount (muxMailboxes mux)
+  retained <- retainedChannelCount (muxChannels mux)
   return $
     MultiplexerStats
       { muxStatsAdmissionLimit = multiplexerAdmissionLimit (muxConfig mux)
       , muxStatsWriterBatchLimit = multiplexerWriterBatchLimit (muxConfig mux)
-      , muxStatsMailboxRetention = multiplexerMailboxRetention (muxConfig mux)
-      , muxStatsRetainedMailboxes = retained
+      , muxStatsChannelRetention = multiplexerChannelRetention (muxConfig mux)
+      , muxStatsRetainedChannels = retained
       , muxStatsOutstanding =
           outstanding
       , muxStatsPeakOutstanding =
@@ -781,60 +781,60 @@ multiplexerDestroyed = toException $ MultiplexerDead "Multiplexer destroyed"
 releaseAdmission :: Multiplexer -> Int -> IO ()
 releaseAdmission mux = admissionRelease (muxAdmission mux)
 
--- | Admit, acquire mailboxes for, and atomically enqueue a non-empty list of
+-- | Admit, acquire channels for, and atomically enqueue a non-empty list of
 -- commands. Every submit path goes through here. Must run masked; @restore@
 -- unmasks only the wait for admission. On failure all admission and
--- mailboxes are given back before the exception propagates. Returns the
--- mailboxes in submission order.
+-- channels are given back before the exception propagates. Returns the
+-- channels in submission order.
 enqueueCommands
   :: (forall a. IO a -> IO a)
   -> Multiplexer
   -> Int
   -> [Builder.Builder]
-  -> IO [ResponseMailbox]
+  -> IO [ResponseChannel]
 enqueueCommands restore mux commandCount builders = do
   admitted <- restore $ admissionAcquire (muxAdmission mux) commandCount
   unless admitted $ throwIO multiplexerDestroyed
-  (pending, mailboxes) <- pairWithMailboxes (muxMailboxes mux) builders
+  (pending, channels) <- pairWithChannels (muxChannels mux) builders
     `onException` releaseAdmission mux commandCount
   let giveBack = do
-        mapM_ releaseMailbox mailboxes
+        mapM_ releaseChannel channels
         releaseAdmission mux commandCount
   accepted <- commandEnqueue (muxCommandQueue mux) commandCount pending
     `onException` giveBack
   unless accepted $ do
     giveBack
     throwIO multiplexerDestroyed
-  return mailboxes
+  return channels
 {-# INLINE enqueueCommands #-}
 
--- | Give each command a mailbox, returning those already acquired if one
+-- | Give each command a channel, returning those already acquired if one
 -- acquisition fails. The single-command case skips the list bookkeeping.
-pairWithMailboxes
-  :: MailboxPool
+pairWithChannels
+  :: ChannelPool
   -> [Builder.Builder]
-  -> IO ([PendingCommand], [ResponseMailbox])
-pairWithMailboxes pool [builder] = do
-  mailbox <- acquireMailbox pool
-  return ([PendingCommand builder mailbox], [mailbox])
-pairWithMailboxes pool builders = go [] builders
+  -> IO ([PendingCommand], [ResponseChannel])
+pairWithChannels pool [builder] = do
+  channel <- acquireChannel pool
+  return ([PendingCommand builder channel], [channel])
+pairWithChannels pool builders = go [] builders
   where
     go acquired [] =
       let pending = reverse acquired
-      in return (pending, map pcMailbox pending)
+      in return (pending, map pcChannel pending)
     go acquired (builder : rest) = do
-      mailbox <- acquireMailbox pool
-        `onException` mapM_ (releaseMailbox . pcMailbox) acquired
-      go (PendingCommand builder mailbox : acquired) rest
-{-# INLINE pairWithMailboxes #-}
+      channel <- acquireChannel pool
+        `onException` mapM_ (releaseChannel . pcChannel) acquired
+      go (PendingCommand builder channel : acquired) rest
+{-# INLINE pairWithChannels #-}
 
 -- | Submit a pre-encoded RESP command and block until its response arrives.
 submitCommand :: Multiplexer -> Builder.Builder -> IO RespData
 submitCommand mux cmdBuilder = mask $ \restore -> do
-  mailboxes <- enqueueCommands restore mux 1 [cmdBuilder]
-  case mailboxes of
-    [mailbox] -> restore $ awaitResponse mailbox
-    _         -> throwIO $ MultiplexerDead "Expected one response mailbox"
+  channels <- enqueueCommands restore mux 1 [cmdBuilder]
+  case channels of
+    [channel] -> restore $ awaitResponse channel
+    _         -> throwIO $ MultiplexerDead "Expected one response channel"
 {-# INLINE submitCommand #-}
 
 -- | Submit several commands as one batch and block until every response
@@ -847,45 +847,45 @@ submitCommand mux cmdBuilder = mask $ \restore -> do
 submitCommandBatch :: Multiplexer -> [Builder.Builder] -> IO [RespData]
 submitCommandBatch _ [] = return []
 submitCommandBatch mux builders = mask $ \restore -> do
-  mailboxes <- enqueueCommands restore mux (length builders) builders
-  awaitAll restore mailboxes
+  channels <- enqueueCommands restore mux (length builders) builders
+  awaitAll restore channels
   where
     awaitAll _ [] = return []
-    awaitAll restore (mailbox : rest) = do
-      resp <- restore (awaitResponse mailbox)
+    awaitAll restore (channel : rest) = do
+      resp <- restore (awaitResponse channel)
         `onException` mapM_ releaseAfterSignal rest
       (resp :) <$> awaitAll restore rest
 
--- | Submit a command without waiting: enqueue it and return its mailbox.
--- The caller must later call 'awaitResponse' on the mailbox.
-submitCommandAsync :: Multiplexer -> Builder.Builder -> IO ResponseMailbox
+-- | Submit a command without waiting: enqueue it and return its channel.
+-- The caller must later call 'awaitResponse' on the channel.
+submitCommandAsync :: Multiplexer -> Builder.Builder -> IO ResponseChannel
 submitCommandAsync mux cmdBuilder = mask $ \restore -> do
-  mailboxes <- enqueueCommands restore mux 1 [cmdBuilder]
-  case mailboxes of
-    [mailbox] -> return mailbox
-    _         -> throwIO $ MultiplexerDead "Expected one response mailbox"
+  channels <- enqueueCommands restore mux 1 [cmdBuilder]
+  case channels of
+    [channel] -> return channel
+    _         -> throwIO $ MultiplexerDead "Expected one response channel"
 {-# INLINE submitCommandAsync #-}
 
--- | Wait for a submitted command's response and return the mailbox to its
+-- | Wait for a submitted command's response and return the channel to its
 -- multiplexer's pool. If the wait is interrupted, a reaper thread returns the
--- mailbox only after its response or failure arrives, so it is never reused
+-- channel only after its response or failure arrives, so it is never reused
 -- early.
-awaitResponse :: ResponseMailbox -> IO RespData
-awaitResponse mailbox = mask $ \restore -> do
-  restore (takeMVar (mailboxSignal mailbox))
-    `onException` releaseAfterSignal mailbox
-  mResult <- readIORef (mailboxResult mailbox)
-  releaseMailbox mailbox
+awaitResponse :: ResponseChannel -> IO RespData
+awaitResponse channel = mask $ \restore -> do
+  restore (takeMVar (channelSignal channel))
+    `onException` releaseAfterSignal channel
+  mResult <- readIORef (channelResult channel)
+  releaseChannel channel
   case mResult of
     Just (Right resp) -> return resp
     Just (Left e)     -> throwIO e
-    Nothing           -> throwIO $ MultiplexerDead "Response mailbox empty after signal"
+    Nothing           -> throwIO $ MultiplexerDead "Response channel empty after signal"
 
-releaseAfterSignal :: ResponseMailbox -> IO ()
-releaseAfterSignal mailbox = do
+releaseAfterSignal :: ResponseChannel -> IO ()
+releaseAfterSignal channel = do
   _ <- forkIO $ mask_ $ do
-    takeMVar (mailboxSignal mailbox)
-    releaseMailbox mailbox
+    takeMVar (channelSignal channel)
+    releaseChannel channel
   return ()
 
 -- | Tear down the multiplexer: kill both threads and fail all pending commands.
@@ -910,14 +910,14 @@ destroyMultiplexer mux =
       readMVar (muxReaderDone mux)
       transportResult <- readMVar transportDone
 
-      -- Queue drains and mailbox completion are bounded, non-blocking operations.
+      -- Queue drains and channel completion are bounded, non-blocking operations.
       -- Keeping this tail uninterruptible prevents ownership from being lost
-      -- between removing a mailbox from lifecycle tracking and signaling it.
+      -- between removing a channel from lifecycle tracking and signaling it.
       uninterruptibleMask_ $ do
         commands <- commandDrainAll (muxCommandQueue mux)
         pending <- pendingDrainAll (muxPendingQueue mux)
-        forM_ commands $ \pc -> failMailbox (muxAdmission mux) (pcMailbox pc) multiplexerDestroyed
-        forM_ pending $ \mailbox -> failMailbox (muxAdmission mux) mailbox multiplexerDestroyed
+        forM_ commands $ \pc -> failChannel (muxAdmission mux) (pcChannel pc) multiplexerDestroyed
+        forM_ pending $ \channel -> failChannel (muxAdmission mux) channel multiplexerDestroyed
         writeIORef (muxLifecycle mux) MultiplexerDestroyed
 
       either throwIO return transportResult
@@ -926,7 +926,7 @@ destroyMultiplexer mux =
 isMultiplexerAlive :: Multiplexer -> IO Bool
 isMultiplexerAlive = readIORef . muxAlive
 
--- Writer thread: drains command queue, pushes response mailboxes onto pending
+-- Writer thread: drains command queue, pushes response channels onto pending
 -- queue (in IO, not STM), and sends batched bytes over the wire.
 writerLoop
   :: (Client client)
@@ -956,9 +956,9 @@ writerLoop transferLock batchLimit cmdQueue pendingQueue conn admission alive = 
                     extra <- commandTopUpActiveBatch cmdQueue (max 1 batchLimit - length batch0)
                     return (batch0 <> extra)
                   else return batch0
-              -- Single-pass: extract mailboxes (as Seq) and build the combined Builder
-              let (!mailboxes, !builder) = foldl'
-                    (\(!sAcc, !bAcc) pc -> (sAcc Seq.|> pcMailbox pc, bAcc <> pcBuilder pc))
+              -- Single-pass: extract channels (as Seq) and build the combined Builder
+              let (!channels, !builder) = foldl'
+                    (\(!sAcc, !bAcc) pc -> (sAcc Seq.|> pcChannel pc, bAcc <> pcBuilder pc))
                     (Seq.empty, mempty)
                     batch
 
@@ -975,16 +975,16 @@ writerLoop transferLock batchLimit cmdQueue pendingQueue conn admission alive = 
                   transferred <- withMVar transferLock $ \() -> mask_ $ do
                     stillAlive <- readIORef alive
                     when stillAlive $ do
-                      pendingEnqueueSeq pendingQueue mailboxes
+                      pendingEnqueueSeq pendingQueue channels
                       commandBatchTransferred cmdQueue
                     return stillAlive
                   when transferred go
                 Left (e :: SomeException) ->
                   failMultiplexerQueues transferLock admission cmdQueue pendingQueue alive e
 
--- Reader thread: pops response mailboxes from the pending queue and fills
+-- Reader thread: pops response channels from the pending queue and fills
 -- them with decoded RESP responses. When the buffer contains additional
--- data after decoding, batch-dequeues more mailboxes and decodes in a tight
+-- data after decoding, batch-dequeues more channels and decodes in a tight
 -- inner loop to reduce per-response dequeue overhead.
 readerLoop
   :: MVar ()
@@ -1003,64 +1003,64 @@ readerLoop transferLock admission cmdQueue pendingQueue recv alive = go BS.empty
       if not isAlive
         then return ()
         else do
-          mailbox <- pendingDequeue pendingQueue
-          feed mailbox Seq.empty (decode buffer)
+          channel <- pendingDequeue pendingQueue
+          feed channel Seq.empty (decode buffer)
 
-    -- Tight inner loop: buffer has data, grab available mailboxes and decode
+    -- Tight inner loop: buffer has data, grab available channels and decode
     -- without blocking on empty queue. Falls back to outer loop when
-    -- no more mailboxes are available or buffer is exhausted.
+    -- no more channels are available or buffer is exhausted.
     drainBuffer !buffer = do
       isAlive <- readIORef alive
       if not isAlive
         then return ()
         else do
-          extraMailboxes <- pendingDequeueUpTo pendingQueue 128
-          case Seq.viewl extraMailboxes of
-            Seq.EmptyL -> go buffer  -- no mailboxes ready, back to outer loop
-            firstMailbox Seq.:< restMailboxes ->
-              feed firstMailbox restMailboxes (decode buffer)
+          extraChannels <- pendingDequeueUpTo pendingQueue 128
+          case Seq.viewl extraChannels of
+            Seq.EmptyL -> go buffer  -- no channels ready, back to outer loop
+            firstChannel Seq.:< restChannels ->
+              feed firstChannel restChannels (decode buffer)
 
-    -- Fill one mailbox, reading more bytes until its frame is complete, then
-    -- move on to the remaining dequeued mailboxes.
-    feed !mailbox !remaining (DecodeDone !resp !remainder) = do
-      completePendingMailbox admission pendingQueue mailbox (Right resp)
+    -- Fill one channel, reading more bytes until its frame is complete, then
+    -- move on to the remaining dequeued channels.
+    feed !channel !remaining (DecodeDone !resp !remainder) = do
+      completePendingChannel admission pendingQueue channel (Right resp)
       case Seq.viewl remaining of
         Seq.EmptyL ->
           if BS.null remainder
             then go remainder
             else drainBuffer remainder
-        nextMailbox Seq.:< restMailboxes ->
-          feed nextMailbox restMailboxes (decode remainder)
-    feed !mailbox !remaining (DecodeMore continue) = do
+        nextChannel Seq.:< restChannels ->
+          feed nextChannel restChannels (decode remainder)
+    feed !channel !remaining (DecodeMore continue) = do
       moreResult <- try recv
       case moreResult of
         Left (e :: SomeException) ->
           failMultiplexerQueues transferLock admission cmdQueue pendingQueue alive e
-        Right moreData -> feed mailbox remaining (continue moreData)
-    feed !_mailbox !_remaining (DecodeFailed DecodeEndOfInput) = do
+        Right moreData -> feed channel remaining (continue moreData)
+    feed !_channel !_remaining (DecodeFailed DecodeEndOfInput) = do
       let !e = toException MultiplexerConnectionClosed
       failMultiplexerQueues transferLock admission cmdQueue pendingQueue alive e
-    feed !_mailbox !_remaining (DecodeFailed err) = do
+    feed !_channel !_remaining (DecodeFailed err) = do
       let !e = toException $ MultiplexerParseError (renderDecodeError err)
       failMultiplexerQueues transferLock admission cmdQueue pendingQueue alive e
 
--- | Remove a reader-owned mailbox from lifecycle tracking and complete it without
+-- | Remove a reader-owned channel from lifecycle tracking and complete it without
 -- allowing teardown to interrupt the handoff between those two operations.
-completePendingMailbox
+completePendingChannel
   :: AdmissionControl
   -> PendingQueue
-  -> ResponseMailbox
+  -> ResponseChannel
   -> Either SomeException RespData
   -> IO ()
-completePendingMailbox admission pendingQueue mailbox result = mask_ $ do
+completePendingChannel admission pendingQueue channel result = mask_ $ do
   pendingCompleteOne pendingQueue
-  completed <- storeMailboxResult mailbox result
+  completed <- storeChannelResult channel result
   when completed $ do
     admissionRelease admission 1
-    signalMailboxCompletion mailbox
-{-# INLINE completePendingMailbox #-}
+    signalChannelCompletion channel
+{-# INLINE completePendingChannel #-}
 
--- | Close admission and fail every mailbox still owned by either worker queue.
+-- | Close admission and fail every channel still owned by either worker queue.
 failMultiplexerQueues
   :: MVar ()
   -> AdmissionControl
@@ -1078,29 +1078,29 @@ failMultiplexerQueues transferLock admission cmdQueue pendingQueue alive e =
     void $ admissionClose admission
     commands <- commandDrainAll cmdQueue
     pending <- pendingDrainAll pendingQueue
-    forM_ commands $ \pc -> failMailbox admission (pcMailbox pc) failure
-    forM_ pending $ \mailbox -> failMailbox admission mailbox failure
+    forM_ commands $ \pc -> failChannel admission (pcChannel pc) failure
+    forM_ pending $ \channel -> failChannel admission channel failure
 
--- | Store a response mailbox result at most once.
-storeMailboxResult :: ResponseMailbox -> Either SomeException RespData -> IO Bool
-storeMailboxResult mailbox result = do
-  completed <- atomicModifyIORef' (mailboxResult mailbox) $ \current ->
+-- | Store a response channel result at most once.
+storeChannelResult :: ResponseChannel -> Either SomeException RespData -> IO Bool
+storeChannelResult channel result = do
+  completed <- atomicModifyIORef' (channelResult channel) $ \current ->
     case current of
       Nothing -> (Just result, True)
       Just _  -> (current, False)
   return completed
-{-# INLINE storeMailboxResult #-}
+{-# INLINE storeChannelResult #-}
 
--- | Signal a response mailbox once its bookkeeping is fully committed.
-signalMailboxCompletion :: ResponseMailbox -> IO ()
-signalMailboxCompletion mailbox = void $ tryPutMVar (mailboxSignal mailbox) ()
-{-# INLINE signalMailboxCompletion #-}
+-- | Signal a response channel once its bookkeeping is fully committed.
+signalChannelCompletion :: ResponseChannel -> IO ()
+signalChannelCompletion channel = void $ tryPutMVar (channelSignal channel) ()
+{-# INLINE signalChannelCompletion #-}
 
--- | Fail a response mailbox with an exception.
-failMailbox :: AdmissionControl -> ResponseMailbox -> SomeException -> IO ()
-failMailbox admission mailbox e = do
-  completed <- storeMailboxResult mailbox (Left e)
+-- | Fail a response channel with an exception.
+failChannel :: AdmissionControl -> ResponseChannel -> SomeException -> IO ()
+failChannel admission channel e = do
+  completed <- storeChannelResult channel (Left e)
   when completed $ do
     admissionRelease admission 1
-    signalMailboxCompletion mailbox
-{-# INLINE failMailbox #-}
+    signalChannelCompletion channel
+{-# INLINE failChannel #-}

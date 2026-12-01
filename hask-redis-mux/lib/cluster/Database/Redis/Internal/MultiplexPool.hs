@@ -22,7 +22,7 @@ module Database.Redis.Internal.MultiplexPool
   , submitToNode
   , submitToNodeWithAsking
   , submitToNodeAsync
-  , ResponseMailbox
+  , ResponseChannel
   , awaitResponse
   , getMultiplexPoolMuxStats
   , closeMultiplexPool
@@ -49,7 +49,7 @@ import           Database.Redis.Cluster              (NodeAddress (..))
 import           Database.Redis.Connector            (Connector)
 import           Database.Redis.Internal.Multiplexer (Multiplexer,
                                                       MultiplexerStats,
-                                                      ResponseMailbox,
+                                                      ResponseChannel,
                                                       awaitResponse,
                                                       createMultiplexerFromConnectorWithHandoffHook,
                                                       destroyMultiplexer,
@@ -165,13 +165,13 @@ submitToNodeWithAsking pool addr askingBuilder cmdBuilder = do
 {-# INLINE submitToNodeWithAsking #-}
 
 -- | Async version of submitToNode: enqueue the command and return its
--- 'ResponseMailbox'. Caller must later call 'awaitResponse' on it.
+-- 'ResponseChannel'. Caller must later call 'awaitResponse' on it.
 submitToNodeAsync
   :: (Client client)
   => MultiplexPool client
   -> NodeAddress
   -> Builder.Builder
-  -> IO ResponseMailbox
+  -> IO ResponseChannel
 submitToNodeAsync pool addr cmdBuilder = do
   mux <- getMultiplexer pool addr
   submitCommandAsync mux cmdBuilder

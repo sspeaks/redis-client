@@ -109,16 +109,16 @@ main = hspec $ do
       args `shouldContain` ["--allow-insecure-plaintext-auth"]
       unwords args `shouldSatisfy` not . isInfixOf syntheticJwt
 
-    it "does not let child processes inherit a flush request or confirmation" $ do
+    it "does not let child processes inherit a flush request or --force-flush" $ do
       let state = defaultRunState
             { host = "localhost"
             , flush = True
-            , flushConfirmation = Just "redis://localhost:6379?tls=false&scope=single-node"
+            , forceFlush = True
             }
           args = buildChildArgs state 0 1
       args `shouldSatisfy` (\values -> "-f" `notElem` values)
       args `shouldSatisfy` (\values -> "--flush" `notElem` values)
-      args `shouldSatisfy` (\values -> "--confirm-flush" `notElem` values)
+      args `shouldSatisfy` (\values -> "--force-flush" `notElem` values)
 
     it "propagates high-scale authorization and the parent process count" $ do
       let state = defaultRunState

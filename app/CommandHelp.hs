@@ -62,8 +62,8 @@ renderCommandHelp =
          , "Flush confirmation:"
          , "  Standalone target: redis://HOST:PORT?tls=true|false&scope=single-node"
          , "  Cluster target:   redis+cluster://HOST:PORT?tls=true|false&scope=all-primaries"
-         , "  In a terminal, --flush prompts for the exact displayed target."
-         , "  Without a terminal, --confirm-flush must exactly match that target."
+         , "  In a terminal, --flush shows the target and asks y/N; only y or yes continues."
+         , "  --force-flush skips the prompt. Without a terminal, --flush alone is refused."
          , "  With --processes > 1, only the parent confirms and flushes once before spawning children."
          , ""
          , "Examples:"
@@ -96,10 +96,10 @@ renderReadmeCliReference =
       ++ [ ""
          , "#### Flush confirmation"
          , ""
-         , "- `--flush` is intent only. The client never sends `FLUSHALL` without an exact confirmation target."
+         , "- `--flush` asks first. The client never sends `FLUSHALL` without a `y`/`yes` answer or `--force-flush`."
          , "- Standalone target: `redis://HOST:PORT?tls=true|false&scope=single-node`"
          , "- Cluster target: `redis+cluster://HOST:PORT?tls=true|false&scope=all-primaries`"
-         , "- In a terminal, the client prompts for the exact displayed target. In non-interactive automation, pass that exact value with `--confirm-flush`."
+         , "- In a terminal, the client shows the target and asks `Continue? [y/N]`. Without a terminal, `--flush` alone is refused; use `--force-flush`, which also skips the prompt in a terminal."
          , "- With `--processes N` for `N > 1`, only the parent process confirms and flushes once before spawning children."
          , ""
          , "#### Representative examples"
@@ -119,7 +119,7 @@ modeDocs =
   , ModeDoc
       { modeName = "fill"
       , modePurpose = "Load random data for testing."
-      , modeNotes = "Supports destructive flushes only with exact confirmation."
+      , modeNotes = "Supports destructive flushes only after a y/N confirmation or `--force-flush`."
       }
   , ModeDoc
       { modeName = "tunn"
@@ -183,12 +183,12 @@ optionDocs =
   , OptionDoc
       { optionFlags = "`-f`, `--flush`"
       , optionApplies = "`fill`"
-      , optionDetails = "Request `FLUSHALL` before filling, or perform a flush-only run when `--data` is omitted. Requires exact confirmation."
+      , optionDetails = "Request `FLUSHALL` before filling, or perform a flush-only run when `--data` is omitted. Asks y/N first."
       }
   , OptionDoc
-      { optionFlags = "`--confirm-flush TARGET`"
+      { optionFlags = "`--force-flush`"
       , optionApplies = "`fill`"
-      , optionDetails = "Exact non-interactive acknowledgement for `--flush`. Required whenever stdin is not a terminal."
+      , optionDetails = "Same as `--flush`, without the y/N prompt. Required whenever stdin is not a terminal."
       }
   , OptionDoc
       { optionFlags = "`-s`, `--serial`"
@@ -264,7 +264,7 @@ exampleCommands =
   , "redis-client cli -h localhost"
   , "redis-client cli -h localhost -c"
   , "redis-client fill -h localhost -d 5 --pipeline 4096 --key-size 128 --value-size 1024"
-  , "redis-client fill -h localhost -f --confirm-flush 'redis://localhost:6379?tls=false&scope=single-node'"
+  , "redis-client fill -h localhost --force-flush"
   , "redis-client fill -h redis1.local -c -d 10 -n 4 -P 2"
   , "redis-client tunn -h redis1.local -t -c --tunnel-mode smart"
   , "redis-client tunn -h redis1.local -c --tunnel-mode pinned --verbose-pinned-proxy-traffic"

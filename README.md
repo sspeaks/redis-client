@@ -49,7 +49,7 @@ The CLI reference below is kept in parity with `redis-client --help`.
 | Mode | Purpose | Notes |
 | --- | --- | --- |
 | `cli` | Interactive Redis REPL. | Standalone by default; add `--cluster` for cluster seed-node routing. |
-| `fill` | Load random data for testing. | Supports destructive flushes only with exact confirmation. |
+| `fill` | Load random data for testing. | Supports destructive flushes only after a y/N confirmation or `--force-flush`. |
 | `tunn` | Start the proxy/tunnel entrypoint. | Standalone mode requires `--tls`; cluster mode supports `smart` and `pinned`. |
 | `bench` | Measure cluster throughput. | Requires `--cluster` and emits a JSON summary to stdout. |
 
@@ -66,8 +66,8 @@ The CLI reference below is kept in parity with `redis-client --help`.
 | `-c`, `--cluster` | `cli`, `fill`, `tunn`, `bench` | Enable Redis Cluster behavior. Required for `bench`; optional for the other modes. |
 | `--verbose-pinned-proxy-traffic` | `tunn` | Enable opt-in pinned-proxy request/response payload previews for debugging. Default: off. |
 | `-d`, `--data GBs` | `fill` | Random data size in GiB. Required unless `--flush` is the only requested action. |
-| `-f`, `--flush` | `fill` | Request `FLUSHALL` before filling, or perform a flush-only run when `--data` is omitted. Requires exact confirmation. |
-| `--confirm-flush TARGET` | `fill` | Exact non-interactive acknowledgement for `--flush`. Required whenever stdin is not a terminal. |
+| `-f`, `--flush` | `fill` | Request `FLUSHALL` before filling, or perform a flush-only run when `--data` is omitted. Asks y/N first. |
+| `--force-flush` | `fill` | Same as `--flush`, without the y/N prompt. Required whenever stdin is not a terminal. |
 | `-s`, `--serial` | `fill` | Disable concurrent fill workers and run the fill loop serially. |
 | `-n`, `--connections NUM` | `fill`, `bench` | Parallel worker count. Default: 2. In `fill`, this is standalone connections or cluster threads per node; in `bench`, this is benchmark worker threads. |
 | `--key-size BYTES` | `fill`, `bench` | Key size. Default: 512 bytes. Range: 1-65536. |
@@ -89,10 +89,10 @@ The CLI reference below is kept in parity with `redis-client --help`.
 
 #### Flush confirmation
 
-- `--flush` is intent only. The client never sends `FLUSHALL` without an exact confirmation target.
+- `--flush` asks first. The client never sends `FLUSHALL` without a `y`/`yes` answer or `--force-flush`.
 - Standalone target: `redis://HOST:PORT?tls=true|false&scope=single-node`
 - Cluster target: `redis+cluster://HOST:PORT?tls=true|false&scope=all-primaries`
-- In a terminal, the client prompts for the exact displayed target. In non-interactive automation, pass that exact value with `--confirm-flush`.
+- In a terminal, the client shows the target and asks `Continue? [y/N]`. Without a terminal, `--flush` alone is refused; use `--force-flush`, which also skips the prompt in a terminal.
 - With `--processes N` for `N > 1`, only the parent process confirms and flushes once before spawning children.
 
 #### Representative examples
@@ -102,7 +102,7 @@ redis-client --help
 redis-client cli -h localhost
 redis-client cli -h localhost -c
 redis-client fill -h localhost -d 5 --pipeline 4096 --key-size 128 --value-size 1024
-redis-client fill -h localhost -f --confirm-flush 'redis://localhost:6379?tls=false&scope=single-node'
+redis-client fill -h localhost --force-flush
 redis-client fill -h redis1.local -c -d 10 -n 4 -P 2
 redis-client tunn -h redis1.local -t -c --tunnel-mode smart
 redis-client tunn -h redis1.local -c --tunnel-mode pinned --verbose-pinned-proxy-traffic
@@ -157,38 +157,35 @@ being exceeded, not an automatic performance optimization.
 
 ### Flush confirmation details
 
-`--flush` is deliberately insufficient, including for localhost. In a terminal,
-the client displays the canonical target and requires it to be typed exactly.
-For non-interactive automation, pass that same target to `--confirm-flush`.
-Standalone targets use
-`redis://HOST:PORT?tls=true|false&scope=single-node`; cluster targets use
-`redis+cluster://HOST:PORT?tls=true|false&scope=all-primaries`. `PORT` is the
-effective port (6379 plaintext or 6380 TLS when omitted), and an IPv6 host is
-written in brackets (for example, `[2001:db8::1]`). The `--tls` flag controls
-the connection; `tls=true` records that choice in the target. Cluster
-confirmation explicitly covers FLUSHALL on every primary.
+In a terminal, `--flush` shows the target and asks before connecting:
 
-In an interactive terminal, the exact displayed target must be typed. EOF
-(including Ctrl-D) or any mismatch cancels the operation before connecting.
-When stdin is not a terminal, no prompt is available: `--confirm-flush` is
-required and must exactly equal the canonical target. With `--processes N`
-for `N > 1`, only the parent process confirms and performs one flush before
-spawning children; child processes receive no flush request and never repeat
-the confirmation.
+```text
+DANGER: --flush will issue FLUSHALL against redis://localhost:6379?tls=false&scope=single-node. Continue? [y/N]
+```
+
+Only `y` or `yes` (any case) continues. EOF (including Ctrl-D), an empty
+answer or anything else cancels the operation before connecting. Standalone
+targets read `redis://HOST:PORT?tls=true|false&scope=single-node`; cluster
+targets read `redis+cluster://HOST:PORT?tls=true|false&scope=all-primaries`,
+because a cluster flush runs FLUSHALL on every primary. `PORT` is the
+effective port (6379 plaintext or 6380 TLS when omitted).
+
+`--force-flush` means `--flush` without the prompt. When stdin is not a
+terminal there is no one to ask, so `--flush` alone is refused and
+`--force-flush` is required. With `--processes N` for `N > 1`, only the
+parent process confirms and performs one flush before spawning children;
+child processes receive no flush request and never repeat the confirmation.
 
 ```sh
 # Non-interactive standalone flush
-redis-client fill -h localhost --flush \
-  --confirm-flush 'redis://localhost:6379?tls=false&scope=single-node'
+redis-client fill -h localhost --force-flush
 
 # Non-interactive cluster flush
-redis-client fill -h redis1.local -c --flush \
-  --confirm-flush 'redis+cluster://redis1.local:6379?tls=false&scope=all-primaries'
+redis-client fill -h redis1.local -c --force-flush
 ```
 
-For CI, use an explicitly disposable Redis fixture and keep the exact target
-in the command. This example has no credentials, publishes only to loopback on
-port 16379, waits at most 30 seconds for Redis to answer `PING`, prints its
+For CI, use an explicitly disposable Redis fixture. This example has no
+credentials, publishes only to loopback on port 16379, waits at most 30 seconds for Redis to answer `PING`, prints its
 logs on a readiness failure, and always removes its uniquely named fixture:
 
 ```sh
@@ -215,8 +212,7 @@ if [ "$ready" != true ]; then
   exit 1
 fi
 
-redis-client fill -h 127.0.0.1 -p 16379 -f \
-  --confirm-flush 'redis://127.0.0.1:16379?tls=false&scope=single-node'
+redis-client fill -h 127.0.0.1 -p 16379 --force-flush
 ```
 
 ### Credential handling
