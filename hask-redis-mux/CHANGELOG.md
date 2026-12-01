@@ -56,6 +56,21 @@
         to those, as from Redis older than 7.2, are ignored.
     *   `ConnectionPhase` gains `ConnectorSetup`, reported when a connector
         with an unknown transport is still running at the deadline.
+*   **Opt-in standalone reconnect**
+    *   `StandaloneConfig` gains `standaloneReconnect :: Maybe
+        StandaloneReconnect`, `Nothing` by default, so existing clients still
+        never reconnect (ADR-0007). Code that builds `StandaloneConfig` with
+        record syntax must set the new field; updating
+        `defaultStandaloneConfig` needs no change.
+    *   With `Just defaultStandaloneReconnect` (or a custom policy), the
+        command that saw a transport failure still returns
+        `RedisTransportError`, and the next command reconnects before it
+        runs, once for all concurrent callers, with exponential backoff and an
+        attempt limit. Once the attempts run out the client stays dead until
+        closed. Cancellation never reconnects and close stays terminal. See
+        ADR-0009.
+    *   New exports: `StandaloneReconnect (..)`, `defaultStandaloneReconnect`
+        and `reconnectBackoffDelays`.
 *   **One failure classifier for every runner**
     *   `Database.Redis.RedisError` adds `classifyRedisFailure`, used by
         `runRedis`, `runStandaloneClient`, `runRedisCommandClient` and the
