@@ -109,7 +109,6 @@ isRight = either (const False) (const True)
 main :: IO ()
 main = hspec $ describe "ConnectionPool lifecycle" $ do
   it "recovers capacity when connector acquisition is cancelled" $ do
-    pool <- createPool testPoolConfig
     connectionCount <- newIORef (0 :: Int)
     closeCount <- newIORef (0 :: Int)
     connectorStarted <- newEmptyMVar
@@ -121,15 +120,16 @@ main = hspec $ describe "ConnectionPool lifecycle" $ do
           if attempt == 1
             then putMVar connectorStarted () >> takeMVar releaseConnector
             else return $ MockConnected attempt closeCount
+    pool <- createPool testPoolConfig connector
 
     (firstResult, cancelFirst) <- forkResult $
-      withConnection pool node connector $ \_ -> return ()
+      withConnection pool node $ \_ -> return ()
     expectWithin (takeMVar connectorStarted)
     cancelFirst
     firstOutcome <- expectWithin (takeMVar firstResult)
     firstOutcome `shouldSatisfy` either (const True) (const False)
 
-    expectWithin (withConnection pool node connector $ \_ -> return ())
+    expectWithin (withConnection pool node $ \_ -> return ())
     readIORef connectionCount `shouldReturn` 2
     getConnectionPoolStats pool node
       `shouldReturn` ConnectionPoolStats 1 1 0
@@ -152,10 +152,10 @@ main = hspec $ describe "ConnectionPool lifecycle" $ do
               (atomicModifyIORef' closeCount $ \count -> (count + 1, ()))
             return $ MockConnected 1 closeCount
 
-      pool <- createPool config
+      pool <- createPool config connector
       started <- getMonotonicTimeNSec
       result <- (Exception.try $
-        withConnection pool node connector $ \_ -> return ())
+        withConnection pool node $ \_ -> return ())
         :: IO (Either SomeException ())
       finished <- getMonotonicTimeNSec
       let elapsedSeconds =
@@ -181,17 +181,17 @@ main = hspec $ describe "ConnectionPool lifecycle" $ do
     ]
 
   it "removes cancelled saturated waiters before direct handoff" $ do
-    pool <- createPool testPoolConfig
     (connector, connectionCount, closeCount) <- createCountingConnector
+    pool <- createPool testPoolConfig connector
     holderStarted <- newEmptyMVar
     releaseHolder <- newEmptyMVar
     (holderResult, _) <- forkResult $
-      withConnection pool node connector $ \_ ->
+      withConnection pool node $ \_ ->
         putMVar holderStarted () >> takeMVar releaseHolder
     expectWithin (takeMVar holderStarted)
 
     (cancelledResult, cancelWaiterThread) <- forkResult $
-      withConnection pool node connector $ \_ -> return ()
+      withConnection pool node $ \_ -> return ()
     expectWithin (awaitWaiters pool 1)
     cancelWaiterThread
     cancelledOutcome <- expectWithin (takeMVar cancelledResult)
@@ -199,7 +199,7 @@ main = hspec $ describe "ConnectionPool lifecycle" $ do
     expectWithin (awaitWaiters pool 0)
 
     (laterResult, _) <- forkResult $
-      withConnection pool node connector $ \_ -> return ()
+      withConnection pool node $ \_ -> return ()
     expectWithin (awaitWaiters pool 1)
     putMVar releaseHolder ()
     holderOutcome <- expectWithin (takeMVar holderResult)
@@ -214,12 +214,12 @@ main = hspec $ describe "ConnectionPool lifecycle" $ do
     readIORef closeCount `shouldReturn` 1
 
   it "cannot lose a connection when cancellation waits behind return accounting" $ do
-    pool <- createPool testPoolConfig
     (connector, connectionCount, closeCount) <- createCountingConnector
+    pool <- createPool testPoolConfig connector
     actionStarted <- newEmptyMVar
     releaseAction <- newEmptyMVar
     (ownerResult, cancelOwner) <- forkResult $
-      withConnection pool node connector $ \_ ->
+      withConnection pool node $ \_ ->
         putMVar actionStarted () >> takeMVar releaseAction
     expectWithin (takeMVar actionStarted)
 
@@ -234,7 +234,7 @@ main = hspec $ describe "ConnectionPool lifecycle" $ do
     expectWithin (takeMVar cancellationFinished)
     _ <- expectWithin (takeMVar ownerResult)
 
-    expectWithin (withConnection pool node connector $ \_ -> return ())
+    expectWithin (withConnection pool node $ \_ -> return ())
     readIORef connectionCount `shouldReturn` 1
     getConnectionPoolStats pool node
       `shouldReturn` ConnectionPoolStats 1 1 0
@@ -243,17 +243,17 @@ main = hspec $ describe "ConnectionPool lifecycle" $ do
 
   it "recovers a direct handoff when the selected waiter is cancelled" $
     replicateM_ 25 $ do
-      pool <- createPool testPoolConfig
       (connector, connectionCount, closeCount) <- createCountingConnector
+      pool <- createPool testPoolConfig connector
       holderStarted <- newEmptyMVar
       releaseHolder <- newEmptyMVar
       (holderResult, _) <- forkResult $
-        withConnection pool node connector $ \_ ->
+        withConnection pool node $ \_ ->
           putMVar holderStarted () >> takeMVar releaseHolder
       expectWithin (takeMVar holderStarted)
 
       (waiterResult, cancelSelectedWaiter) <- forkResult $
-        withConnection pool node connector $ \_ -> return ()
+        withConnection pool node $ \_ -> return ()
       expectWithin (awaitWaiters pool 1)
 
       nodes <- readIORef (poolConnections pool)
@@ -268,7 +268,7 @@ main = hspec $ describe "ConnectionPool lifecycle" $ do
       holderOutcome `shouldSatisfy` isRight
       waiterOutcome <- expectWithin (takeMVar waiterResult)
       waiterOutcome `shouldSatisfy` either (const True) (const False)
-      expectWithin (withConnection pool node connector $ \_ -> return ())
+      expectWithin (withConnection pool node $ \_ -> return ())
 
       readIORef connectionCount `shouldReturn` 1
       getConnectionPoolStats pool node
@@ -277,17 +277,17 @@ main = hspec $ describe "ConnectionPool lifecycle" $ do
       readIORef closeCount `shouldReturn` 1
 
   it "hands saturated waiters off in FIFO order" $ do
-      pool <- createPool testPoolConfig
       (connector, _, closeCount) <- createCountingConnector
+      pool <- createPool testPoolConfig connector
       holderStarted <- newEmptyMVar
       releaseHolder <- newEmptyMVar
       completionOrder <- newIORef ([] :: [Int])
       (holderResult, _) <- forkResult $
-        withConnection pool node connector $ \_ ->
+        withConnection pool node $ \_ ->
           putMVar holderStarted () >> takeMVar releaseHolder
       expectWithin (takeMVar holderStarted)
       waiters <- forM [1 .. 8 :: Int] $ \waiterIndex -> do
-        waiter <- forkResult $ withConnection pool node connector $ \_ ->
+        waiter <- forkResult $ withConnection pool node $ \_ ->
           atomicModifyIORef' completionOrder $ \completed ->
             (completed <> [waiterIndex], ())
         expectWithin (awaitWaiters pool waiterIndex)
@@ -300,16 +300,16 @@ main = hspec $ describe "ConnectionPool lifecycle" $ do
       readIORef closeCount `shouldReturn` 1
 
   it "wakes every saturated waiter when the pool closes" $ do
-      pool <- createPool testPoolConfig
       (connector, _, closeCount) <- createCountingConnector
+      pool <- createPool testPoolConfig connector
       holderStarted <- newEmptyMVar
       releaseHolder <- newEmptyMVar
       (holderResult, _) <- forkResult $
-        withConnection pool node connector $ \_ ->
+        withConnection pool node $ \_ ->
           putMVar holderStarted () >> takeMVar releaseHolder
       expectWithin (takeMVar holderStarted)
       waiters <- forM [1 .. 8 :: Int] $ \_ ->
-        forkResult $ withConnection pool node connector $ \_ -> return ()
+        forkResult $ withConnection pool node $ \_ -> return ()
       expectWithin (awaitWaiters pool 8)
       closePool pool
       mapM_ (\(result, _) -> do
@@ -323,17 +323,17 @@ main = hspec $ describe "ConnectionPool lifecycle" $ do
 
   it "does not hand a returned connection to a waiter after terminal close" $
     replicateM_ 25 $ do
-      pool <- createPool testPoolConfig
       (connector, _, closeCount) <- createCountingConnector
+      pool <- createPool testPoolConfig connector
       holderStarted <- newEmptyMVar
       releaseHolder <- newEmptyMVar
       (holderResult, _) <- forkResult $
-        withConnection pool node connector $ \_ ->
+        withConnection pool node $ \_ ->
           putMVar holderStarted () >> takeMVar releaseHolder
       expectWithin (takeMVar holderStarted)
 
       (waiterResult, _) <- forkResult $
-        withConnection pool node connector $ \_ -> return ()
+        withConnection pool node $ \_ -> return ()
       expectWithin (awaitWaiters pool 1)
 
       nodes <- readIORef (poolConnections pool)
@@ -354,21 +354,20 @@ main = hspec $ describe "ConnectionPool lifecycle" $ do
       readIORef closeCount `shouldReturn` 1
 
   it "checks out an independent node while another node state is locked" $ do
-      pool <- createPool testPoolConfig
       (connector, connectionCount, closeCount) <- createCountingConnector
-      expectWithin (withConnection pool node connector $ \_ -> return ())
+      pool <- createPool testPoolConfig connector
+      expectWithin (withConnection pool node $ \_ -> return ())
       nodes <- readIORef (poolConnections pool)
       nodeState <- maybe (fail "expected a node pool") return (Map.lookup node nodes)
       state <- takeMVar nodeState
       let otherNode = NodeAddress "127.0.0.2" 6379
-      expectWithin (withConnection pool otherNode connector $ \_ -> return ())
+      expectWithin (withConnection pool otherNode $ \_ -> return ())
       putMVar nodeState state
       readIORef connectionCount `shouldReturn` 2
       closePool pool
       readIORef closeCount `shouldReturn` 2
 
   it "preserves cancellation while an independent transport close finishes" $ do
-    pool <- createPool testPoolConfig
     actionStarted <- newEmptyMVar
     releaseAction <- newEmptyMVar
     closeStarted <- newEmptyMVar
@@ -376,9 +375,10 @@ main = hspec $ describe "ConnectionPool lifecycle" $ do
     closeFinished <- newEmptyMVar
     let connector _ =
           return $ BlockingCloseConnected closeStarted releaseClose closeFinished
+    pool <- createPool testPoolConfig connector
 
     (ownerResult, cancelOwner) <- forkResult $
-      withConnection pool node connector $ \_ ->
+      withConnection pool node $ \_ ->
         putMVar actionStarted () >> takeMVar releaseAction
     expectWithin (takeMVar actionStarted)
     closePool pool
@@ -391,17 +391,17 @@ main = hspec $ describe "ConnectionPool lifecycle" $ do
     expectWithin (takeMVar closeFinished)
 
   it "preserves accounting after a saturated cancellation storm" $ do
-    pool <- createPool testPoolConfig
     (connector, connectionCount, closeCount) <- createCountingConnector
+    pool <- createPool testPoolConfig connector
     holderStarted <- newEmptyMVar
     releaseHolder <- newEmptyMVar
     (holderResult, _) <- forkResult $
-      withConnection pool node connector $ \_ ->
+      withConnection pool node $ \_ ->
         putMVar holderStarted () >> takeMVar releaseHolder
     expectWithin (takeMVar holderStarted)
 
     waiters <- forM [1 .. 64 :: Int] $ \_ ->
-      forkResult $ withConnection pool node connector $ \_ -> return ()
+      forkResult $ withConnection pool node $ \_ -> return ()
     expectWithin (awaitWaiters pool 64)
     mapM_ snd (take 32 waiters)
     mapM_ (expectWithin . takeMVar . fst) (take 32 waiters)
@@ -415,7 +415,7 @@ main = hspec $ describe "ConnectionPool lifecycle" $ do
       outcome `shouldSatisfy` isRight) (drop 32 waiters)
 
     replicateM_ 16 $
-      expectWithin (withConnection pool node connector $ \_ -> return ())
+      expectWithin (withConnection pool node $ \_ -> return ())
     readIORef connectionCount `shouldReturn` 1
     getConnectionPoolStats pool node
       `shouldReturn` ConnectionPoolStats 1 1 0
@@ -423,15 +423,15 @@ main = hspec $ describe "ConnectionPool lifecycle" $ do
     readIORef closeCount `shouldReturn` 1
 
   it "rejects checkout after close has linearized, including known nodes" $ do
-    pool <- createPool testPoolConfig
     (connector, connectionCount, closeCount) <- createCountingConnector
-    expectWithin (withConnection pool node connector $ \_ -> return ())
+    pool <- createPool testPoolConfig connector
+    expectWithin (withConnection pool node $ \_ -> return ())
 
     -- The node is already registered, so this specifically covers the former
     -- registry-clear versus cached-node checkout path.
     closePool pool
     outcome <- Exception.try
-      (withConnection pool node connector $ \_ -> return ())
+      (withConnection pool node $ \_ -> return ())
       :: IO (Either SomeException ())
     outcome `shouldSatisfy` \case
       Left err -> Exception.fromException err == Just ConnectionPoolClosed

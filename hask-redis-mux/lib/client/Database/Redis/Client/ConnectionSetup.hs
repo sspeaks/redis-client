@@ -21,6 +21,9 @@ data ConnectionPhase
   | Authentication
   | PlaintextConnectionSetup
   | TLSConnectionSetup
+  | ConnectorSetup
+    -- ^ A connector of unknown transport, which reports no finer phase, was
+    -- still running.
   deriving (Eq, Show)
 
 type PhaseSetter = ConnectionPhase -> IO ()

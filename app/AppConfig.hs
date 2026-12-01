@@ -1,6 +1,4 @@
-{-# LANGUAGE CPP               #-}
-{-# LANGUAGE DataKinds         #-}
-{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE DataKinds #-}
 
 module AppConfig
   ( RunState (..)
@@ -9,32 +7,28 @@ module AppConfig
   , plaintextAuthenticationPolicy
   , enforcePlaintextAuthenticationPolicy
   , warnIfInsecurePlaintextAuthentication
-  , clientLibraryName
-  , clientLibraryVersion
-  , authenticate
+  , runStateAuthentication
   , runCommandsAgainstTLSHost
   , runCommandsAgainstPlaintextHost
   ) where
 
-import           Control.Exception        (bracket, onException)
-import qualified Control.Monad.State      as State
-import           CredentialConfig         (resolveRedisPassword)
-import qualified Data.ByteString          as BS
-import qualified Data.ByteString.Char8    as BS8
-import           Data.Maybe               (fromMaybe)
-import           Database.Redis.Client    (Client (..), ConnectionPhase (..),
-                                           ConnectionStatus (..),
-                                           PlainTextClient, TLSClient,
-                                           connectPlaintextWithCleanup,
-                                           connectTLSWithCleanup)
-import           Database.Redis.Cluster   (NodeAddress (..))
-import           Database.Redis.Command   (ClientState (..),
-                                           RedisCommandClient (..),
-                                           RedisCommands (..))
-import           Database.Redis.Connector (ConnectionSupervisor (..),
-                                           withConnectionTimeoutSupervised)
-import           Database.Redis.Resp      (RespData (..))
-import           System.IO                (hPutStrLn, stderr)
+import           Control.Exception             (bracket)
+import qualified Control.Monad.State           as State
+import           CredentialConfig              (resolveRedisPassword)
+import qualified Data.ByteString               as BS
+import qualified Data.ByteString.Char8         as BS8
+import           Data.Maybe                    (fromMaybe)
+import           Database.Redis.Client         (Client (..),
+                                                ConnectionStatus (..),
+                                                PlainTextClient, TLSClient)
+import           Database.Redis.Cluster        (NodeAddress (..))
+import           Database.Redis.Cluster.Client (ClusterAuthentication (..))
+import           Database.Redis.Command        (ClientState (..),
+                                                RedisCommandClient (..))
+import           Database.Redis.Connector      (clusterPlaintextConnector,
+                                                clusterTLSConnector,
+                                                connectNode)
+import           System.IO                     (hPutStrLn, stderr)
 
 data RunState = RunState
   { host                       :: String,
@@ -118,18 +112,22 @@ warnIfInsecurePlaintextAuthentication state =
     Right Nothing        -> pure ()
     Right (Just warning) -> hPutStrLn stderr warning
 
-clientLibraryName :: BS.ByteString
-clientLibraryName = "hask-redis-mux"
+-- | The library authentication for the configured credentials: none without
+-- a password, @AUTH password@ for the @default@ user, and
+-- @HELLO 2 AUTH user password@ for a named ACL user.
+runStateAuthentication :: RunState -> Maybe ClusterAuthentication
+runStateAuthentication state
+  | null (password state) = Nothing
+  | username state == "default" =
+      Just $ ClusterPassword $ BS8.pack (password state)
+  | otherwise =
+      Just $ ClusterACL
+        (BS8.pack $ username state)
+        (BS8.pack $ password state)
 
-clientLibraryVersion :: BS.ByteString
-clientLibraryVersion = BS8.pack VERSION_hask_redis_mux
-
-authenticate :: (Client client) => String -> String -> RedisCommandClient client RespData
-authenticate _ [] = return $ RespSimpleString "OK"
-authenticate uname pwd = do
-  (_ :: RespData) <- auth (BS8.pack uname) (BS8.pack pwd)
-  (_ :: RespData) <- clientSetInfo ["LIB-NAME", clientLibraryName]
-  clientSetInfo ["LIB-VER", clientLibraryVersion]
+-- | Seconds allowed for connecting, TLS and authentication together.
+connectionDeadlineSeconds :: Int
+connectionDeadlineSeconds = 300
 
 runCommandsAgainstTLSHost :: RunState -> RedisCommandClient TLSClient a -> IO a
 runCommandsAgainstTLSHost st action = do
@@ -148,46 +146,12 @@ runCommandsAgainstPlaintextHost st action = do
 
 connectTLSHost :: RunState -> IO (TLSClient 'Connected)
 connectTLSHost st =
-  withConnectionTimeoutSupervised 300 DNSResolution
-    (\supervisor _ -> do
-      client <- connectTLSWithCleanup
-        (setConnectionPhase supervisor)
-        (registerSetupCleanup supervisor)
-        (host st)
-        (host st)
-        (port st)
-      authenticateConnected st supervisor client)
-    endpoint
-  where
-    endpoint = NodeAddress (host st) $ fromMaybe 6380 (port st)
+  connectNode connectionDeadlineSeconds (runStateAuthentication st)
+    (clusterTLSConnector (host st))
+    (NodeAddress (host st) $ fromMaybe 6380 (port st))
 
 connectPlaintextHost :: RunState -> IO (PlainTextClient 'Connected)
 connectPlaintextHost st =
-  withConnectionTimeoutSupervised 300 DNSResolution
-    (\supervisor _ -> do
-      client <- connectPlaintextWithCleanup
-        (setConnectionPhase supervisor)
-        (registerSetupCleanup supervisor)
-        (host st)
-        (port st)
-      authenticateConnected st supervisor client)
-    endpoint
-  where
-    endpoint = NodeAddress (host st) $ fromMaybe 6379 (port st)
-
-authenticateConnected
-  :: (Client client)
-  => RunState
-  -> ConnectionSupervisor client
-  -> client 'Connected
-  -> IO (client 'Connected)
-authenticateConnected st supervisor client = do
-  cleanup <- registerConnectedTransport supervisor client
-  setConnectionPhase supervisor Authentication
-  (do
-      _ <- State.evalStateT
-        (unRedisCommandClient $
-          authenticate (username st) (password st))
-        (ClientState client BS.empty)
-      return client)
-    `onException` cleanup
+  connectNode connectionDeadlineSeconds (runStateAuthentication st)
+    clusterPlaintextConnector
+    (NodeAddress (host st) $ fromMaybe 6379 (port st))

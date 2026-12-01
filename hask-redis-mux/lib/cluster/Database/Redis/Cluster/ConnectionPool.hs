@@ -4,6 +4,11 @@
 
 -- | Thread-safe connection pool for managing Redis connections.
 --
+-- The pool owns its connector. 'createPool' wraps it once with the
+-- configured setup deadline (and 'createPoolWithAuthentication' adds
+-- authentication inside that same deadline), so every connection the pool
+-- opens is bounded exactly once.
+--
 -- Connections are created lazily and managed per-node. Each call to
 -- 'withConnection' checks out an exclusive connection for the caller,
 -- preventing RESP protocol interleaving between threads. Connections
@@ -19,36 +24,44 @@ module Database.Redis.Cluster.ConnectionPool
     ConnectionPoolStats (..),
     PoolConfig (..),
     createPool,
+    createPoolWithAuthentication,
     withConnection,
-    withConnectionBounded,
     getConnectionPoolStats,
     closePool,
   )
 where
 
-import           Control.Concurrent        (forkIOWithUnmask)
-import           Control.Concurrent.MVar   (MVar, modifyMVarMasked,
-                                            newEmptyMVar, newMVar, putMVar,
-                                            readMVar, takeMVar, withMVar)
-import           Control.Exception         (Exception (..), SomeException, mask,
-                                            mask_, onException, throwIO,
-                                            toException, try,
-                                            uninterruptibleMask_)
-import           Control.Monad             (forM_)
-import           Data.IORef                (IORef, atomicModifyIORef', newIORef,
-                                            readIORef, writeIORef)
-import           Data.Map.Strict           (Map)
-import qualified Data.Map.Strict           as Map
-import           Data.Typeable             (Typeable)
-import           Database.Redis.Client     (Client (..), ConnectionStatus (..))
-import           Database.Redis.Cluster    (NodeAddress (..))
-import           Database.Redis.Connector  (ConnectionPhase (..), Connector,
-                                            withConnectionTimeout)
-import           Database.Redis.RedisError (RedisClientError (..),
-                                            RedisFailure (..),
-                                            RedisLifecycleFailure (..),
-                                            redisFailureFromException,
-                                            redisFailureToException)
+import           Control.Concurrent                (forkIOWithUnmask)
+import           Control.Concurrent.MVar           (MVar, modifyMVarMasked,
+                                                    newEmptyMVar, newMVar,
+                                                    putMVar, readMVar, takeMVar,
+                                                    withMVar)
+import           Control.Exception                 (Exception (..),
+                                                    SomeException, mask, mask_,
+                                                    onException, throwIO,
+                                                    toException, try,
+                                                    uninterruptibleMask_)
+import           Control.Monad                     (forM_)
+import           Data.IORef                        (IORef, atomicModifyIORef',
+                                                    newIORef, readIORef,
+                                                    writeIORef)
+import           Data.Map.Strict                   (Map)
+import qualified Data.Map.Strict                   as Map
+import           Data.Typeable                     (Typeable)
+import           Database.Redis.Client             (Client (..),
+                                                    ConnectionStatus (..))
+import           Database.Redis.Cluster            (NodeAddress (..))
+import           Database.Redis.Internal.Connector (BoundedConnector,
+                                                    ClusterAuthentication,
+                                                    ConnectionPhase (..),
+                                                    ConnectionSetup (..),
+                                                    Connector, boundConnector,
+                                                    connectBounded)
+import           Database.Redis.RedisError         (RedisClientError (..),
+                                                    RedisFailure (..),
+                                                    RedisLifecycleFailure (..),
+                                                    redisFailureFromException,
+                                                    redisFailureToException)
 
 -- | Exception thrown when a terminally closed connection pool is used.
 data ConnectionPoolException = ConnectionPoolClosed
@@ -108,16 +121,54 @@ data ConnectionPool client = ConnectionPool
   , poolRegistryLock :: MVar ()
   , poolClosed       :: IORef Bool
   , poolConfig       :: PoolConfig
+  , poolConnector    :: BoundedConnector client
+    -- ^ The pool's connector, already bounded by the setup deadline.
   }
 
--- | Create a new empty connection pool.
--- Connections are created lazily when first requested.
-createPool :: PoolConfig -> IO (ConnectionPool client)
-createPool config = do
+-- | Create a new empty connection pool that opens connections with the given
+-- untimed connector. Each connection attempt is bounded by
+-- 'connectionTimeout'. Connections are created lazily when first requested.
+createPool
+  :: (Client client)
+  => PoolConfig
+  -> Connector client
+  -> IO (ConnectionPool client)
+createPool config = createPoolWithSetup config Nothing
+
+-- | Like 'createPool', but every new connection is authenticated before use,
+-- within the same setup deadline. A rejected credential throws
+-- 'Database.Redis.Cluster.Client.ClusterAuthenticationFailed' and the
+-- connection is aborted.
+createPoolWithAuthentication
+  :: (Client client)
+  => PoolConfig
+  -> ClusterAuthentication
+  -> Connector client
+  -> IO (ConnectionPool client)
+createPoolWithAuthentication config authentication =
+  createPoolWithSetup config (Just authentication)
+
+createPoolWithSetup
+  :: (Client client)
+  => PoolConfig
+  -> Maybe ClusterAuthentication
+  -> Connector client
+  -> IO (ConnectionPool client)
+createPoolWithSetup config authentication connector = do
   connections <- newIORef Map.empty
   registryLock <- newMVar ()
   closed <- newIORef False
-  return $ ConnectionPool connections registryLock closed config
+  return $ ConnectionPool connections registryLock closed config $
+    boundConnector setup connector
+  where
+    setup = ConnectionSetup
+      { setupTimeoutSeconds = connectionTimeout config
+      , setupPhase =
+          if useTLS config
+            then TLSConnectionSetup
+            else PlaintextConnectionSetup
+      , setupAuthentication = authentication
+      }
 
 -- | What to do after acquiring the MVar lock
 data CheckoutResult client
@@ -134,45 +185,25 @@ withConnection ::
   (Client client) =>
   ConnectionPool client ->
   NodeAddress ->
-  Connector client ->
   (client 'Connected -> IO a) ->
   IO a
-withConnection pool addr connector action = mask $ \restore -> do
-  conn <- checkoutConnection False pool addr connector restore
+withConnection pool addr action = mask $ \restore -> do
+  conn <- checkoutConnection pool addr restore
   result <- restore (action conn)
     `onException` discardConnection pool addr conn
   returnConnection pool addr conn
   return result
 {-# INLINE withConnection #-}
 
--- | Use a connector that already enforces the pool's complete setup deadline.
--- This avoids nesting a coarse pool timeout around a phase-aware connector.
-withConnectionBounded ::
-  (Client client) =>
-  ConnectionPool client ->
-  NodeAddress ->
-  Connector client ->
-  (client 'Connected -> IO a) ->
-  IO a
-withConnectionBounded pool addr connector action = mask $ \restore -> do
-  conn <- checkoutConnection True pool addr connector restore
-  result <- restore (action conn)
-    `onException` discardConnection pool addr conn
-  returnConnection pool addr conn
-  return result
-{-# INLINE withConnectionBounded #-}
-
 -- | Check out a connection from the pool. Creates a new one if none available
 -- and the max hasn't been reached. Blocks if pool is at capacity.
 checkoutConnection ::
   (Client client) =>
-  Bool ->
   ConnectionPool client ->
   NodeAddress ->
-  Connector client ->
   (forall a. IO a -> IO a) ->
   IO (client 'Connected)
-checkoutConnection connectorIsBounded pool addr connector restore = checkout
+checkoutConnection pool addr restore = checkout
   where
   checkout = do
     nodeState <- getOrCreateNodePool pool addr
@@ -221,16 +252,7 @@ checkoutConnection connectorIsBounded pool addr connector restore = checkout
     if not open
       then throwIO ConnectionPoolClosed
       else do
-        let phase =
-              if useTLS (poolConfig pool)
-                then TLSConnectionSetup
-                else PlaintextConnectionSetup
-            boundedConnector
-              | connectorIsBounded = connector
-              | otherwise =
-                  withConnectionTimeout
-                    (connectionTimeout $ poolConfig pool) phase connector
-        connResult <- try (restore $ boundedConnector addr)
+        connResult <- try (restore $ connectBounded (poolConnector pool) addr)
         case connResult of
           Right conn -> do
             accepted <- nodePoolIsOpen pool nodeState

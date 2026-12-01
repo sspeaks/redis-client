@@ -1,3 +1,4 @@
+{-# LANGUAGE CPP               #-}
 {-# LANGUAGE DataKinds         #-}
 {-# LANGUAGE GADTs             #-}
 {-# LANGUAGE LambdaCase        #-}
@@ -63,6 +64,7 @@ import           Database.Redis.Cluster.ConnectionPool                (PoolConfi
 import           Database.Redis.Cluster.Internal.ClientImplementation (ClusterClient (..),
                                                                        RawClusterRoute (..),
                                                                        assembleClusterClient,
+                                                                       createClusterClientWithFactories,
                                                                        executeRawClusterCommand,
                                                                        executeRawClusterCommandUsingDelay,
                                                                        forwardClusterFrameWith,
@@ -75,8 +77,8 @@ import           Database.Redis.Command                               (ClientRep
                                                                        GeoRadiusFlag (..),
                                                                        GeoUnit (..))
 import           Database.Redis.Connector                             (ConnectionPhase (..),
-                                                                       ConnectionSetupException (..),
-                                                                       withConnectionTimeout)
+                                                                       ConnectionSetupException (..))
+import           Database.Redis.Internal.Connector                    (withConnectionTimeout)
 import           Database.Redis.Internal.Multiplexer                  (MultiplexerException (..))
 import           Database.Redis.Internal.MultiplexPool                (closeMultiplexPool,
                                                                        createMultiplexPool)
@@ -321,7 +323,8 @@ spec = do
               clusterPoolConfig = poolConfig,
               clusterMaxRetries = 3,
               clusterRetryDelay = 100000,
-              clusterTopologyRefreshInterval = 600
+              clusterTopologyRefreshInterval = 600,
+              clusterMultiplexerCount = 1
             }
       clusterMaxRetries config `shouldBe` 3
       clusterRetryDelay config `shouldBe` 100000
@@ -463,6 +466,7 @@ testClusterConfig = ClusterConfig
   , clusterMaxRetries              = 5
   , clusterRetryDelay              = 1000
   , clusterTopologyRefreshInterval = 600
+  , clusterMultiplexerCount = 1
   }
 
 -- | Build a ClusterClient backed by a mock connector and a given topology.
@@ -472,7 +476,7 @@ mkClusterClient
   -> IO (ClusterClient MockClient)
 mkClusterClient connector topo = do
   topoVar   <- newTVarIO topo
-  pool      <- createPool testPoolConfig
+  pool      <- createPool testPoolConfig connector
   muxPool   <- createMultiplexPool connector 1
   refreshLk <- newMVar ()
   return $ assembleClusterClient topoVar pool testClusterConfig connector refreshLk muxPool
@@ -698,7 +702,7 @@ clusterLifecycleSpec = describe "Cluster client lifecycle" $ do
 
     result <- try $
       createClusterClientWithFactories
-        createPool failMuxCreation testClusterConfig connector
+        failMuxCreation testClusterConfig connector
       :: IO (Either SomeException (ClusterClient MockClient))
     case result of
       Left _  -> return ()
@@ -732,7 +736,6 @@ clusterLifecycleSpec = describe "Cluster client lifecycle" $ do
     stalled <- newEmptyMVar
     topology <- mkTopology node1
     topologyVar <- newTVarIO topology
-    discoveryPool <- createPool testPoolConfig
     refreshLock <- newMVar ()
     let retryConfig = testClusterConfig
           { clusterPoolConfig =
@@ -758,6 +761,7 @@ clusterLifecycleSpec = describe "Cluster client lifecycle" $ do
         boundedConnector =
           withConnectionTimeout 1 TLSConnectionSetup connector
 
+    discoveryPool <- createPool testPoolConfig connector
     muxPool <- createMultiplexPool boundedConnector 1
     let client = assembleClusterClient
           topologyVar discoveryPool retryConfig connector refreshLock muxPool
@@ -786,7 +790,6 @@ clusterLifecycleSpec = describe "Cluster client lifecycle" $ do
     attempts <- newIORef (0 :: Int)
     topology <- mkTopology node1
     topologyVar <- newTVarIO topology
-    discoveryPool <- createPool testPoolConfig
     refreshLock <- newMVar ()
     let retryConfig = testClusterConfig
           { clusterMaxRetries = 2
@@ -797,6 +800,7 @@ clusterLifecycleSpec = describe "Cluster client lifecycle" $ do
           atomicModifyIORef' attempts $ \count -> (count + 1, ())
           throwIO $ userError "injected connection failure"
 
+    discoveryPool <- createPool testPoolConfig connector
     muxPool <- createMultiplexPool connector 1
     let client = assembleClusterClient
           topologyVar discoveryPool retryConfig connector refreshLock muxPool
@@ -815,7 +819,6 @@ clusterLifecycleSpec = describe "Cluster client lifecycle" $ do
     stalled <- newEmptyMVar
     topology <- mkTopology node1
     topologyVar <- newTVarIO topology
-    discoveryPool <- createPool testPoolConfig
     refreshLock <- newMVar ()
     let retryConfig = testClusterConfig
           { clusterPoolConfig =
@@ -834,6 +837,7 @@ clusterLifecycleSpec = describe "Cluster client lifecycle" $ do
         boundedConnector =
           withConnectionTimeout 5 PlaintextConnectionSetup connector
 
+    discoveryPool <- createPool testPoolConfig connector
     muxPool <- createMultiplexPool boundedConnector 1
     let client = assembleClusterClient
           topologyVar discoveryPool retryConfig connector refreshLock muxPool
@@ -1056,6 +1060,25 @@ commandBytes =
 authCommandFor :: ClusterAuthentication -> ByteString
 authCommandFor = commandBytes . authCommandArguments
 
+-- | What a successfully authenticated connection sends before its first
+-- command: the authentication command, then the library's name and version.
+authSetupFor :: ClusterAuthentication -> ByteString
+authSetupFor credentials =
+  authCommandFor credentials
+    <> commandBytes ["CLIENT", "SETINFO", "LIB-NAME", "hask-redis-mux"]
+    <> commandBytes
+      [ "CLIENT", "SETINFO", "LIB-VER"
+      , BS8.pack CURRENT_PACKAGE_VERSION
+      ]
+
+-- | Replies for authentication and the two @CLIENT SETINFO@ commands.
+authenticatedReplies :: RespData -> [IO ByteString]
+authenticatedReplies authReply =
+  [ replyWith authReply
+  , replyWith $ RespSimpleString "OK"
+  , replyWith $ RespSimpleString "OK"
+  ]
+
 authCommandArguments :: ClusterAuthentication -> [ByteString]
 authCommandArguments (ClusterPassword password) =
   ["AUTH", password]
@@ -1139,6 +1162,8 @@ clusterAuthenticationSpec =
       (connector, getRecords) <- createAuthMockConnector $ \_ _ ->
         return
           [ replyWith $ RespSimpleString "OK"
+          , replyWith $ RespSimpleString "OK"
+          , replyWith $ RespSimpleString "OK"
           , replyWith validClusterSlots
           ]
       client <- createClusterClientWithAuthentication
@@ -1148,7 +1173,7 @@ clusterAuthenticationSpec =
       awaitCommandCount seedRecord ["CLUSTER", "SLOTS"] 1
       sent <- recordSentBytes seedRecord
       sent `shouldBe`
-        authCommandFor credentials <> commandBytes ["CLUSTER", "SLOTS"]
+        authSetupFor credentials <> commandBytes ["CLUSTER", "SLOTS"]
       closeClusterClient client
 
     it "authenticates ACL users with HELLO 2 before topology discovery" $ do
@@ -1157,6 +1182,8 @@ clusterAuthenticationSpec =
         return
           [ replyWith $ RespArray
               [ RespBulkString "proto", RespInteger 2 ]
+          , replyWith $ RespSimpleString "OK"
+          , replyWith $ RespSimpleString "OK"
           , replyWith validClusterSlots
           ]
       client <- createClusterClientWithAuthentication
@@ -1166,7 +1193,7 @@ clusterAuthenticationSpec =
       awaitCommandCount seedRecord ["CLUSTER", "SLOTS"] 1
       sent <- recordSentBytes seedRecord
       sent `shouldBe`
-        authCommandFor credentials <> commandBytes ["CLUSTER", "SLOTS"]
+        authSetupFor credentials <> commandBytes ["CLUSTER", "SLOTS"]
       closeClusterClient client
 
     it "initializes pooled and keyed connections once across two masters" $ do
@@ -1177,17 +1204,23 @@ clusterAuthenticationSpec =
             | addr == node1 && index == 0 =
                 return
                   [ replyWith $ RespSimpleString "OK"
+                  , replyWith $ RespSimpleString "OK"
+                  , replyWith $ RespSimpleString "OK"
                   , replyWith twoMasterClusterSlots
                   , replyWith $ RespSimpleString "PONG"
                   ]
             | addr == node1 =
                 return
                   [ replyWith $ RespSimpleString "OK"
+                  , replyWith $ RespSimpleString "OK"
+                  , replyWith $ RespSimpleString "OK"
                   , replyWith $ RespBulkString "node-one"
                   ]
             | otherwise =
                 return
                   [ replyWith $ RespSimpleString "OK"
+                  , replyWith $ RespSimpleString "OK"
+                  , replyWith $ RespSimpleString "OK"
                   , replyWith $ RespBulkString "node-two"
                   ]
       (connector, getRecords) <- createAuthMockConnector script
@@ -1220,16 +1253,22 @@ clusterAuthenticationSpec =
             | addr == node1 && index == 0 =
                 return
                   [ replyWith $ RespSimpleString "OK"
+                  , replyWith $ RespSimpleString "OK"
+                  , replyWith $ RespSimpleString "OK"
                   , replyWith validClusterSlots
                   ]
             | addr == node1 =
                 return
                   [ replyWith $ RespSimpleString "OK"
+                  , replyWith $ RespSimpleString "OK"
+                  , replyWith $ RespSimpleString "OK"
                   , replyWith $ RespError "ASK 3999 127.0.0.2:6380"
                   ]
             | otherwise =
                 return
                   [ replyWith $ RespSimpleString "OK"
+                  , replyWith $ RespSimpleString "OK"
+                  , replyWith $ RespSimpleString "OK"
                   , replyWith $ RespSimpleString "OK"
                   , replyWith $ RespBulkString "ask-value"
                   ]
@@ -1243,7 +1282,7 @@ clusterAuthenticationSpec =
       awaitCommandCount targetRecord ["GET", key] 1
       sent <- recordSentBytes targetRecord
       sent `shouldBe`
-        authCommandFor credentials
+        authSetupFor credentials
           <> commandBytes ["ASKING"]
           <> commandBytes ["GET", key]
       closeClusterClient client
@@ -1255,21 +1294,29 @@ clusterAuthenticationSpec =
             | addr == node1 && index == 0 =
                 return
                   [ replyWith $ RespSimpleString "OK"
+                  , replyWith $ RespSimpleString "OK"
+                  , replyWith $ RespSimpleString "OK"
                   , replyWith $ singleMasterClusterSlots node1 "node-1"
                   ]
             | addr == node1 =
                 return
                   [ replyWith $ RespSimpleString "OK"
+                  , replyWith $ RespSimpleString "OK"
+                  , replyWith $ RespSimpleString "OK"
                   , replyWith $ RespError "MOVED 3999 127.0.0.2:6380"
                   ]
             | index == 0 =
                 return
                   [ replyWith $ RespSimpleString "OK"
+                  , replyWith $ RespSimpleString "OK"
+                  , replyWith $ RespSimpleString "OK"
                   , replyWith $ RespBulkString "moved-value"
                   ]
             | otherwise =
                 return
                   [ replyWith $ RespSimpleString "OK"
+                  , replyWith $ RespSimpleString "OK"
+                  , replyWith $ RespSimpleString "OK"
                   , replyWith $ singleMasterClusterSlots node2 "node-2"
                   ]
       (connector, getRecords) <- createAuthMockConnector script
@@ -1282,12 +1329,12 @@ clusterAuthenticationSpec =
       awaitCommandCount targetRecord ["GET", key] 1
       targetSent <- recordSentBytes targetRecord
       targetSent `shouldBe`
-        authCommandFor credentials <> commandBytes ["GET", key]
+        authSetupFor credentials <> commandBytes ["GET", key]
       let refreshRecord = findAuthRecord records node2 1
       awaitCommandCount refreshRecord ["CLUSTER", "SLOTS"] 1
       refreshSent <- recordSentBytes refreshRecord
       refreshSent `shouldBe`
-        authCommandFor credentials <> commandBytes ["CLUSTER", "SLOTS"]
+        authSetupFor credentials <> commandBytes ["CLUSTER", "SLOTS"]
       closeClusterClient client
 
     it "reapplies authentication after a failed multiplexer is replaced" $ do
@@ -1297,17 +1344,23 @@ clusterAuthenticationSpec =
             | index == 0 =
                 return
                   [ replyWith $ RespSimpleString "OK"
+                  , replyWith $ RespSimpleString "OK"
+                  , replyWith $ RespSimpleString "OK"
                   , replyWith validClusterSlots
                   , replyWith validClusterSlots
                   ]
             | index == 1 =
                 return
                   [ replyWith $ RespSimpleString "OK"
+                  , replyWith $ RespSimpleString "OK"
+                  , replyWith $ RespSimpleString "OK"
                   , throwIO $ userError "worker receive failed"
                   ]
             | otherwise =
                 return
                   [ replyWith $ RespSimpleString "OK"
+                  , replyWith $ RespSimpleString "OK"
+                  , replyWith $ RespSimpleString "OK"
                   , replyWith $ RespBulkString "replacement-value"
                   ]
       (connector, getRecords) <- createAuthMockConnector script
@@ -1330,11 +1383,15 @@ clusterAuthenticationSpec =
             | index == 0 =
                 return
                   [ replyWith $ RespSimpleString "OK"
+                  , replyWith $ RespSimpleString "OK"
+                  , replyWith $ RespSimpleString "OK"
                   , replyWith validClusterSlots
                   ]
             | otherwise =
                 return
                   [ replyWith $ RespSimpleString "OK"
+                  , replyWith $ RespSimpleString "OK"
+                  , replyWith $ RespSimpleString "OK"
                   , replyWith $ RespSimpleString "PONG"
                   ]
       (connector, getRecords) <- createAuthMockConnector script
@@ -1359,10 +1416,12 @@ clusterAuthenticationSpec =
             | addr == node1 =
                 return
                   [ replyWith $ RespSimpleString "OK"
+                  , replyWith $ RespSimpleString "OK"
+                  , replyWith $ RespSimpleString "OK"
                   , replyWith validClusterSlots
                   ]
             | otherwise =
-                return [replyWith $ RespSimpleString "OK"]
+                return $ authenticatedReplies $ RespSimpleString "OK"
       (connector, getRecords) <- createAuthMockConnector script
       client <- createClusterClientWithAuthentication
         testClusterConfig credentials connector
@@ -1371,7 +1430,7 @@ clusterAuthenticationSpec =
       let pinnedRecord = findAuthRecord records node2 0
       awaitCommandCount pinnedRecord (authCommandArguments credentials) 1
       sent <- recordSentBytes pinnedRecord
-      sent `shouldBe` authCommandFor credentials
+      sent `shouldBe` authSetupFor credentials
       close pinned
       closeClusterClient client
 
@@ -1407,6 +1466,8 @@ clusterAuthenticationSpec =
             | index == 0 =
                 return
                   [ replyWith $ RespSimpleString "OK"
+                  , replyWith $ RespSimpleString "OK"
+                  , replyWith $ RespSimpleString "OK"
                   , replyWith validClusterSlots
                   ]
             | otherwise =
@@ -1472,6 +1533,8 @@ clusterAuthenticationSpec =
       (connector, getRecords) <- createAuthMockConnector $ \_ _ ->
         return
           [ replyWith $ RespSimpleString "OK"
+          , replyWith $ RespSimpleString "OK"
+          , replyWith $ RespSimpleString "OK"
           , replyWith validClusterSlots
           ]
       client <- createClusterClientWithAuthentication
@@ -2651,7 +2714,11 @@ rawDispatchReliabilitySpec =
                   | address' == node1 ->
                       [ replyAfterSendCount sendCount 1 $
                           RespSimpleString "OK"
-                      , replyAfterSendCount sendCount 2 twoMasterClusterSlots
+                      , replyAfterSendCount sendCount 2 $
+                          RespSimpleString "OK"
+                      , replyAfterSendCount sendCount 3 $
+                          RespSimpleString "OK"
+                      , replyAfterSendCount sendCount 4 twoMasterClusterSlots
                       ]
                 (address', 1)
                   | address' == node1 ->
@@ -2672,12 +2739,12 @@ rawDispatchReliabilitySpec =
       map (\record -> (authRecordAddress record, authRecordIndex record)) records
         `shouldBe` [(node1, 0), (node1, 1)]
       mapM (readTVarIO . authRecordSendCount) records
-        `shouldReturn` [2, 1]
+        `shouldReturn` [4, 1]
       let discoveryRecord = findAuthRecord records node1 0
           rejectedRecord = findAuthRecord records node1 1
       recordSentBytes discoveryRecord
         `shouldReturn`
-          authCommandFor credentials <> commandBytes ["CLUSTER", "SLOTS"]
+          authSetupFor credentials <> commandBytes ["CLUSTER", "SLOTS"]
       recordSentBytes rejectedRecord
         `shouldReturn` authCommandFor credentials
       closeClusterClient client

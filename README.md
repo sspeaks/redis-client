@@ -306,7 +306,8 @@ main = do
 ```
 
 Set `standaloneMultiplexerCount` to control how many multiplexed connections
-the client creates. For TLS connections, update `standaloneConnector` to
+the client creates, and `standaloneConnectionTimeout` to change the 5-second
+connect deadline. For TLS connections, update `standaloneConnector` to
 `clusterTLSConnector "redis.example.com"`.
 Library callers that issue `AUTH` directly are responsible for choosing a TLS
 connector; the CLI enforces the credentialed-plaintext policy because it owns
@@ -350,6 +351,7 @@ main = do
       , clusterMaxRetries = 3
       , clusterRetryDelay = 100000
       , clusterTopologyRefreshInterval = 600
+      , clusterMultiplexerCount = 1
         }
 ```
 

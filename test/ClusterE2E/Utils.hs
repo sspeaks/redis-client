@@ -72,7 +72,8 @@ createTestClusterClient = do
             },
           clusterMaxRetries = 3,
           clusterRetryDelay = 100000,
-          clusterTopologyRefreshInterval = 600  -- 10 minutes
+          clusterTopologyRefreshInterval = 600,  -- 10 minutes
+          clusterMultiplexerCount = 1
         }
   createClusterClient config connector
   where

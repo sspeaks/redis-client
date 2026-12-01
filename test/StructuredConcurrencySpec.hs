@@ -457,11 +457,10 @@ withSyntheticClusterClient tracker topology workerConnector populateParent actio
   where
     acquire = do
       pool <- CP.createPool testPoolConfig
+        (trackedConnector tracker ParentPoolTransport False
+          SendNormally ReceiveNormally)
       when populateParent $
-        CP.withConnectionBounded pool testAddress
-          (trackedConnector tracker ParentPoolTransport False
-            SendNormally ReceiveNormally)
-          (\_ -> pure ())
+        CP.withConnection pool testAddress (\_ -> pure ())
       topologyVar <- newTVarIO topology
       refreshLock <- newMVar ()
       muxPool <- createMultiplexPool workerConnector 1
@@ -496,6 +495,7 @@ testClusterConfig = ClusterConfig
   , clusterMaxRetries = 1
   , clusterRetryDelay = 1
   , clusterTopologyRefreshInterval = 600
+  , clusterMultiplexerCount = 1
   }
 
 testNodeId :: BS.ByteString

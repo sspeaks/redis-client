@@ -91,13 +91,13 @@ spec = describe "ConnectionPool Thread Safety" $ do
 
   describe "Discard on error" $ do
     it "connection is discarded after action throws, subsequent ops work" $ do
-      pool <- createPool defaultPoolConfig
+      pool <- createPool defaultPoolConfig testConnector
 
       -- Warm the pool with a normal checkout
       ping pool `shouldReturn` RespSimpleString "PONG"
 
       -- Force an error inside withConnection by throwing in user action
-      _ <- try (withConnection pool seedNode testConnector $ \_ -> do
+      _ <- try (withConnection pool seedNode $ \_ -> do
         throwIO (userError "intentional test error")
         ) :: IO (Either SomeException ())
 
@@ -108,7 +108,7 @@ spec = describe "ConnectionPool Thread Safety" $ do
 
   describe "closePool" $ do
     it "is terminal and rejects later checkouts" $ do
-      pool <- createPool defaultPoolConfig
+      pool <- createPool defaultPoolConfig testConnector
 
       -- Warm pool
       ping pool `shouldReturn` RespSimpleString "PONG"
@@ -120,7 +120,6 @@ spec = describe "ConnectionPool Thread Safety" $ do
         withConnection
           pool
           seedNode
-          testConnector
           (\_ -> return ())
       result `shouldSatisfy` \case
         Left err -> fromException err == Just ConnectionPoolClosed
@@ -129,7 +128,7 @@ spec = describe "ConnectionPool Thread Safety" $ do
 -- | Run PING on a connection checked out from the pool.
 ping :: ConnectionPool PlainTextClient -> IO RespData
 ping pool =
-  withConnection pool seedNode testConnector $ \conn ->
+  withConnection pool seedNode $ \conn ->
     State.evalStateT
       (unRedisCommandClient Redis.ping)
       (ClientState conn BS.empty)

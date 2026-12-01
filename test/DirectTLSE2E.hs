@@ -217,6 +217,7 @@ createTLSCluster =
       , clusterMaxRetries = 3
       , clusterRetryDelay = 100000
       , clusterTopologyRefreshInterval = 600
+      , clusterMultiplexerCount = 1
       }
 
 runCluster

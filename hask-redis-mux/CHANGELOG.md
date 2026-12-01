@@ -2,6 +2,36 @@
 
 ## 0.3.0.0 -- Unreleased
 
+*   **Breaking: clients own their connection deadline and authentication**
+    *   Each client applies its setup deadline exactly once, with
+        authentication inside it. Pass cluster and standalone constructors an
+        untimed connector such as `clusterPlaintextConnector`.
+    *   Removed `clusterPlaintextConnectorWithTimeout`,
+        `clusterTLSConnectorWithTimeout`, `withConnectionTimeout`,
+        `withConnectionTimeoutPhased`, `withConnectionTimeoutSupervised` and
+        `ConnectionSupervisor` from `Database.Redis.Connector` and
+        `Database.Redis`, so a connector that already carries a deadline can no
+        longer reach a client. They live on in
+        `Database.Redis.Internal.Connector`.
+    *   Removed `createClusterClientWithBoundedConnector` and the
+        failure-injection seam `createClusterClientWithFactories` from
+        `Database.Redis.Cluster.Client`.
+    *   `ClusterConfig` gains `clusterMultiplexerCount`, the multiplexers per
+        node for keyed commands (previously fixed at 1).
+    *   `StandaloneConfig` gains `standaloneConnectionTimeout`, a connect
+        deadline in seconds (5 in `defaultStandaloneConfig`). Standalone
+        clients had no connect deadline before.
+    *   The connection pool owns its connector: `createPool` takes the
+        connector, and `withConnection` no longer does.
+        `createPoolWithAuthentication` authenticates each new pooled
+        connection.
+    *   New `connectNode` opens one connection with a deadline and optional
+        `ClusterAuthentication`.
+    *   After authenticating a connection the library sends
+        `CLIENT SETINFO LIB-NAME hask-redis-mux` and `LIB-VER`. Error replies
+        to those, as from Redis older than 7.2, are ignored.
+    *   `ConnectionPhase` gains `ConnectorSetup`, reported when a connector
+        with an unknown transport is still running at the deadline.
 *   **One failure classifier for every runner**
     *   `Database.Redis.RedisError` adds `classifyRedisFailure`, used by
         `runRedis`, `runStandaloneClient`, `runRedisCommandClient` and the

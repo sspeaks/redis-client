@@ -91,6 +91,7 @@
 --   , clusterMaxRetries = 3
 --   , clusterRetryDelay = 100000
 --   , clusterTopologyRefreshInterval = 600
+--   , clusterMultiplexerCount = 1
 --   }
 -- @
 --
@@ -148,6 +149,7 @@ import           Database.Redis.Cluster.ConnectionPool (ConnectionPool (..),
                                                         ConnectionPoolStats (..),
                                                         PoolConfig (..),
                                                         closePool, createPool,
+                                                        createPoolWithAuthentication,
                                                         getConnectionPoolStats,
                                                         withConnection)
 import           Database.Redis.Command                (ClientReplyModeUnsupported (..),
@@ -171,18 +173,14 @@ import           Database.Redis.Command                (ClientReplyModeUnsupport
                                                         tryRedisClient)
 import           Database.Redis.Connector              (ConnectionPhase (..),
                                                         ConnectionSetupException (..),
-                                                        ConnectionSupervisor (..),
                                                         Connector,
                                                         clusterPlaintextConnector,
-                                                        clusterPlaintextConnectorWithTimeout,
                                                         clusterTLSConnector,
-                                                        clusterTLSConnectorWithTimeout,
+                                                        connectNode,
                                                         connectPlaintext,
                                                         connectPlaintextWithTimeout,
                                                         connectTLS,
-                                                        connectTLSWithTimeout,
-                                                        withConnectionTimeout,
-                                                        withConnectionTimeoutSupervised)
+                                                        connectTLSWithTimeout)
 import           Database.Redis.FromResp               (FromResp (..))
 import           Database.Redis.Resp                   (Encodable (..),
                                                         RespData (..),

@@ -42,6 +42,7 @@ testClusterConfig = ClusterConfig
   , clusterMaxRetries = 5
   , clusterRetryDelay = 100000
   , clusterTopologyRefreshInterval = 600
+  , clusterMultiplexerCount = 1
   }
 
 main :: IO ()
