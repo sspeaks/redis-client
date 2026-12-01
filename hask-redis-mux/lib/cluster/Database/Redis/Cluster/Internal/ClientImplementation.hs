@@ -95,13 +95,15 @@ module Database.Redis.Cluster.Internal.ClientImplementation
     connectClusterNode,
     -- * Re-export RedisCommands for convenience
     module RedisCommandClient,
-    -- * Internal (exported for testing)
+    -- * Redirection parsing (protocol adapters)
     RedirectionInfo (..),
-    RetryRoute (..),
-    classifyClusterReply,
     parseRedirectionError,
-    detectRedirection,
-    withRetryAndRefreshUsing,
+    -- * Internal construction and node transport
+    -- | Not re-exported from any non-@.Internal@ module.
+    assembleClusterClient,
+    newClusterClientWithTransport,
+    NodeTransport (..),
+    Asking (..),
   )
 where
 
@@ -401,7 +403,62 @@ data ClusterClient client = ClusterClient
     clusterConnector      :: Connector client,   -- ^ Connector factory used for all connections
     clusterRefreshLock    :: MVar ()  -- ^ Lock to prevent concurrent topology refreshes
   , clusterMultiplexPool  :: MultiplexPool client -- ^ Multiplexer pool for pipelined command execution
+  , clusterNodeTransport  :: NodeTransport client
+    -- ^ How every attempt reaches a node. Production clients use
+    -- 'multiplexedNodeTransport' over the two pools above.
   }
+
+-- | Internal constructor: a client over the given pools that reaches nodes
+-- through them with the production node transport.
+assembleClusterClient
+  :: (Client client)
+  => TVar ClusterTopology
+  -> ConnectionPool client
+  -> ClusterConfig
+  -> Connector client
+  -> MVar ()
+  -> MultiplexPool client
+  -> ClusterClient client
+assembleClusterClient topology pool config connector refreshLock muxPool =
+  ClusterClient
+    { clusterTopology = topology
+    , clusterConnectionPool = pool
+    , clusterConfig = config
+    , clusterConnector = connector
+    , clusterRefreshLock = refreshLock
+    , clusterMultiplexPool = muxPool
+    , clusterNodeTransport =
+        multiplexedNodeTransport pool connector muxPool
+    }
+
+-- | Internal test seam: a client that reaches every node through the given
+-- transport. It has no topology discovery and opens no connections of its
+-- own; 'connectClusterNode' on it fails.
+newClusterClientWithTransport
+  :: (Client client)
+  => ClusterConfig
+  -> ClusterTopology
+  -> NodeTransport client
+  -> IO (ClusterClient client)
+newClusterClientWithTransport config topology transport = do
+  topologyVar <- newTVarIO topology
+  pool <- createPool $ clusterPoolConfig config
+  refreshLock <- newMVar ()
+  muxPool <- createMultiplexPool noConnection 1
+  return ClusterClient
+    { clusterTopology = topologyVar
+    , clusterConnectionPool = pool
+    , clusterConfig = config
+    , clusterConnector = noConnection
+    , clusterRefreshLock = refreshLock
+    , clusterMultiplexPool = muxPool
+    , clusterNodeTransport = transport
+    }
+  where
+    noConnection address =
+      throwIO $ userError $
+        "no connection to " ++ show address
+          ++ ": this client uses an injected node transport"
 
 -- | Monad for executing Redis commands on a cluster
 -- Wraps StateT to abstract away the client state. The reader environment is
@@ -607,7 +664,8 @@ createClusterClientWithFactoriesUsing connectorIsBounded
                     withConnectionTimeout
                       (connectionTimeout poolCfg) phase connector
           muxPool <- createMuxPool boundedConnector 1
-          return $ ClusterClient topology pool config boundedConnector refreshLock muxPool
+          return $ assembleClusterClient
+            topology pool config boundedConnector refreshLock muxPool
 
 -- | Close all pooled connections across every node.
 -- Closure is terminal and idempotent: owned transports are closed exactly once,
@@ -791,12 +849,6 @@ classifyRedirection message
       Right <$> parseMovedAsk (BS.drop 4 message)
   | otherwise = Nothing
 
--- | Backward-compatible MOVED/ASK-only view of 'classifyClusterReply'.
-{-# INLINE detectRedirection #-}
-detectRedirection :: RespData -> Maybe (Either RedirectionInfo RedirectionInfo)
-detectRedirection (RespError message) = classifyRedirection message
-detectRedirection _                   = Nothing
-
 -- | Whether a frame is preceded by @ASKING@ on the same connection.
 data Asking
   = WithoutAsking
@@ -826,9 +878,13 @@ data NodeTransport client = NodeTransport
 -- | Production adapters: the multiplexer pool for frames and the blocking
 -- connection pool for sequential sessions. Lifecycle stays with
 -- 'createClusterClient' and 'closeClusterClient'.
-{-# INLINE clusterNodeTransport #-}
-clusterNodeTransport :: (Client client) => ClusterClient client -> NodeTransport client
-clusterNodeTransport client =
+multiplexedNodeTransport
+  :: (Client client)
+  => ConnectionPool client
+  -> Connector client
+  -> MultiplexPool client
+  -> NodeTransport client
+multiplexedNodeTransport pool connector muxPool =
   NodeTransport
     { sendFrame = \address asking frame ->
         tryClusterAction $
@@ -838,17 +894,12 @@ clusterNodeTransport client =
               submitToNodeWithAsking muxPool address askingFrame frame
     , withNodeSession = \address action ->
         fmap join $ tryClusterAction $
-          withConnectionBounded
-            (clusterConnectionPool client)
-            address
-            (clusterConnector client) $ \conn ->
-              runPooledCommand $
-                State.evalStateT
-                  (unRedisCommandClient action)
-                  (ClientState conn BS8.empty)
+          withConnectionBounded pool address connector $ \conn ->
+            runPooledCommand $
+              State.evalStateT
+                (unRedisCommandClient action)
+                (ClientState conn BS8.empty)
     }
-  where
-    muxPool = clusterMultiplexPool client
 
 askingFrame :: Builder.Builder
 askingFrame = encodeCommandBuilder ["ASKING"]
@@ -998,6 +1049,11 @@ executeKeylessClusterCommandUsingDelay ::
   IO (Either RedisClientError RespData)
 executeKeylessClusterCommandUsingDelay = executeKeylessSessionUsingDelay
 
+data RetryPolicy
+  = KeyedRetryPolicy
+  | KeylessRetryPolicy
+  deriving (Eq)
+
 -- | Retry logic for transient failures and Redis redirections.
 --
 -- MOVED retries go directly to the authoritative target without ASKING. The
@@ -1012,25 +1068,9 @@ executeKeylessClusterCommandUsingDelay = executeKeylessSessionUsingDelay
 --
 -- ASK errors follow the Redis protocol: retry at the target node with an ASKING prefix.
 -- No topology refresh is needed since ASK indicates a temporary, in-progress migration.
--- | Deterministic retry seam used by tests and timing-sensitive integrations.
--- Production command execution supplies 'threadDelay'.
-withRetryAndRefreshUsing ::
-  (Client client) =>
-  (Int -> IO ()) ->
-  ClusterClient client ->
-  Int ->
-  Int ->
-  (RetryRoute -> IO (Either RedisClientError a)) ->
-  IO (Either RedisClientError a)
-withRetryAndRefreshUsing delayAction client maxRetries initialDelay action =
-  withRetryAndRefreshPolicyUsing
-    KeyedRetryPolicy delayAction client maxRetries initialDelay action
-
-data RetryPolicy
-  = KeyedRetryPolicy
-  | KeylessRetryPolicy
-  deriving (Eq)
-
+--
+-- Keyless commands use 'KeylessRetryPolicy': they retry TRYAGAIN and
+-- CLUSTERDOWN but return redirects and transport failures as they are.
 withRetryAndRefreshPolicyUsing ::
   (Client client) =>
   RetryPolicy ->

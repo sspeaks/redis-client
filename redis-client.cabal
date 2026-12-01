@@ -146,6 +146,7 @@ test-suite StructuredConcurrencySpec
                     , bytestring
                     , containers
                     , hask-redis-mux
+                    , hask-redis-mux:cluster
                     , mtl
                     , network
                     , process

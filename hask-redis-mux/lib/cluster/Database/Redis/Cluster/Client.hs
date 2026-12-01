@@ -5,7 +5,14 @@
 -- redirection handling. Protocol adapters that forward client RESP frames use
 -- 'forwardClusterFrame'.
 module Database.Redis.Cluster.Client
-  ( ClusterClient (..)
+  ( ClusterClient
+      ( clusterTopology
+      , clusterConnectionPool
+      , clusterConfig
+      , clusterConnector
+      , clusterRefreshLock
+      , clusterMultiplexPool
+      )
   , ClusterCommandClient
   , RedisClientError (..)
   , RedisClusterFailure (..)
@@ -46,11 +53,7 @@ module Database.Redis.Cluster.Client
   , connectClusterNode
   , module RedisCommandClient
   , RedirectionInfo (..)
-  , RetryRoute (..)
-  , classifyClusterReply
   , parseRedirectionError
-  , detectRedirection
-  , withRetryAndRefreshUsing
   ) where
 
 import           Database.Redis.Cluster.Internal.ClientImplementation

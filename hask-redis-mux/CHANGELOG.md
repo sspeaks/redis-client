@@ -2,6 +2,14 @@
 
 ## 0.3.0.0 -- Unreleased
 
+*   **Breaking: cluster test seams removed from `Database.Redis.Cluster.Client`**
+    *   Removed `RetryRoute`, `classifyClusterReply`, `detectRedirection` and
+        `withRetryAndRefreshUsing`, which existed only for tests; there is no
+        replacement. `RedirectionInfo` and `parseRedirectionError` remain for protocol
+        adapters.
+    *   `ClusterClient`'s constructor is no longer exported; its existing
+        fields remain readable. Create clients with `createClusterClient` or
+        `withClusterClient`.
 *   **Breaking: RESP frame forwarding replaces command classification**
     *   Added `forwardClusterFrame`, which validates, routes and sends one
         client RESP frame through a `ClusterClient` and returns the reply a
