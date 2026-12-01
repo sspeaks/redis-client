@@ -222,6 +222,7 @@ main = hspec $ do
             { standaloneNodeAddress = NodeAddress "127.0.0.1" 6379
             , standaloneConnector = \_ -> throwIO failure :: IO (MockClient 'Connected)
             , standaloneMultiplexerCount = 1
+            , standaloneConnectionTimeout = 5
             }
       result <- runRedis config (ping :: StandaloneCommandClient ByteString)
       result `shouldBe`
@@ -586,6 +587,7 @@ mockConfig = do
         , standaloneConnector =
             const $ return $ MockConnected closeCount replies sent sentEvent
         , standaloneMultiplexerCount = 1
+        , standaloneConnectionTimeout = 5
         }
   return (config, closeCount, replies)
 

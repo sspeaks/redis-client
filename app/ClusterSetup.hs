@@ -1,4 +1,3 @@
-{-# LANGUAGE DataKinds         #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 module ClusterSetup
@@ -11,32 +10,24 @@ module ClusterSetup
   ) where
 
 import           AppConfig                             (RunState (..),
-                                                        authenticate,
-                                                        enforcePlaintextAuthenticationPolicy)
+                                                        enforcePlaintextAuthenticationPolicy,
+                                                        runStateAuthentication)
 import           Control.Exception                     (throwIO)
 import           Control.Monad                         (forM)
-import qualified Control.Monad.State                   as State
-import qualified Data.ByteString                       as BS
-import qualified Data.ByteString.Char8                 as BS8
 import           Data.Maybe                            (fromMaybe)
 import           Database.Redis.Client                 (Client, PlainTextClient,
                                                         TLSClient)
 import           Database.Redis.Cluster                (NodeAddress (..))
-import           Database.Redis.Cluster.Client         (ClusterAuthentication (..),
-                                                        ClusterClient,
+import           Database.Redis.Cluster.Client         (ClusterClient,
                                                         ClusterConfig (..),
                                                         createClusterClient,
                                                         createClusterClientWithAuthentication,
-                                                        createClusterClientWithFactories,
                                                         forEachMaster)
 import           Database.Redis.Cluster.ConnectionPool (PoolConfig (PoolConfig))
 import qualified Database.Redis.Cluster.ConnectionPool as CP
-import           Database.Redis.Command                (ClientState (ClientState))
-import qualified Database.Redis.Command                as RedisCommand
 import           Database.Redis.Connector              (Connector,
                                                         clusterPlaintextConnector,
                                                         clusterTLSConnector)
-import           Database.Redis.Internal.MultiplexPool (createMultiplexPool)
 import           Text.Printf                           (printf)
 
 -- | Create cluster connector for plaintext connections
@@ -75,75 +66,24 @@ clusterConfigFromState state =
       , clusterMaxRetries = 3
       , clusterRetryDelay = 100000
       , clusterTopologyRefreshInterval = 600
+      , clusterMultiplexerCount = 1
       }
 
+-- | Create a cluster client with the given number of multiplexers per node.
+-- Connection deadlines and authentication are the library's own.
 createClusterClientFromStateWithMuxCount :: (Client client) =>
   RunState ->
   Int ->
   Connector client ->
   IO (ClusterClient client)
-createClusterClientFromStateWithMuxCount state requestedMuxCount connector = do
-  let clusterCfg = clusterConfigFromState state
-      muxCount = max 1 requestedMuxCount
-  case clusterAuthentication state of
-    Nothing ->
-      if muxCount == 1
-        then createClusterClient clusterCfg connector
-        else createClusterClientWithMuxCount clusterCfg connector muxCount
+createClusterClientFromStateWithMuxCount state requestedMuxCount connector =
+  case runStateAuthentication state of
+    Nothing -> createClusterClient clusterCfg connector
     Just authentication ->
-      if muxCount == 1
-        then createClusterClientWithAuthentication clusterCfg authentication connector
-        else createAuthenticatedClusterClientWithMuxCount
-          clusterCfg authentication connector muxCount
-
-createClusterClientWithMuxCount
-  :: (Client client)
-  => ClusterConfig
-  -> Connector client
-  -> Int
-  -> IO (ClusterClient client)
-createClusterClientWithMuxCount clusterCfg connector muxCount =
-  createClusterClientWithFactories
-    CP.createPool
-    (\boundedConnector _ -> createMultiplexPool boundedConnector muxCount)
-    clusterCfg
-    connector
-
-createAuthenticatedClusterClientWithMuxCount
-  :: (Client client)
-  => ClusterConfig
-  -> ClusterAuthentication
-  -> Connector client
-  -> Int
-  -> IO (ClusterClient client)
-createAuthenticatedClusterClientWithMuxCount clusterCfg authentication connector muxCount =
-  createClusterClientWithFactories
-    CP.createPool
-    (\boundedConnector _ -> createMultiplexPool boundedConnector muxCount)
-    clusterCfg
-    authenticatedConnector
+      createClusterClientWithAuthentication clusterCfg authentication connector
   where
-    authenticatedConnector addr = do
-      conn <- connector addr
-      let clientState = ClientState conn BS.empty
-      _ <- State.evalStateT (RedisCommand.unRedisCommandClient authenticationAction) clientState
-      return conn
-    authenticationAction =
-      case authentication of
-        ClusterPassword passwordValue ->
-          authenticate "default" (BS8.unpack passwordValue)
-        ClusterACL usernameValue passwordValue ->
-          authenticate (BS8.unpack usernameValue) (BS8.unpack passwordValue)
-
-clusterAuthentication :: RunState -> Maybe ClusterAuthentication
-clusterAuthentication state
-  | null (password state) = Nothing
-  | username state == "default" =
-      Just $ ClusterPassword $ BS8.pack (password state)
-  | otherwise =
-      Just $ ClusterACL
-        (BS8.pack $ username state)
-        (BS8.pack $ password state)
+    clusterCfg = (clusterConfigFromState state)
+      { clusterMultiplexerCount = max 1 requestedMuxCount }
 
 -- | Flush all master nodes in a cluster. Every master is flushed even when
 -- another fails; any failure is reported and then raised.

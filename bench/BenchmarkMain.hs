@@ -25,7 +25,6 @@ import           Control.Monad                                        (forM,
                                                                        forM_,
                                                                        unless,
                                                                        when)
-import qualified Control.Monad.State                                  as State
 import           Data.Aeson                                           (ToJSON,
                                                                        encodeFile,
                                                                        object,
@@ -66,11 +65,10 @@ import           Database.Redis.Cluster.Client                        (ClusterCl
                                                                        closeClusterClient,
                                                                        clusterTopologySnapshot)
 import           Database.Redis.Cluster.Internal.ClientImplementation (ClusterClient (clusterMultiplexPool))
-import           Database.Redis.Command                               (ClientState (..),
-                                                                       encodeGetBuilder,
-                                                                       encodeSetBuilder,
-                                                                       unRedisCommandClient)
-import           Database.Redis.Connector                             (Connector)
+import           Database.Redis.Command                               (encodeGetBuilder,
+                                                                       encodeSetBuilder)
+import           Database.Redis.Connector                             (Connector,
+                                                                       connectNode)
 import           Database.Redis.Internal.Multiplexer                  (Multiplexer,
                                                                        MultiplexerStats (..),
                                                                        ResponseChannel,
@@ -614,17 +612,11 @@ withSlowServer :: BenchOptions -> (Int -> IO a) -> IO a
 withSlowServer options action =
   bracket (startSlowServer options) stopSlowServer (action . slowServerPort)
 
+-- | The runner's connector with the library's setup deadline and
+-- authentication applied to each connection.
 authenticatedConnector :: (Client client) => App.RunState -> Connector client -> Connector client
-authenticatedConnector runState connector address = do
-  connection <- connector address
-  when (not $ null $ App.password runState) $ do
-    let clientState = ClientState connection BS.empty
-    _ <- State.evalStateT
-      (unRedisCommandClient $
-        App.authenticate (App.username runState) (App.password runState))
-      clientState
-    pure ()
-  pure connection
+authenticatedConnector runState =
+  connectNode 300 (App.runStateAuthentication runState)
 
 data StandaloneState = StandaloneState
   { standaloneMuxes   :: !(V.Vector Multiplexer)

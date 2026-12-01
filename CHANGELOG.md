@@ -2,6 +2,16 @@
 
 ## 0.6.0.0 -- Unreleased
 
+*   **Authentication goes through the library**
+    *   Standalone, cluster and benchmark connections authenticate with
+        hask-redis-mux's own implementation, under one connect deadline. The
+        `default` user now sends `AUTH password` and a named user sends
+        `HELLO 2 AUTH user password`; both are followed by `CLIENT SETINFO`
+        as before.
+    *   A rejected password on a benchmark cluster run with more than one
+        multiplexer per node now fails at once with
+        `ClusterAuthenticationFailed` and aborts the connection, instead of
+        being retried as a transport error and leaking the connection.
 *   **Tunnels decode RESP with the library's shared decoder**
     *   Smart and pinned proxy modes keep a decoder across socket reads
         instead of re-parsing retained bytes on every read.

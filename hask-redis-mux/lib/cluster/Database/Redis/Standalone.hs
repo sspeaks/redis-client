@@ -63,6 +63,10 @@ import           Database.Redis.Command              (CommandDescriptor,
                                                       encodeCommandBuilder)
 import           Database.Redis.Connector            (Connector,
                                                       clusterPlaintextConnector)
+import           Database.Redis.Internal.Connector   (ConnectionPhase (ConnectorSetup),
+                                                      ConnectionSetup (..),
+                                                      boundConnector,
+                                                      connectBounded)
 import           Database.Redis.Internal.Multiplexer (Multiplexer,
                                                       MultiplexerException (..),
                                                       createMultiplexerFromConnector,
@@ -76,12 +80,14 @@ import           Database.Redis.Resp                 (RespData)
 
 -- | Configuration for a standalone Redis client.
 data StandaloneConfig client = StandaloneConfig
-  { standaloneNodeAddress      :: !NodeAddress       -- ^ Redis node to connect to.
-  , standaloneConnector        :: !(Connector client) -- ^ Connection factory (plaintext or TLS).
-  , standaloneMultiplexerCount :: !Int                -- ^ Number of multiplexers to create (default: 1).
+  { standaloneNodeAddress       :: !NodeAddress       -- ^ Redis node to connect to.
+  , standaloneConnector         :: !(Connector client) -- ^ Connection factory (plaintext or TLS).
+  , standaloneMultiplexerCount  :: !Int                -- ^ Number of multiplexers to create (default: 1).
+  , standaloneConnectionTimeout :: !Int               -- ^ Setup deadline in seconds for connecting, including TLS (default: 5). Pass an untimed connector; the client applies this deadline once.
   }
 
--- | Default configuration connecting to @localhost:6379@ over plaintext with 1 multiplexer.
+-- | Default configuration connecting to @localhost:6379@ over plaintext with
+-- 1 multiplexer and a 5-second connection deadline.
 --
 -- @
 -- {-# LANGUAGE OverloadedStrings #-}
@@ -104,7 +110,11 @@ defaultStandaloneConfig = StandaloneConfig
   { standaloneNodeAddress      = NodeAddress "localhost" 6379
   , standaloneConnector        = clusterPlaintextConnector
   , standaloneMultiplexerCount = 1
+  , standaloneConnectionTimeout = defaultStandaloneConnectionTimeout
   }
+
+defaultStandaloneConnectionTimeout :: Int
+defaultStandaloneConnectionTimeout = 5
 
 -- | A standalone Redis client backed by a multiplexer.
 data StandaloneClient = StandaloneClient
@@ -116,6 +126,7 @@ data StandaloneClient = StandaloneClient
 
 -- | Create a standalone multiplexed client by connecting to a single Redis node.
 -- This is the simple API; for more control, use 'createStandaloneClientFromConfig'.
+-- Connecting is bounded by the default 5-second deadline.
 --
 -- Consider using 'withStandaloneClient' instead for automatic cleanup.
 createStandaloneClient
@@ -123,19 +134,32 @@ createStandaloneClient
   => Connector client
   -> NodeAddress
   -> IO StandaloneClient
-createStandaloneClient connector addr = do
-  mux <- createMultiplexerFromConnector connector addr
-  newStandaloneClient mux
+createStandaloneClient connector addr =
+  createStandaloneClientFromConfig StandaloneConfig
+    { standaloneNodeAddress = addr
+    , standaloneConnector = connector
+    , standaloneMultiplexerCount = 1
+    , standaloneConnectionTimeout = defaultStandaloneConnectionTimeout
+    }
 
--- | Create a standalone client from a 'StandaloneConfig'.
+-- | Create a standalone client from a 'StandaloneConfig'. Connecting is
+-- bounded by 'standaloneConnectionTimeout'; a connector still running at the
+-- deadline fails with 'Database.Redis.Connector.ConnectionSetupTimeout'.
 createStandaloneClientFromConfig
   :: (Client client)
   => StandaloneConfig client
   -> IO StandaloneClient
 createStandaloneClientFromConfig config = do
   mux <- createMultiplexerFromConnector
-    (standaloneConnector config) (standaloneNodeAddress config)
+    (connectBounded $ boundConnector setup $ standaloneConnector config)
+    (standaloneNodeAddress config)
   newStandaloneClient mux
+  where
+    setup = ConnectionSetup
+      { setupTimeoutSeconds = standaloneConnectionTimeout config
+      , setupPhase = ConnectorSetup
+      , setupAuthentication = Nothing
+      }
 
 newStandaloneClient :: Multiplexer -> IO StandaloneClient
 newStandaloneClient mux = do

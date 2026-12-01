@@ -274,6 +274,7 @@ exampleClusterConfig = ClusterConfig
   , clusterMaxRetries = 3
   , clusterRetryDelay = 100000
   , clusterTopologyRefreshInterval = 600
+  , clusterMultiplexerCount = 1
   }
 ```
 
@@ -390,6 +391,7 @@ main = do
         { standaloneNodeAddress     = NodeAddress "redis.example.com" 6379
         , standaloneConnector       = clusterPlaintextConnector
         , standaloneMultiplexerCount = 4  -- 4 multiplexed connections
+        , standaloneConnectionTimeout = 5 -- seconds to connect
         }
   result <- withStandaloneClient config $ \client ->
     runStandaloneClient client
@@ -437,6 +439,7 @@ exampleClusterConfig = ClusterConfig
   , clusterMaxRetries = 3
   , clusterRetryDelay = 100000
   , clusterTopologyRefreshInterval = 600
+  , clusterMultiplexerCount = 1
   }
 ```
 
@@ -448,7 +451,10 @@ library's RESP2 contract and never negotiates RESP3.
 
 The policy is applied exactly once to every seed, topology-refresh, pooled,
 keyed multiplexer, MOVED/ASK target, replacement, reconnect, and stored
-connector connection before that connection is exposed. Authentication failure
+connector connection before that connection is exposed. After a successful
+authentication the library names itself with `CLIENT SETINFO LIB-NAME` and
+`LIB-VER`; an error reply to those, as from servers older than Redis 7.2, is
+ignored. Authentication failure
 or timeout abortively closes the transport, and
 `ClusterAuthenticationException` contains only the endpoint, never the
 credential or server response.
@@ -493,20 +499,31 @@ connection time is the per-attempt deadline multiplied by the retry count, plus
 configured retry backoff. Timeout retries do not start an additional topology
 refresh connection.
 
-The low-level `connectPlaintext`, `connectTLS`, `clusterPlaintextConnector`, and
-`clusterTLSConnector` helpers are intentionally unbounded because they do not
-take timeout configuration. Direct callers should use the timeout-aware
-variants:
+Each client decides its setup deadline in one place and applies it exactly
+once around the connector it is given, with authentication inside the same
+deadline. Cluster clients and `createPool` use `PoolConfig.connectionTimeout`;
+standalone clients use `standaloneConnectionTimeout` (5 seconds in
+`defaultStandaloneConfig`). Pass them an untimed connector such as
+`clusterPlaintextConnector` or `clusterTLSConnector`: the library does not
+export a connector that already carries a deadline, so deadlines cannot be
+nested.
+
+To open a single connection yourself, use `connectNode`, which applies the same
+deadline and optional authentication, or the `connectPlaintextWithTimeout` and
+`connectTLSWithTimeout` helpers:
 
 ```haskell
 {-# LANGUAGE DataKinds #-}
 
 import Database.Redis ( ByteString
                       , ConnectionStatus (..)
+                      , NodeAddress (..)
+                      , PlainTextClient
                       , RedisClientError (..)
                       , StandaloneConfig (..)
                       , TLSClient
-                      , clusterPlaintextConnectorWithTimeout
+                      , clusterPlaintextConnector
+                      , connectNode
                       , connectTLSWithTimeout
                       , defaultStandaloneConfig
                       , runStandaloneClient
@@ -517,20 +534,19 @@ tlsConnection :: IO (TLSClient 'Connected)
 tlsConnection =
   connectTLSWithTimeout 5 "redis.example.net" 6380
 
+plaintextConnection :: IO (PlainTextClient 'Connected)
+plaintextConnection =
+  connectNode 5 Nothing clusterPlaintextConnector
+    (NodeAddress "redis.example.net" 6379)
+
 standalonePing :: IO (Either RedisClientError ByteString)
 standalonePing =
   withStandaloneClient standaloneConfig $ \client ->
     runStandaloneClient client Redis.ping
   where
     standaloneConfig = defaultStandaloneConfig
-      { standaloneConnector = clusterPlaintextConnectorWithTimeout 5 }
+      { standaloneConnectionTimeout = 10 }
 ```
-
-`createClusterClientWithAuthentication` supervises the raw connector and AUTH
-under one configured deadline. Do not pass a separately timeout-wrapped
-connector to that constructor, because nested deadlines obscure the intended
-single-attempt budget. `withConnectionTimeoutSupervised` remains available for
-custom lower-level initialization.
 
 The caller-side deadline is independent of asynchronous exception delivery.
 The supervisor returns at the configured wall-clock boundary, requests worker

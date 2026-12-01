@@ -67,7 +67,6 @@ module Database.Redis.Cluster.Internal.ClientImplementation
     -- * Client Lifecycle
     createClusterClient,
     createClusterClientWithAuthentication,
-    createClusterClientWithBoundedConnector,
     createClusterClientWithFactories,
     closeClusterClient,
     withClusterClient,
@@ -140,19 +139,18 @@ import           Data.Time.Clock                                (NominalDiffTime
                                                                  diffUTCTime,
                                                                  getCurrentTime)
 import           Data.Word                                      (Word16)
-import           Database.Redis.Client                          (Client (..),
-                                                                 ConnectionStatus (..))
+import           Database.Redis.Client                          (Client (..))
 import           Database.Redis.Cluster                         (ClusterNode (..),
                                                                  ClusterTopology,
                                                                  NodeAddress (..),
                                                                  calculateSlot,
                                                                  parseClusterSlots)
-import           Database.Redis.Cluster.ConnectionPool          (ConnectionPool,
+import           Database.Redis.Cluster.ConnectionPool          (ConnectionPool (poolConnector),
                                                                  PoolConfig (..),
                                                                  closePool,
                                                                  createPool,
-                                                                 withConnection,
-                                                                 withConnectionBounded)
+                                                                 createPoolWithAuthentication,
+                                                                 withConnection)
 import           Database.Redis.Cluster.Internal.CommandGrammar (CommandFrameRouting (..),
                                                                  classifyCommandFrame,
                                                                  renderCommandGrammarError)
@@ -175,12 +173,11 @@ import           Database.Redis.Command                         (ClientReplyMode
                                                                  parseWith,
                                                                  runRedisCommandClient)
 import qualified Database.Redis.Command                         as RedisCommandClient
-import           Database.Redis.Connector                       (ConnectionPhase (..),
+import           Database.Redis.Internal.Connector              (ClusterAuthentication (..),
+                                                                 ClusterAuthenticationException (..),
                                                                  ConnectionSetupException,
-                                                                 ConnectionSupervisor (..),
                                                                  Connector,
-                                                                 withConnectionTimeout,
-                                                                 withConnectionTimeoutSupervised)
+                                                                 connectBounded)
 import           Database.Redis.Internal.MultiplexPool          (MultiplexPool,
                                                                  closeMultiplexPool,
                                                                  createMultiplexPool,
@@ -366,35 +363,9 @@ data ClusterConfig = ClusterConfig
   , clusterMaxRetries              :: Int -- ^ Maximum retry attempts on MOVED\/ASK\/transient errors (default: 3).
   , clusterRetryDelay              :: Int -- ^ Initial retry delay in microseconds; doubled on each retry (default: 100000 = 100ms).
   , clusterTopologyRefreshInterval :: Int -- ^ Seconds between automatic background topology refreshes (default: 600 = 10 min).
+  , clusterMultiplexerCount        :: Int -- ^ Multiplexers per node for keyed commands (default: 1). Values below 1 are treated as 1.
   }
   deriving (Show)
-
--- | Authentication applied once to every physical cluster connection before
--- it is used for topology discovery, pooling, multiplexing, or redirects.
---
--- Password authentication sends @AUTH password@. ACL authentication sends
--- @HELLO 2 AUTH username password@, explicitly retaining RESP2.
-data ClusterAuthentication
-  = ClusterPassword !ByteString
-  | ClusterACL !ByteString !ByteString
-  deriving (Eq)
-
-instance Show ClusterAuthentication where
-  show (ClusterPassword _) = "ClusterPassword <redacted>"
-  show (ClusterACL _ _)    = "ClusterACL <redacted> <redacted>"
-
--- | Authentication failed for a physical connection. The server response and
--- credentials are intentionally omitted.
-newtype ClusterAuthenticationException
-  = ClusterAuthenticationFailed NodeAddress
-  deriving (Eq, Show)
-
-instance Exception ClusterAuthenticationException where
-  toException = redisFailureToException
-  fromException = redisFailureFromException
-
-instance RedisFailure ClusterAuthenticationException where
-  redisFailure = RedisTransportError . toException
 
 -- | Runtime cluster authentication is unsupported because Redis credentials
 -- are connection-scoped. Configure authentication during client construction.
@@ -412,7 +383,7 @@ data ClusterClient client = ClusterClient
   { clusterTopology       :: TVar ClusterTopology,
     clusterConnectionPool :: ConnectionPool client,
     clusterConfig         :: ClusterConfig,
-    clusterConnector      :: Connector client,   -- ^ Connector factory used for all connections
+    clusterConnector      :: Connector client,   -- ^ Opens dedicated connections; production clients use the pool's bounded connector
     clusterRefreshLock    :: MVar ()  -- ^ Lock to prevent concurrent topology refreshes
   , clusterMultiplexPool  :: MultiplexPool client -- ^ Multiplexer pool for pipelined command execution
   , clusterNodeTransport  :: NodeTransport client
@@ -421,7 +392,9 @@ data ClusterClient client = ClusterClient
   }
 
 -- | Internal constructor: a client over the given pools that reaches nodes
--- through them with the production node transport.
+-- through them with the production node transport. The connector opens
+-- dedicated connections; production clients pass the connection pool's
+-- bounded connector.
 assembleClusterClient
   :: (Client client)
   => TVar ClusterTopology
@@ -440,7 +413,7 @@ assembleClusterClient topology pool config connector refreshLock muxPool =
     , clusterRefreshLock = refreshLock
     , clusterMultiplexPool = muxPool
     , clusterNodeTransport =
-        multiplexedNodeTransport pool connector muxPool
+        multiplexedNodeTransport pool muxPool
     }
 
 -- | Internal test seam: a client that reaches every node through the given
@@ -454,7 +427,7 @@ newClusterClientWithTransport
   -> IO (ClusterClient client)
 newClusterClientWithTransport config topology transport = do
   topologyVar <- newTVarIO topology
-  pool <- createPool $ clusterPoolConfig config
+  pool <- createPool (clusterPoolConfig config) noConnection
   refreshLock <- newMVar ()
   muxPool <- createMultiplexPool noConnection 1
   return ClusterClient
@@ -551,14 +524,16 @@ instance (Client client) => MonadFail (ClusterCommandClient client) where
 
 -- | Connect to the seed node, issue @CLUSTER SLOTS@, and build the initial topology.
 -- Throws on failure to connect or parse the topology response.
+--
+-- Pass an untimed connector such as 'Database.Redis.Connector.clusterPlaintextConnector'.
+-- The client bounds every connection attempt by 'connectionTimeout' itself.
 createClusterClient ::
   (Client client) =>
   ClusterConfig ->
   Connector client ->
   IO (ClusterClient client)
-createClusterClient config connector = do
-  createClusterClientWithFactoriesUsing
-    False createPool createMultiplexPool config connector
+createClusterClient config =
+  createClusterClientUsing createMultiplexPool config Nothing
 
 -- | Construct a cluster client whose every physical connection is
 -- authenticated before first use. Authentication shares the configured
@@ -569,93 +544,38 @@ createClusterClientWithAuthentication
   -> ClusterAuthentication
   -> Connector client
   -> IO (ClusterClient client)
-createClusterClientWithAuthentication config authentication connector =
-  createClusterClientWithBoundedConnector config authenticatedConnector
-  where
-    authenticatedConnector =
-      withConnectionTimeoutSupervised
-        (connectionTimeout $ clusterPoolConfig config)
-        initialPhase $ \supervisor addr -> do
-          conn <- connector addr
-          cleanup <- registerConnectedTransport supervisor conn
-          setConnectionPhase supervisor Authentication
-          authenticateClusterConnection authentication addr conn
-            `onException` cleanup
-    initialPhase
-      | useTLS (clusterPoolConfig config) = TLSConnectionSetup
-      | otherwise = PlaintextConnectionSetup
+createClusterClientWithAuthentication config authentication =
+  createClusterClientUsing createMultiplexPool config (Just authentication)
 
-authenticateClusterConnection
-  :: (Client client)
-  => ClusterAuthentication
-  -> NodeAddress
-  -> client 'Connected
-  -> IO (client 'Connected)
-authenticateClusterConnection authentication addr conn = do
-  outcome <- try $ State.evalStateT
-    (unRedisCommandClient authenticationAction)
-    (ClientState conn BS8.empty)
-  case outcome of
-    Right response ->
-      case response of
-        RespError _ -> throwIO $ ClusterAuthenticationFailed addr
-        _           -> return conn
-    Left (err :: SomeException) ->
-      case fromException err of
-        Just async -> throwIO (async :: SomeAsyncException)
-        Nothing    -> throwIO $ ClusterAuthenticationFailed addr
-  where
-    authenticationAction =
-      case authentication of
-        ClusterPassword password ->
-          RedisCommandClient.authenticatePassword password
-        ClusterACL username password ->
-          RedisCommandClient.authenticateACL username password
-
--- | Construct a cluster client from a phase-aware connector that already owns
--- its complete setup deadline, including authentication when applicable.
-createClusterClientWithBoundedConnector ::
-  (Client client) =>
-  ClusterConfig ->
-  Connector client ->
-  IO (ClusterClient client)
-createClusterClientWithBoundedConnector config connector =
-  createClusterClientWithFactoriesUsing
-    True createPool createMultiplexPool config connector
-
--- | Internal construction seam for deterministic failure-injection tests.
+-- | Internal construction seam for deterministic failure-injection tests:
+-- builds an unauthenticated client with the given multiplexer pool factory.
 createClusterClientWithFactories
   :: (Client client)
-  => (PoolConfig -> IO (ConnectionPool client))
-  -> (Connector client -> Int -> IO (MultiplexPool client))
+  => (Connector client -> Int -> IO (MultiplexPool client))
   -> ClusterConfig
   -> Connector client
   -> IO (ClusterClient client)
-createClusterClientWithFactories createConnectionPool createMuxPool config connector = do
-  createClusterClientWithFactoriesUsing
-    False createConnectionPool createMuxPool config connector
+createClusterClientWithFactories createMuxPool config =
+  createClusterClientUsing createMuxPool config Nothing
 
-createClusterClientWithFactoriesUsing
+createClusterClientUsing
   :: (Client client)
-  => Bool
-  -> (PoolConfig -> IO (ConnectionPool client))
-  -> (Connector client -> Int -> IO (MultiplexPool client))
+  => (Connector client -> Int -> IO (MultiplexPool client))
   -> ClusterConfig
+  -> Maybe ClusterAuthentication
   -> Connector client
   -> IO (ClusterClient client)
-createClusterClientWithFactoriesUsing connectorIsBounded
-    createConnectionPool createMuxPool config connector = do
-  pool <- createConnectionPool (clusterPoolConfig config)
+createClusterClientUsing createMuxPool config authentication connector = do
+  pool <- case authentication of
+    Nothing -> createPool poolCfg connector
+    Just credentials ->
+      createPoolWithAuthentication poolCfg credentials connector
   build pool `onException` closePool pool
   where
+    poolCfg = clusterPoolConfig config
     build pool = do
-  -- Discover initial topology before creating TVar
-      let seedNode = clusterSeedNode config
-      let connectFromPool =
-            if connectorIsBounded
-              then withConnectionBounded
-              else withConnection
-      response <- connectFromPool pool seedNode connector $ \conn -> do
+      -- Discover initial topology before creating TVar
+      response <- withConnection pool (clusterSeedNode config) $ \conn -> do
         let clientState = ClientState conn BS8.empty
         State.evalStateT (unRedisCommandClient clusterSlots) clientState
 
@@ -665,19 +585,14 @@ createClusterClientWithFactoriesUsing connectorIsBounded
         Right initialTopology -> do
           topology <- newTVarIO initialTopology
           refreshLock <- newMVar ()
-          let poolCfg = clusterPoolConfig config
-              phase =
-                if useTLS poolCfg
-                  then TLSConnectionSetup
-                  else PlaintextConnectionSetup
-              boundedConnector
-                | connectorIsBounded = connector
-                | otherwise =
-                    withConnectionTimeout
-                      (connectionTimeout poolCfg) phase connector
-          muxPool <- createMuxPool boundedConnector 1
+          -- The multiplexers and dedicated connections share the pool's
+          -- bounded connector, so every connection gets the same single
+          -- deadline and authentication.
+          let bounded = connectBounded $ poolConnector pool
+          muxPool <- createMuxPool bounded
+            (max 1 $ clusterMultiplexerCount config)
           return $ assembleClusterClient
-            topology pool config boundedConnector refreshLock muxPool
+            topology pool config bounded refreshLock muxPool
 
 -- | Close all pooled connections across every node.
 -- Closure is terminal and idempotent: owned transports are closed exactly once,
@@ -889,10 +804,9 @@ data NodeTransport client = NodeTransport
 multiplexedNodeTransport
   :: (Client client)
   => ConnectionPool client
-  -> Connector client
   -> MultiplexPool client
   -> NodeTransport client
-multiplexedNodeTransport pool connector muxPool =
+multiplexedNodeTransport pool muxPool =
   NodeTransport
     { sendFrame = \address asking frame ->
         tryRedisClient $
@@ -902,7 +816,7 @@ multiplexedNodeTransport pool connector muxPool =
               submitToNodeWithAsking muxPool address askingFrame frame
     , withNodeSession = \address action ->
         fmap join $ tryRedisClient $
-          withConnectionBounded pool address connector $ \conn ->
+          withConnection pool address $ \conn ->
             runPooledCommand $
               State.evalStateT
                 (unRedisCommandClient action)

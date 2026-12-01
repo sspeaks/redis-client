@@ -36,8 +36,6 @@ module Database.Redis.Cluster.Client
   , ClusterRuntimeAuthenticationUnsupported (..)
   , createClusterClient
   , createClusterClientWithAuthentication
-  , createClusterClientWithBoundedConnector
-  , createClusterClientWithFactories
   , closeClusterClient
   , withClusterClient
   , withClusterClientAuthentication

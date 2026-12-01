@@ -172,12 +172,12 @@ main = hspec $ describe "Database.Redis timeout-aware public API" $ do
           :: ClusterClient PlainTextClient
           -> IO [NodeAddress]
         masters = ClusterClient.clusterMasterAddresses
-        connectNode
+        connectDedicated
           :: ClusterClient PlainTextClient
           -> NodeAddress
           -> IO (PlainTextClient 'Connected)
-        connectNode = ClusterClient.connectClusterNode
-    forward `seq` masters `seq` connectNode `seq` (pure () :: IO ())
+        connectDedicated = ClusterClient.connectClusterNode
+    forward `seq` masters `seq` connectDedicated `seq` (pure () :: IO ())
 
   it "exports master fan-out and topology snapshots for the abstract cluster client" $ do
     let fanOut
@@ -339,11 +339,46 @@ main = hspec $ describe "Database.Redis timeout-aware public API" $ do
       :: IO (Either ConnectionSetupException (TLSClient 'Connected))
     assertImmediateTimeout (NodeAddress "redis.example.net" 6380) result
 
-  it "exports and enforces the documented standalone connector deadline" $ do
+  it "exports and enforces the single-connection setup deadline" $ do
     let endpoint = NodeAddress "redis.example.net" 6379
-    result <- try $ clusterPlaintextConnectorWithTimeout 0 endpoint
+    result <- try $ connectNode 0 Nothing clusterPlaintextConnector endpoint
       :: IO (Either ConnectionSetupException (PlainTextClient 'Connected))
-    assertImmediateTimeout endpoint result
+    case result of
+      Left timeoutError ->
+        timeoutError `shouldBe` ConnectionSetupTimeout ConnectorSetup endpoint 0
+      Right _ ->
+        expectationFailure "timeout-aware helper unexpectedly connected"
+
+  it "exposes no connector that already carries a deadline" $ do
+    connectorSource <- findSource
+      [ "lib/cluster/Database/Redis/Connector.hs"
+      , "hask-redis-mux/lib/cluster/Database/Redis/Connector.hs"
+      ]
+    clientSource <- findSource
+      [ "lib/cluster/Database/Redis/Cluster/Client.hs"
+      , "hask-redis-mux/lib/cluster/Database/Redis/Cluster/Client.hs"
+      ]
+    rootSource <- findSource
+      [ "lib/redis/Database/Redis.hs"
+      , "hask-redis-mux/lib/redis/Database/Redis.hs"
+      ]
+    connectorExports <- takeWhile (/= "  ) where") . lines
+      <$> readFile connectorSource
+    clientExports <- takeWhile (/= "  ) where") . lines
+      <$> readFile clientSource
+    rootFacade <- readFile rootSource
+    forM_ [unlines connectorExports, rootFacade] $ \exports ->
+      forM_
+        [ "withConnectionTimeout"
+        , "ConnectionSupervisor"
+        , "ConnectorWithTimeout"
+        , "Database.Redis.Internal.Connector"
+        ] $ \name -> exports `shouldNotContain` name
+    forM_ [unlines clientExports, rootFacade] $ \exports ->
+      forM_
+        [ "createClusterClientWithBoundedConnector"
+        , "createClusterClientWithFactories"
+        ] $ \name -> exports `shouldNotContain` name
 
 assertImmediateTimeout
   :: NodeAddress

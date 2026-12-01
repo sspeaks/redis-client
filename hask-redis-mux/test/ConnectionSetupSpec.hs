@@ -1,6 +1,7 @@
-{-# LANGUAGE DataKinds  #-}
-{-# LANGUAGE GADTs      #-}
-{-# LANGUAGE LambdaCase #-}
+{-# LANGUAGE DataKinds         #-}
+{-# LANGUAGE GADTs             #-}
+{-# LANGUAGE LambdaCase        #-}
+{-# LANGUAGE OverloadedStrings #-}
 
 module Main (main) where
 
@@ -23,11 +24,16 @@ import           Database.Redis.Client.ConnectionSetup (PlaintextSetupOperations
                                                         runPlaintextSetup,
                                                         runTLSSetup)
 import           Database.Redis.Cluster                (NodeAddress (..))
+import           Database.Redis.Cluster.Client         (ClusterAuthentication (..),
+                                                        ClusterAuthenticationException (..))
 import           Database.Redis.Connector              (ConnectionSetupException (..),
-                                                        ConnectionSupervisor (..),
-                                                        clusterPlaintextConnectorWithTimeout,
+                                                        connectNode)
+import           Database.Redis.Internal.Connector     (ConnectionSupervisor (..),
                                                         withConnectionTimeoutSupervised)
-import           Database.Redis.Standalone             (StandaloneConfig (..),
+import           Database.Redis.Standalone             (StandaloneClient,
+                                                        StandaloneConfig (..),
+                                                        closeStandaloneClient,
+                                                        createStandaloneClientFromConfig,
                                                         defaultStandaloneConfig)
 import           GHC.Clock                             (getMonotonicTimeNSec)
 import           System.Timeout                        (timeout)
@@ -47,6 +53,26 @@ instance Client TestClient where
   send _ _ = return ()
   receive _ = return (mempty :: ByteString)
 
+-- | A transport that answers from a script of encoded replies and counts
+-- aborts and graceful closes separately.
+data ReplyClient (status :: ConnectionStatus) where
+  ReplyConnected
+    :: IORef [ByteString] -> IORef Int -> IORef Int -> ReplyClient 'Connected
+
+instance Show (ReplyClient status) where
+  show _ = "ReplyClient"
+
+instance Client ReplyClient where
+  connect = error "ReplyClient: connect is not supported"
+  close (ReplyConnected _ _ closes) = liftIO $ increment closes
+  abort (ReplyConnected _ aborts _) = liftIO $ increment aborts
+  send _ _ = return ()
+  receive (ReplyConnected replies _ _) = liftIO $ do
+    next <- atomicModifyIORef' replies $ \case
+      []          -> ([], Nothing)
+      reply : rest -> (rest, Just reply)
+    maybe (fail "ReplyClient: no scripted reply") return next
+
 data Counters = Counters
   { socketCloses  :: IORef Int
   , contextCloses :: IORef Int
@@ -54,13 +80,78 @@ data Counters = Counters
 
 main :: IO ()
 main = hspec $ do
-  describe "direct connector timeout boundary" $
-    it "supports the documented timeout-aware standalone connector" $ do
+  describe "one setup deadline per client" $ do
+    it "bounds a standalone client's connector by its configured deadline" $ do
+      never <- newEmptyMVar :: IO (MVar ())
       let config = defaultStandaloneConfig
-            { standaloneConnector =
-                clusterPlaintextConnectorWithTimeout 5
+            { standaloneNodeAddress = testNode
+            , standaloneConnector = \_ -> do
+                takeMVar never
+                error "unreachable" :: IO (TestClient 'Connected)
+            , standaloneConnectionTimeout = 1
             }
-      standaloneMultiplexerCount config `shouldBe` 1
+      standaloneConnectionTimeout defaultStandaloneConfig `shouldBe` 5
+      outcome <- timeout 3000000 $ try $
+        createStandaloneClientFromConfig config
+        :: IO (Maybe (Either SomeException StandaloneClient))
+      case outcome of
+        Nothing -> expectationFailure "standalone setup was not bounded"
+        Just (Right client) -> do
+          closeStandaloneClient client
+          expectationFailure "stalled connector unexpectedly connected"
+        Just (Left err) ->
+          fromException err `shouldBe`
+            Just (ConnectionSetupTimeout ConnectorSetup testNode 1)
+
+    it "bounds a stalled connector opened with connectNode" $ do
+      never <- newEmptyMVar :: IO (MVar ())
+      let connector _ = do
+            takeMVar never
+            error "unreachable" :: IO (TestClient 'Connected)
+      outcome <- timeout 3000000 $ try $
+        connectNode 1 Nothing connector testNode
+      case outcome of
+        Just (Left err) ->
+          fromException err `shouldBe`
+            Just (ConnectionSetupTimeout ConnectorSetup testNode 1)
+        Just (Right _) ->
+          expectationFailure "stalled connector unexpectedly connected"
+        Nothing -> expectationFailure "connectNode was not bounded"
+
+    it "aborts a connectNode connection whose AUTH is rejected, once" $ do
+      replies <- newIORef ["-WRONGPASS invalid password\r\n"]
+      aborts <- newIORef 0
+      closes <- newIORef 0
+      result <- try $ connectNode 5
+        (Just $ ClusterPassword "rejected-secret")
+        (const $ return $ ReplyConnected replies aborts closes)
+        testNode
+      case result of
+        Left err -> do
+          fromException err `shouldBe`
+            Just (ClusterAuthenticationFailed testNode)
+          show err `shouldNotContain` "rejected-secret"
+        Right _ -> expectationFailure "rejected AUTH unexpectedly connected"
+      awaitExpected aborts 1
+      readIORef aborts `shouldReturn` 1
+      readIORef closes `shouldReturn` 0
+
+    it "names the library after AUTH and tolerates servers without CLIENT SETINFO" $ do
+      replies <- newIORef
+        [ "+OK\r\n"
+        , "-ERR unknown subcommand 'SETINFO'\r\n"
+        , "-ERR unknown subcommand 'SETINFO'\r\n"
+        ]
+      aborts <- newIORef 0
+      closes <- newIORef 0
+      conn <- connectNode 5
+        (Just $ ClusterACL "acl-user" "acl-secret")
+        (const $ return $ ReplyConnected replies aborts closes)
+        testNode
+      readIORef replies `shouldReturn` []
+      close conn
+      readIORef aborts `shouldReturn` 0
+      readIORef closes `shouldReturn` 1
   describe "production plaintext setup deadline" $
     mapM_ plaintextTimeoutCase
       [ (DNSResolution, 0)

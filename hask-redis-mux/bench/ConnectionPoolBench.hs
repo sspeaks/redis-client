@@ -57,17 +57,17 @@ runCase capabilities nodeCount capacity waiterCount = do
         [NodeAddress ("benchmark-" <> show index) 6379 | index <- [0 .. nodeCount - 1]]
       holderCount = nodeCount * capacity
       idleOperations = max nodeCount (capabilities * nodeCount * 64)
-  pool <- createPool config
   connectionCounts <- newIORef (Map.empty :: Map.Map NodeAddress Int)
   let connector address = do
         atomicModifyIORef' connectionCounts $ \counts ->
           (Map.insertWith (+) address 1 counts, ())
         return BenchConnected
+  pool <- createPool config connector
 
   releaseHolders <- newEmptyMVar
   holderStarted <- newEmptyMVar
   holders <- forM [(address, slot) | address <- addresses, slot <- [1 .. capacity]] $
-    \(address, _) -> async $ withConnection pool address connector $ \_ -> do
+    \(address, _) -> async $ withConnection pool address $ \_ -> do
       putMVar holderStarted ()
       takeMVar releaseHolders
   replicateM_ holderCount (takeMVar holderStarted)
@@ -79,7 +79,7 @@ runCase capabilities nodeCount capacity waiterCount = do
     do
       waiter <- async $ do
         started <- getMonotonicTimeNSec
-        withConnection pool address connector $ \_ ->
+        withConnection pool address $ \_ ->
           atomicModifyIORef' completionOrder $ \completed ->
             (prependOrder address waiterIndex completed, ())
         finished <- getMonotonicTimeNSec
@@ -87,10 +87,10 @@ runCase capabilities nodeCount capacity waiterCount = do
       awaitWaiters pool address ((waiterIndex - 1) `div` nodeCount + 1)
       return waiter
 
-  idlePool <- createPool config
+  idlePool <- createPool config connector
   let idleOperation address = do
         started <- getMonotonicTimeNSec
-        withConnection idlePool address connector $ \_ -> return ()
+        withConnection idlePool address $ \_ -> return ()
         finished <- getMonotonicTimeNSec
         return (finished - started)
   mixedSamples <- mapConcurrently idleOperation (take idleOperations $ cycle addresses)
