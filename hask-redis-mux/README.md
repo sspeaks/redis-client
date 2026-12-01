@@ -194,9 +194,12 @@ slot; mismatched keys fail locally with `CROSSSLOT` before a command is sent.
 `getex` and `zrangestore` accept their Redis option tokens as `ByteString`
 lists and validate them against the bundled Redis 7.2 command metadata.
 
-Because `RedisCommands` is a public typeclass, adding methods requires
-downstream custom instances to implement them. This is a PVP breaking change
-and is therefore part of the planned 0.3.0.0 release.
+A custom `RedisCommands` instance implements only
+`interpretCommandDescriptor`: every command method has a default that builds
+its `CommandDescriptor` and sends it through that method, so new commands need
+no changes in downstream instances. Requiring `interpretCommandDescriptor` is
+itself a PVP breaking change and is therefore part of the planned 0.3.0.0
+release.
 
 ## Bracket Pattern (Recommended)
 
@@ -275,6 +278,16 @@ Transport, setup, cleanup, and retry failures retain structured
 transport cause using `fromException`; the library does not replace it with
 `displayException`. Asynchronous exceptions such as thread cancellation are
 re-thrown and never converted to `Left`.
+
+A standalone client does not reconnect after its connection fails. Every later
+command on that client returns `RedisTransportError` whose cause is the
+`MultiplexerDead` constructor of `MultiplexerException` (from
+`Database.Redis.Internal.Multiplexer`). Create a new client to reconnect;
+`runRedis` does this per call. `RedisLifecycleError RedisClientClosed` is
+reserved for a client its owner closed, through `closeStandaloneClient`,
+`withStandaloneClient` or `runRedis`. The cluster client instead replaces dead
+multiplexers itself. See
+[ADR-0007](../docs/adr/0007-report-standalone-transport-failure-distinctly.md).
 
 This is a breaking replacement for the former mix of thrown runner failures,
 `Either ClusterError`, and `MonadFail`. Migration consists of matching the
