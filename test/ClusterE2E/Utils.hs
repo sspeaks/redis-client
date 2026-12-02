@@ -38,7 +38,8 @@ import           Control.Exception                     (IOException, evaluate,
 import           Control.Monad                         (void)
 import qualified Control.Monad.State                   as State
 import qualified Data.ByteString                       as BS
-import           Database.Redis.Command                (ClientState (..),
+import           Database.Redis.Command                (RedisCommandClient)
+import           Database.Redis.Command.Internal       (ClientState (..),
                                                         RedisCommandClient (..))
 import           Database.Redis.Resp                   (RespData (..))
 import           E2EHelpers                            (cleanupProcess,
@@ -64,9 +65,7 @@ createTestClusterClient = do
         { clusterSeedNode = NodeAddress "redis1.local" 6379,
           clusterPoolConfig = PoolConfig
             { maxConnectionsPerNode = 1,
-              connectionTimeout = 5000,
-              maxRetries = 3,
-              useTLS = False
+              connectionTimeout = 5000
             },
           clusterMaxRetries = 3,
           clusterRetryDelay = 100000,

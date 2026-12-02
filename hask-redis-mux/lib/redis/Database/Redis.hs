@@ -10,8 +10,8 @@
 -- functions are named after Redis commands, so @get@ would otherwise clash
 -- with @get@ from "Control.Monad.State"; @Redis.get@ keeps the Redis name.
 --
--- The legacy top-level package library still exposes the internal multiplexing
--- modules for source compatibility, but this facade does not re-export them.
+-- Modules with @Internal@ in their name are not part of the supported
+-- interface and are not re-exported here (ADR-0010).
 --
 -- __Standalone usage with bracket pattern (recommended):__
 --
@@ -83,8 +83,6 @@
 --   , clusterPoolConfig = PoolConfig
 --       { maxConnectionsPerNode = 2
 --       , connectionTimeout = 5
---       , maxRetries = 3
---       , useTLS = False
 --       }
 --   , clusterMaxRetries = 3
 --   , clusterRetryDelay = 100000
@@ -157,10 +155,10 @@ import           Database.Redis.Cluster.ConnectionPool (ConnectionPool (..),
 import           Database.Redis.Command                (ClientReplyModeUnsupported (..),
                                                         ClientReplyUncertainWrite (..),
                                                         ClientReplyValues (..),
-                                                        ClientState (..),
+                                                        ClientState,
                                                         RedisClientError (..),
                                                         RedisClusterFailure (..),
-                                                        RedisCommandClient (..),
+                                                        RedisCommandClient,
                                                         RedisCommands (..),
                                                         RedisLifecycleFailure (..),
                                                         RedisProtocolFailure (..),
@@ -168,10 +166,6 @@ import           Database.Redis.Command                (ClientReplyModeUnsupport
                                                         encodeBulkArg,
                                                         encodeCommand,
                                                         encodeCommandBuilder,
-                                                        encodeGetBuilder,
-                                                        encodeSetBuilder,
-                                                        parseManyWith,
-                                                        parseWith, showBS,
                                                         tryRedisClient)
 import           Database.Redis.Connector              (ConnectionPhase (..),
                                                         ConnectionSetupException (..),
@@ -200,7 +194,7 @@ import           Database.Redis.Standalone             (StandaloneClient,
                                                         createStandaloneClientFromConfig,
                                                         defaultStandaloneConfig,
                                                         defaultStandaloneReconnect,
-                                                        reconnectBackoffDelays,
+                                                        isConnectionLost,
                                                         runRedis,
                                                         runStandaloneClient,
                                                         withStandaloneClient)

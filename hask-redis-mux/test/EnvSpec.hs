@@ -18,7 +18,7 @@ import           Control.Exception                     (AsyncException (..),
                                                         ErrorCall (..),
                                                         SomeException,
                                                         fromException, throwIO,
-                                                        toException, try)
+                                                        try)
 import           Control.Monad                         (void)
 import           Control.Monad.IO.Class                (MonadIO, liftIO)
 import           Control.Monad.Reader                  (MonadReader, ReaderT,
@@ -48,9 +48,9 @@ import           Database.Redis.Command                (ClientReplyValues (..),
                                                         RedisClientError (..),
                                                         RedisLifecycleFailure (..))
 import qualified Database.Redis.Command                as Command
+import           Database.Redis.Command.Internal       (showBS)
 import           Database.Redis.Env                    (HasRedis (..), tryRedis)
 import qualified Database.Redis.Env                    as Redis
-import           Database.Redis.Internal.Multiplexer   (MultiplexerException (..))
 import           Database.Redis.Resp                   (RespData (..))
 import           Database.Redis.Standalone
 import           System.Timeout                        (timeout)
@@ -256,8 +256,7 @@ main = hspec $ do
       (first, _) <- runApp (Env "app" client) (tryRedis (bumpVisits "home"))
       first `shouldSatisfy` isTransportError
       (later, _) <- runApp (Env "app" client) (tryRedis (bumpVisits "home"))
-      later `shouldBe` Left
-        (RedisTransportError $ toException $ MultiplexerDead "Multiplexer destroyed")
+      later `shouldSatisfy` either isConnectionLost (const False)
       closeStandaloneClient client
 
     it "a closed client throws RedisClientClosed" $ do
@@ -353,8 +352,6 @@ withCluster rules action = do
       , clusterPoolConfig = PoolConfig
           { maxConnectionsPerNode = 1
           , connectionTimeout = 5
-          , maxRetries = 1
-          , useTLS = False
           }
       , clusterMaxRetries = 1
       , clusterRetryDelay = 1
@@ -363,7 +360,7 @@ withCluster rules action = do
       }
 
 showBytes :: Integer -> ByteString
-showBytes = Command.showBS
+showBytes = showBS
 
 isTransportError :: Either RedisClientError a -> Bool
 isTransportError (Left (RedisTransportError _)) = True

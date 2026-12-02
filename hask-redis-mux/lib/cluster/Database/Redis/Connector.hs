@@ -33,8 +33,6 @@
 --   , clusterPoolConfig = PoolConfig
 --       { maxConnectionsPerNode = 2
 --       , connectionTimeout = 5
---       , maxRetries = 3
---       , useTLS = True
 --       }
 --   , clusterMaxRetries = 3
 --   , clusterRetryDelay = 100000
@@ -182,8 +180,6 @@ connectTLSWithTimeout seconds host port =
 --   , clusterPoolConfig = PoolConfig
 --       { maxConnectionsPerNode = 2
 --       , connectionTimeout = 5
---       , maxRetries = 3
---       , useTLS = False
 --       }
 --   , clusterMaxRetries = 3
 --   , clusterRetryDelay = 100000
@@ -216,8 +212,6 @@ clusterPlaintextConnector addr =
 --   , clusterPoolConfig = PoolConfig
 --       { maxConnectionsPerNode = 2
 --       , connectionTimeout = 5
---       , maxRetries = 3
---       , useTLS = True
 --       }
 --   , clusterMaxRetries = 3
 --   , clusterRetryDelay = 100000

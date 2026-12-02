@@ -1,6 +1,5 @@
 {-# LANGUAGE DataKinds         #-}
 {-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE PatternSynonyms   #-}
 
 module LibraryE2E.ConcurrencyTests (spec) where
 
@@ -15,13 +14,13 @@ import           Data.IORef                            (IORef, newIORef,
 import qualified Data.Map.Strict                       as Map
 import           Database.Redis.Client                 (PlainTextClient)
 import           Database.Redis.Cluster.Client         (ClusterClient,
-                                                        ClusterError,
+                                                        RedisClientError (..),
+                                                        RedisClusterFailure (..),
                                                         closeClusterClient,
                                                         executeKeyedClusterCommand,
-                                                        pattern MaxRetriesExceeded,
                                                         refreshTopology)
 import           Database.Redis.Cluster.ConnectionPool (PoolConfig (..))
-import           Database.Redis.Command                (showBS)
+import           Database.Redis.Command.Internal       (showBS)
 import           Database.Redis.Resp                   (RespData (..))
 import           System.Timeout                        (timeout)
 
@@ -183,8 +182,8 @@ runHealthyOperation client healthyKey = do
     Nothing ->
       False
 
-isExpectedOutage :: Maybe (Either ClusterError RespData) -> Bool
-isExpectedOutage (Just (Left (MaxRetriesExceeded _))) = True
+isExpectedOutage :: Maybe (Either RedisClientError RespData) -> Bool
+isExpectedOutage (Just (Left (RedisClusterError (RedisRetryExhausted _ _)))) = True
 isExpectedOutage _                                    = False
 
 assertRoundTrip

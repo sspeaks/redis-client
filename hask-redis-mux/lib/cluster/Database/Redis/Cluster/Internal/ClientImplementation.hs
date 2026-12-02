@@ -1,10 +1,8 @@
 {-# LANGUAGE DataKinds         #-}
 {-# LANGUAGE GADTs             #-}
 {-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE PatternSynonyms   #-}
 {-# LANGUAGE RankNTypes        #-}
 {-# LANGUAGE TypeFamilies      #-}
-{-# LANGUAGE ViewPatterns      #-}
 
 -- | Cluster-aware Redis command client with automatic slot routing, MOVED\/ASK
 -- redirection handling, and connection pooling.
@@ -48,19 +46,6 @@ module Database.Redis.Cluster.Internal.ClientImplementation
     RedisClusterFailure (..),
     RedisLifecycleFailure (..),
     RedisProtocolFailure (..),
-    ClusterError,
-    pattern MovedError,
-    pattern AskError,
-    pattern ClusterDownError,
-    pattern TryAgainError,
-    pattern CrossSlotError,
-    pattern RedisCommandError,
-    pattern MaxRetriesExceeded,
-    pattern TopologyError,
-    pattern ConnectionError,
-    pattern ConnectionTimeoutError,
-    pattern ClusterAuthenticationError,
-    pattern ClusterClientClosed,
     ClusterConfig (..),
     ClusterAuthentication (..),
     ClusterAuthenticationException (..),
@@ -165,17 +150,17 @@ import           Database.Redis.Cluster.Internal.Topology       (applyMoved,
                                                                  topologyUpdateTime)
 import           Database.Redis.Command                         (ClientReplyModeUnsupported (..),
                                                                  ClientReplyValues (ON),
-                                                                 ClientState (..),
                                                                  CommandDescriptor,
                                                                  CommandRoute (..),
-                                                                 RedisCommandClient (..),
                                                                  RedisCommands (..),
                                                                  convertResp,
                                                                  encodeCommandBuilder,
                                                                  executeCommandDescriptor,
-                                                                 parseWith,
                                                                  runRedisCommandClient)
 import qualified Database.Redis.Command                         as RedisCommandClient
+import           Database.Redis.Command.Internal                (ClientState (..),
+                                                                 RedisCommandClient (..),
+                                                                 parseWith)
 import           Database.Redis.Env                             (HasRedis (..),
                                                                  RedisBackend (..))
 import           Database.Redis.Internal.Connector              (ClusterAuthentication (..),
@@ -198,135 +183,6 @@ import           Database.Redis.RedisError                      (RedisClientErro
                                                                  tryRedisClient)
 import           Database.Redis.Resp                            (Encodable (..),
                                                                  RespData (..))
-
--- | Deprecated compatibility name. All cluster operations now return the
--- unified 'RedisClientError' root.
-type ClusterError = RedisClientError
-
-pattern MovedError :: Word16 -> NodeAddress -> RedisClientError
-pattern MovedError slot address <-
-  (matchMoved -> Just (slot, address))
-  where
-    MovedError slot (NodeAddress host port) =
-      RedisClusterError $ RedisMoved slot host port
-
-pattern AskError :: Word16 -> NodeAddress -> RedisClientError
-pattern AskError slot address <-
-  (matchAsk -> Just (slot, address))
-  where
-    AskError slot (NodeAddress host port) =
-      RedisClusterError $ RedisAsk slot host port
-
-pattern ClusterDownError :: String -> RedisClientError
-pattern ClusterDownError message <-
-  (matchClusterDown -> Just message)
-  where
-    ClusterDownError message =
-      RedisClusterError $ RedisClusterDown $ BS8.pack message
-
-pattern TryAgainError :: String -> RedisClientError
-pattern TryAgainError message <-
-  (matchTryAgain -> Just message)
-  where
-    TryAgainError message =
-      RedisClusterError $ RedisTryAgain $ BS8.pack message
-
-pattern CrossSlotError :: String -> RedisClientError
-pattern CrossSlotError message <-
-  (matchCrossSlot -> Just message)
-  where
-    CrossSlotError message =
-      RedisClusterError $ RedisCrossSlot $ BS8.pack message
-
-pattern RedisCommandError :: ByteString -> RedisClientError
-pattern RedisCommandError message = RedisServerError message
-
-pattern MaxRetriesExceeded :: String -> RedisClientError
-pattern MaxRetriesExceeded message <-
-  (matchRetryExhausted -> Just message)
-  where
-    MaxRetriesExceeded message =
-      RedisClusterError $
-        RedisRetryExhausted 0
-          (RedisClusterError $ RedisTopologyFailure message)
-
-pattern TopologyError :: String -> RedisClientError
-pattern TopologyError message =
-  RedisClusterError (RedisTopologyFailure message)
-
-pattern ConnectionError :: String -> RedisClientError
-pattern ConnectionError message <-
-  (matchTransportFailure -> Just message)
-  where
-    ConnectionError message =
-      RedisTransportError $ toException $ userError message
-
-pattern ConnectionTimeoutError
-  :: ConnectionSetupException -> RedisClientError
-pattern ConnectionTimeoutError exception <-
-  RedisTransportError (fromException -> Just exception)
-  where
-    ConnectionTimeoutError exception =
-      RedisTransportError $ toException exception
-
-pattern ClusterAuthenticationError
-  :: ClusterAuthenticationException -> RedisClientError
-pattern ClusterAuthenticationError exception <-
-  RedisTransportError (fromException -> Just exception)
-  where
-    ClusterAuthenticationError exception =
-      RedisTransportError $ toException exception
-
-pattern ClusterClientClosed :: RedisClientError
-pattern ClusterClientClosed = RedisLifecycleError RedisClientClosed
-
-matchMoved :: RedisClientError -> Maybe (Word16, NodeAddress)
-matchMoved (RedisClusterError (RedisMoved slot host port)) =
-  Just (slot, NodeAddress host port)
-matchMoved _ = Nothing
-
-matchAsk :: RedisClientError -> Maybe (Word16, NodeAddress)
-matchAsk (RedisClusterError (RedisAsk slot host port)) =
-  Just (slot, NodeAddress host port)
-matchAsk _ = Nothing
-
-matchClusterDown :: RedisClientError -> Maybe String
-matchClusterDown (RedisClusterError (RedisClusterDown message)) =
-  Just $ BS8.unpack message
-matchClusterDown _ = Nothing
-
-matchTryAgain :: RedisClientError -> Maybe String
-matchTryAgain (RedisClusterError (RedisTryAgain message)) =
-  Just $ BS8.unpack message
-matchTryAgain _ = Nothing
-
-matchCrossSlot :: RedisClientError -> Maybe String
-matchCrossSlot (RedisClusterError (RedisCrossSlot message)) =
-  Just $ BS8.unpack message
-matchCrossSlot _ = Nothing
-
-matchRetryExhausted :: RedisClientError -> Maybe String
-matchRetryExhausted
-  (RedisClusterError (RedisRetryExhausted retries lastError)) =
-    Just $ "Max retries (" ++ show retries
-      ++ ") exceeded; last error: " ++ legacyClusterErrorName lastError
-matchRetryExhausted _ = Nothing
-
-legacyClusterErrorName :: RedisClientError -> String
-legacyClusterErrorName (RedisClusterError (RedisMoved slot host port)) =
-  "MovedError " ++ show slot ++ " " ++ show (NodeAddress host port)
-legacyClusterErrorName (RedisClusterError (RedisAsk slot host port)) =
-  "AskError " ++ show slot ++ " " ++ show (NodeAddress host port)
-legacyClusterErrorName (RedisClusterError (RedisTryAgain message)) =
-  "TryAgainError " ++ show (BS8.unpack message)
-legacyClusterErrorName (RedisClusterError (RedisClusterDown message)) =
-  "ClusterDownError " ++ show (BS8.unpack message)
-legacyClusterErrorName errorValue = show errorValue
-
-matchTransportFailure :: RedisClientError -> Maybe String
-matchTransportFailure (RedisTransportError exception) =
-  Just $ show exception
-matchTransportFailure _ = Nothing
 
 newtype TopologyValidationException = TopologyValidationException String
   deriving (Show)
@@ -619,7 +475,7 @@ createClusterClientUsing createMuxPool config authentication connector = do
 
 -- | Close all pooled connections across every node.
 -- Closure is terminal and idempotent: owned transports are closed exactly once,
--- and later commands return 'ClusterClientClosed' without reconnecting.
+-- and later commands return 'RedisClientClosed' without reconnecting.
 --
 -- Consider using 'withClusterClient' instead for automatic cleanup.
 closeClusterClient :: (Client client) => ClusterClient client -> IO ()
@@ -757,7 +613,7 @@ refreshTopologyIfStale client = do
 --
 -- Prefixes are case-sensitive and must end at the error token boundary.
 -- Malformed redirections and unrecognized server errors remain ordinary
--- 'RedisCommandError' values with their full payload preserved.
+-- 'RedisServerError' values with their full payload preserved.
 {-# INLINE classifyClusterReply #-}
 classifyClusterReply :: RespData -> Either RedisClientError RespData
 classifyClusterReply (RespError msg)
@@ -1190,11 +1046,15 @@ executeKeyed key cmdArgs = do
 crossSlotMessage :: String
 crossSlotMessage = "CROSSSLOT Keys in request don't hash to the same slot"
 
-ensureSingleSlot :: [ByteString] -> Either ClusterError ByteString
-ensureSingleSlot [] = Left $ TopologyError "expected at least one routing key"
+crossSlotError :: RedisClientError
+crossSlotError = RedisClusterError $ RedisCrossSlot $ BS8.pack crossSlotMessage
+
+ensureSingleSlot :: [ByteString] -> Either RedisClientError ByteString
+ensureSingleSlot [] =
+  Left $ RedisClusterError $ RedisTopologyFailure "expected at least one routing key"
 ensureSingleSlot (key : remainingKeys)
   | all ((== calculateSlot key) . calculateSlot) remainingKeys = Right key
-  | otherwise = Left $ CrossSlotError crossSlotMessage
+  | otherwise = Left crossSlotError
 
 
 
@@ -1220,7 +1080,7 @@ executeCommandDescriptorCluster descriptor =
         Right (FrameSingleSlot key _) ->
           executeKeyed key (RedisCommandClient.commandDescriptorFrame descriptor)
         Right (FrameCrossSlot _) ->
-          unwrapClusterResult (Left $ CrossSlotError crossSlotMessage)
+          unwrapClusterResult (Left crossSlotError)
         Left errorValue ->
           liftIO $ throwIO $ RedisProtocolError $
             RedisCommandValidationFailure $ renderCommandGrammarError errorValue
@@ -1228,8 +1088,8 @@ executeCommandDescriptorCluster descriptor =
 
 -- | Execute a keyed command via the multiplexer pool.
 -- Pre-encodes the command to a Builder, routes by slot, and handles MOVED/ASK redirection.
--- Every @RespError@ is returned as a typed 'ClusterError'; ordinary Redis
--- errors use 'RedisCommandError' and are never success-shaped.
+-- Every @RespError@ is returned as a typed 'RedisClientError'; ordinary Redis
+-- errors use 'RedisServerError' and are never success-shaped.
 --
 -- This is the low-level API for executing commands with explicit routing key.
 -- For most operations, prefer 'runClusterCommandClient' with 'RedisCommands'.

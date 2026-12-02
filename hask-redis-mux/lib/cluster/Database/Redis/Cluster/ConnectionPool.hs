@@ -47,13 +47,13 @@ import           Data.IORef                        (IORef, atomicModifyIORef',
                                                     writeIORef)
 import           Data.Map.Strict                   (Map)
 import qualified Data.Map.Strict                   as Map
+import           Data.Proxy                        (Proxy (..))
 import           Data.Typeable                     (Typeable)
 import           Database.Redis.Client             (Client (..),
                                                     ConnectionStatus (..))
 import           Database.Redis.Cluster            (NodeAddress (..))
 import           Database.Redis.Internal.Connector (BoundedConnector,
                                                     ClusterAuthentication,
-                                                    ConnectionPhase (..),
                                                     ConnectionSetup (..),
                                                     Connector, boundConnector,
                                                     connectBounded)
@@ -86,8 +86,6 @@ data ConnectionPoolStats = ConnectionPoolStats
 data PoolConfig = PoolConfig
   { maxConnectionsPerNode :: Int  -- ^ Maximum number of connections kept per node. Callers block when all connections are in use.
   , connectionTimeout     :: Int  -- ^ Per-attempt setup deadline in seconds. Covers DNS, TCP connect, and TLS context/handshake when enabled.
-  , maxRetries            :: Int  -- ^ Maximum retry attempts for cluster operations.
-  , useTLS                :: Bool -- ^ Whether to use TLS connections.
   }
   deriving (Show)
 
@@ -149,7 +147,7 @@ createPoolWithAuthentication config authentication =
   createPoolWithSetup config (Just authentication)
 
 createPoolWithSetup
-  :: (Client client)
+  :: forall client. (Client client)
   => PoolConfig
   -> Maybe ClusterAuthentication
   -> Connector client
@@ -163,10 +161,7 @@ createPoolWithSetup config authentication connector = do
   where
     setup = ConnectionSetup
       { setupTimeoutSeconds = connectionTimeout config
-      , setupPhase =
-          if useTLS config
-            then TLSConnectionSetup
-            else PlaintextConnectionSetup
+      , setupPhase = connectionSetupPhase (Proxy :: Proxy client)
       , setupAuthentication = authentication
       }
 

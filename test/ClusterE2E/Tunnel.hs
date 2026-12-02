@@ -5,56 +5,59 @@
 module ClusterE2E.Tunnel (spec) where
 
 import           ClusterE2E.Utils
-import           Control.Concurrent            (forkIO, threadDelay)
-import           Control.Concurrent.MVar       (newEmptyMVar, putMVar, readMVar,
-                                                takeMVar)
-import           Control.Exception             (bracket, finally, try)
-import           Control.Monad                 (forM_, when)
-import qualified Control.Monad.State           as State
-import qualified Data.Attoparsec.ByteString    as StrictParse
-import qualified Data.ByteString               as BS
-import qualified Data.ByteString.Builder       as Builder
-import qualified Data.ByteString.Char8         as BS8
-import qualified Data.ByteString.Lazy          as LBS
-import           Data.IORef                    (IORef, atomicModifyIORef',
-                                                modifyIORef', newIORef,
-                                                readIORef, writeIORef)
-import           Data.List                     (find, isInfixOf)
-import qualified Data.Map.Strict               as Map
-import           Data.Time.Calendar            (fromGregorian)
-import           Data.Time.Clock               (UTCTime (..), getCurrentTime)
-import           Database.Redis.Client         (Client (..),
-                                                ConnectionStatus (Connected),
-                                                PlainTextClient (NotConnectedPlainTextClient),
-                                                close, connect)
-import           Database.Redis.Cluster        (ClusterNode (..),
-                                                ClusterTopology,
-                                                NodeAddress (..), NodeRole (..),
-                                                SlotRange (..), calculateSlot,
-                                                findNodeAddressForSlot,
-                                                fromSlotRanges,
-                                                parseClusterSlots,
-                                                topologyNodes)
-import           Database.Redis.Cluster.Client (ClusterClient,
-                                                closeClusterClient,
-                                                clusterTopologySnapshot,
-                                                refreshTopology)
-import           Database.Redis.Command        (ClientState (..),
-                                                RedisClientError (..),
-                                                RedisCommandClient (..),
-                                                RedisCommands (..), parseWith)
-import           Database.Redis.Resp           (Encodable (encode),
-                                                RespData (..))
-import qualified Database.Redis.Resp           as Resp
-import           Network.Socket                (AddrInfo (..),
-                                                ShutdownCmd (ShutdownSend),
-                                                Socket, SocketType (Stream),
-                                                defaultProtocol, getAddrInfo,
-                                                socket)
-import qualified Network.Socket                as S
-import           Network.Socket.ByteString     (recv, sendAll)
-import           SlotMappingHelpers            (getKeyForNode)
-import           System.Timeout                (timeout)
+import           Control.Concurrent              (forkIO, threadDelay)
+import           Control.Concurrent.MVar         (newEmptyMVar, putMVar,
+                                                  readMVar, takeMVar)
+import           Control.Exception               (bracket, finally, try)
+import           Control.Monad                   (forM_, when)
+import qualified Control.Monad.State             as State
+import qualified Data.Attoparsec.ByteString      as StrictParse
+import qualified Data.ByteString                 as BS
+import qualified Data.ByteString.Builder         as Builder
+import qualified Data.ByteString.Char8           as BS8
+import qualified Data.ByteString.Lazy            as LBS
+import           Data.IORef                      (IORef, atomicModifyIORef',
+                                                  modifyIORef', newIORef,
+                                                  readIORef, writeIORef)
+import           Data.List                       (find, isInfixOf)
+import qualified Data.Map.Strict                 as Map
+import           Data.Time.Calendar              (fromGregorian)
+import           Data.Time.Clock                 (UTCTime (..), getCurrentTime)
+import           Database.Redis.Client           (Client (..),
+                                                  ConnectionStatus (Connected),
+                                                  PlainTextClient (NotConnectedPlainTextClient),
+                                                  close, connect)
+import           Database.Redis.Cluster          (ClusterNode (..),
+                                                  ClusterTopology,
+                                                  NodeAddress (..),
+                                                  NodeRole (..), SlotRange (..),
+                                                  calculateSlot,
+                                                  findNodeAddressForSlot,
+                                                  fromSlotRanges,
+                                                  parseClusterSlots,
+                                                  topologyNodes)
+import           Database.Redis.Cluster.Client   (ClusterClient,
+                                                  closeClusterClient,
+                                                  clusterTopologySnapshot,
+                                                  refreshTopology)
+import           Database.Redis.Command          (RedisClientError (..),
+                                                  RedisCommandClient,
+                                                  RedisCommands (..))
+import           Database.Redis.Command.Internal (ClientState (..),
+                                                  RedisCommandClient (..),
+                                                  parseWith)
+import           Database.Redis.Resp             (Encodable (encode),
+                                                  RespData (..))
+import qualified Database.Redis.Resp             as Resp
+import           Network.Socket                  (AddrInfo (..),
+                                                  ShutdownCmd (ShutdownSend),
+                                                  Socket, SocketType (Stream),
+                                                  defaultProtocol, getAddrInfo,
+                                                  socket)
+import qualified Network.Socket                  as S
+import           Network.Socket.ByteString       (recv, sendAll)
+import           SlotMappingHelpers              (getKeyForNode)
+import           System.Timeout                  (timeout)
 import           Test.Hspec
 
 spec :: Spec

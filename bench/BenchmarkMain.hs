@@ -65,7 +65,7 @@ import           Database.Redis.Cluster.Client                        (ClusterCl
                                                                        closeClusterClient,
                                                                        clusterTopologySnapshot)
 import           Database.Redis.Cluster.Internal.ClientImplementation (ClusterClient (clusterMultiplexPool))
-import           Database.Redis.Command                               (encodeGetBuilder,
+import           Database.Redis.Command.Internal                      (encodeGetBuilder,
                                                                        encodeSetBuilder)
 import           Database.Redis.Connector                             (Connector,
                                                                        connectNode)

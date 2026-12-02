@@ -8,8 +8,10 @@ import           Control.Exception             (AsyncException (ThreadKilled),
                                                 IOException, displayException,
                                                 fromException, throwIO,
                                                 toException, try)
-import           Control.Monad                 (filterM, forM_, void)
+import           Control.Monad                 (filterM, forM, forM_, void)
 import           Control.Monad.IO.Class        (MonadIO (..))
+import           Data.Char                     (isAlphaNum, isSpace)
+import           Data.List                     (isPrefixOf)
 import           Database.Redis
 import qualified Database.Redis.Cluster.Client as ClusterClient
 import           System.Directory              (doesFileExist)
@@ -19,6 +21,7 @@ main :: IO ()
 main = hspec $ do
   naturalResultTypesSpec
   publicApiSpec
+  supportedInterfaceSpec
 
 publicApiSpec :: Spec
 publicApiSpec = describe "Database.Redis timeout-aware public API" $ do
@@ -497,3 +500,179 @@ naturalResultTypesSpec = describe "natural command result types" $ do
       `shouldReturn` [RespBulkString "a"]
     runCanned (zrangeAs "z" 0 (-1) False) (RespArray [RespBulkString "a"])
       `shouldReturn` ["a" :: ByteString]
+
+-- ---------------------------------------------------------------------------
+-- The supported interface (ADR-0010)
+-- ---------------------------------------------------------------------------
+
+supportedInterfaceSpec :: Spec
+supportedInterfaceSpec = describe "the supported interface (ADR-0010)" $ do
+  it "re-exports no Internal module from the main library" $ do
+    modules <- mainLibraryModules
+    modules `shouldNotSatisfy` null
+    filter (elem "Internal" . moduleComponents) modules `shouldBe` []
+
+  it "exports none of the removed or moved names from any supported module" $ do
+    exports <- supportedExports
+    forM_ exports $ \(moduleName, section) -> do
+      let names = exportedWords section
+      forM_ removedNames $ \name ->
+        (moduleName, name `elem` names) `shouldBe` (moduleName, False)
+      forM_ ["ClientState (..)", "RedisCommandClient (..)", "ClusterClient (..)"] $
+        \constructors ->
+          (moduleName, constructors `isInfixOfString` section)
+            `shouldBe` (moduleName, False)
+
+  it "keeps the cluster client's fields out of every supported module" $ do
+    exports <- supportedExports
+    forM_ exports $ \(moduleName, section) ->
+      forM_ clusterClientFieldNames $ \field ->
+        (moduleName, field `elem` exportedWords section)
+          `shouldBe` (moduleName, False)
+
+  it "keeps reconnectBackoffDelays out of Database.Redis" $ do
+    exports <- supportedExports
+    case lookup "Database.Redis" exports of
+      Just section ->
+        exportedWords section `shouldNotContain` ["reconnectBackoffDelays"]
+      Nothing -> expectationFailure "Database.Redis is not re-exported"
+
+  it "configures a cluster pool with only the fields it reads" $ do
+    let config = PoolConfig 2 5
+    maxConnectionsPerNode config `shouldBe` 2
+    connectionTimeout config `shouldBe` 5
+
+  it "configures a standalone client without a multiplexer count" $ do
+    let config :: StandaloneConfig PlainTextClient
+        config = StandaloneConfig
+          (NodeAddress "localhost" 6379) clusterPlaintextConnector 5 Nothing
+    standaloneConnectionTimeout config `shouldBe` 5
+
+  it "tells a closed client from a lost connection" $ do
+    let lost :: RedisClientError -> Bool
+        lost = isConnectionLost
+    lost (RedisLifecycleError RedisClientClosed) `shouldBe` False
+    lost (RedisServerError "ERR boom") `shouldBe` False
+
+-- | Names ADR-0010 removed from, or moved out of, the supported interface.
+removedNames :: [String]
+removedNames =
+  [ -- Database.Redis.Cluster.Client
+    "ClusterError", "MovedError", "AskError", "ClusterDownError"
+  , "TryAgainError", "CrossSlotError", "RedisCommandError"
+  , "MaxRetriesExceeded", "TopologyError", "ConnectionError"
+  , "ConnectionTimeoutError", "ClusterAuthenticationError"
+  , "ClusterClientClosed"
+  , "executeKeyedClusterCommandUsingDelay"
+  , "executeKeylessClusterCommandUsingDelay"
+  , "RedirectionInfo", "parseRedirectionError"
+    -- Database.Redis.Command
+  , "unRedisCommandClient", "wrapInRay", "showBS", "parseWith"
+  , "parseManyWith", "encodeSetBuilder", "encodeGetBuilder"
+  , "geoRadiusFlagToList", "geoSearchFromToList", "geoSearchByToList"
+  , "geoSearchOptionToList"
+    -- Configuration fields
+  , "standaloneMultiplexerCount", "maxRetries", "useTLS"
+    -- Internal causes
+  , "MultiplexerDead", "MultiplexerException"
+  ]
+
+clusterClientFieldNames :: [String]
+clusterClientFieldNames =
+  [ "clusterTopology"
+  , "clusterConnectionPool"
+  , "clusterConnector"
+  , "clusterRefreshLock"
+  , "clusterMultiplexPool"
+  , "clusterNodeTransport"
+  ]
+
+-- | The modules the main library re-exports, read from the cabal file.
+mainLibraryModules :: IO [String]
+mainLibraryModules = do
+  cabalSource <- findSource
+    [ "hask-redis-mux.cabal"
+    , "hask-redis-mux/hask-redis-mux.cabal"
+    ]
+  stanzas <- lines <$> readFile cabalSource
+  let mainLibrary =
+        takeWhile (not . ("library " `isPrefixOf`))
+          . drop 1
+          . dropWhile (/= "library")
+          $ stanzas
+      afterField =
+        takeWhile isModuleLine
+          . drop 1
+          . dropWhile (not . ("reexported-modules:" `isInfixOfString`))
+          $ mainLibrary
+      isModuleLine line =
+        let stripped = dropWhile isSpace line
+        in not (null stripped) && not (':' `elem` stripped)
+            && not ("--" `isPrefixOf` stripped)
+  return
+    [ filter (/= ',') (dropWhile isSpace (dropWhile (== ',') (dropWhile isSpace line)))
+    | line <- afterField
+    ]
+
+-- | Each supported module's export list, read from its source.
+supportedExports :: IO [(String, String)]
+supportedExports = do
+  modules <- mainLibraryModules
+  forM modules $ \moduleName -> do
+    let relative = map (\c -> if c == '.' then '/' else c) moduleName ++ ".hs"
+        candidates =
+          [ prefix ++ "lib/" ++ component ++ "/" ++ relative
+          | prefix <- ["", "hask-redis-mux/"]
+          , component <-
+              [ "resp", "client", "crc16", "redis-command-client"
+              , "cluster", "redis"
+              ]
+          ]
+    source <- findSource candidates
+    contents <- readFile source
+    return (moduleName, exportSection contents)
+
+-- | A module's export list. When the list re-exports whole modules, which
+-- export what their import lists name, the imports are included too.
+exportSection :: String -> String
+exportSection contents =
+  unlines $
+    if any (("module " `isPrefixOf`) . dropWhile isSpace) (drop 1 exportList)
+      then exportList ++ imports
+      else exportList
+  where
+    header = dropWhile (not . ("module " `isPrefixOf`)) (lines contents)
+    (exportList, rest) = break endsExports header
+    imports =
+      takeWhile isImportLine (drop 1 rest)
+    isImportLine line =
+      null line || "import " `isPrefixOf` line || " " `isPrefixOf` line
+        || "--" `isPrefixOf` line
+    endsExports line =
+      let stripped = dropWhile isSpace line
+      in stripped == "where" || ") where" `isPrefixOf` stripped
+
+-- | The identifiers in an export list, without its comments.
+exportedWords :: String -> [String]
+exportedWords = words . map separate . unlines . map dropComment . lines
+  where
+    separate c
+      | isAlphaNum c || c == '_' || c == '\'' || c == '.' = c
+      | otherwise = ' '
+    dropComment line = go line
+      where
+        go ('-' : '-' : _) = ""
+        go (c : rest)      = c : go rest
+        go []              = ""
+
+moduleComponents :: String -> [String]
+moduleComponents name = case break (== '.') name of
+  (component, [])       -> [component]
+  (component, _ : rest) -> component : moduleComponents rest
+
+isInfixOfString :: String -> String -> Bool
+isInfixOfString needle haystack =
+  any (needle `isPrefixOf`) (suffixes haystack)
+  where
+    suffixes []               = [[]]
+    suffixes whole@(_ : rest) = whole : suffixes rest

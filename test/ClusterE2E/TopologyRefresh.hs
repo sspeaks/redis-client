@@ -19,8 +19,8 @@ import           Control.Concurrent.Async              (mapConcurrently)
 import           Control.Exception                     (bracket)
 
 
-import           Database.Redis.Command                (RedisCommands (..),
-                                                        showBS)
+import           Database.Redis.Command                (RedisCommands (..))
+import           Database.Redis.Command.Internal       (showBS)
 import           Test.Hspec
 
 spec :: Spec
@@ -32,9 +32,7 @@ spec = describe "Topology refresh" $ do
             { clusterSeedNode = NodeAddress "redis1.local" 6379,
               clusterPoolConfig = PoolConfig
                 { maxConnectionsPerNode = 1,
-                  connectionTimeout = 5000,
-                  maxRetries = 3,
-                  useTLS = False
+                  connectionTimeout = 5000
                 },
               clusterMaxRetries = 3,
               clusterRetryDelay = 100000,
@@ -111,9 +109,7 @@ spec = describe "Topology refresh" $ do
             { clusterSeedNode = NodeAddress "redis1.local" 6379,
               clusterPoolConfig = PoolConfig
                 { maxConnectionsPerNode = 1,  -- Currently only 1 connection is used regardless
-                  connectionTimeout = 5000,
-                  maxRetries = 3,
-                  useTLS = False
+                  connectionTimeout = 5000
                 },
               clusterMaxRetries = 3,
               clusterRetryDelay = 100000,

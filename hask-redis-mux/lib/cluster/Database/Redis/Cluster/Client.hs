@@ -1,5 +1,4 @@
 {-# LANGUAGE DataKinds           #-}
-{-# LANGUAGE PatternSynonyms     #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
 -- | Cluster-aware Redis command client with automatic slot routing and
@@ -17,19 +16,6 @@ module Database.Redis.Cluster.Client
   , RedisClusterFailure (..)
   , RedisLifecycleFailure (..)
   , RedisProtocolFailure (..)
-  , ClusterError
-  , pattern MovedError
-  , pattern AskError
-  , pattern ClusterDownError
-  , pattern TryAgainError
-  , pattern CrossSlotError
-  , pattern RedisCommandError
-  , pattern MaxRetriesExceeded
-  , pattern TopologyError
-  , pattern ConnectionError
-  , pattern ConnectionTimeoutError
-  , pattern ClusterAuthenticationError
-  , pattern ClusterClientClosed
   , ClusterConfig (..)
   , ClusterAuthentication (..)
   , ClusterAuthenticationException (..)
@@ -43,16 +29,12 @@ module Database.Redis.Cluster.Client
   , clusterTopologySnapshot
   , runClusterCommandClient
   , executeKeyedClusterCommand
-  , executeKeyedClusterCommandUsingDelay
   , executeKeylessClusterCommand
-  , executeKeylessClusterCommandUsingDelay
   , forEachMaster
   , forwardClusterFrame
   , clusterMasterAddresses
   , connectClusterNode
   , module RedisCommandClient
-  , RedirectionInfo (..)
-  , parseRedirectionError
   ) where
 
 import           Control.Concurrent                                   (forkIOWithUnmask,
