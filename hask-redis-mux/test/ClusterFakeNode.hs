@@ -35,7 +35,9 @@ module ClusterFakeNode
     -- * Replies
   , respond
   , transportFailure
+  , unknownOutcomeFailure
   , thrownFailure
+  , notSentFailure
   ) where
 
 import           Control.Exception                                    (Exception,
@@ -62,6 +64,8 @@ import           Database.Redis.Cluster.Internal.ClientImplementation (Asking (.
                                                                        newClusterClientWithTransport)
 import           Database.Redis.Command.Internal                      (ClientState (..),
                                                                        RedisCommandClient (..))
+import           Database.Redis.Internal.Multiplexer                  (Delivery (..),
+                                                                       withDelivery)
 import           Database.Redis.RedisError                            (RedisClientError (..),
                                                                        tryRedisClient)
 import           Database.Redis.Resp                                  (Encodable (..),
@@ -265,11 +269,24 @@ scriptedCluster = newFakeCluster answer
 respond :: RespData -> FakeReply
 respond = Right
 
+-- | An unreachable node: the transport failed before the command was sent,
+-- as a refused connection does, so the keyed retry policy may retry it.
 transportFailure :: String -> FakeReply
-transportFailure message =
-  Left $ RedisTransportError $ toException $ userError message
+transportFailure = notSentFailure . userError
+
+-- | The transport failed after the command may have reached Redis. The
+-- client never resubmits it (ADR-0012).
+unknownOutcomeFailure :: String -> FakeReply
+unknownOutcomeFailure message =
+  Left $ RedisTransportError $
+    withDelivery OutcomeUnknown $ toException $ userError message
 
 -- | A node whose transport throws this exception, as a socket or
 -- multiplexer would.
 thrownFailure :: (Exception failure) => failure -> FakeReply
 thrownFailure = Left . RedisTransportError . toException
+
+-- | Like 'thrownFailure', for a command the multiplexer never sent.
+notSentFailure :: (Exception failure) => failure -> FakeReply
+notSentFailure =
+  Left . RedisTransportError . withDelivery NotSent . toException

@@ -86,7 +86,9 @@ import           Database.Redis.Command                               (ClientRep
 import           Database.Redis.Connector                             (ConnectionPhase (..),
                                                                        ConnectionSetupException (..))
 import           Database.Redis.Internal.Connector                    (withConnectionTimeout)
-import           Database.Redis.Internal.Multiplexer                  (MultiplexerException (..))
+import           Database.Redis.Internal.Multiplexer                  (Delivery (..),
+                                                                       MultiplexerException (..),
+                                                                       commandDelivery)
 import           Database.Redis.Internal.MultiplexPool                (closeMultiplexPool,
                                                                        createMultiplexPool)
 import           Database.Redis.Resp                                  (Encodable (..),
@@ -198,12 +200,21 @@ spec = do
 
     it "classifies a dead multiplexer in the attempt loop the same way" $
       withFakeCluster (retryTestConfig 1 1) (mkTopology node1)
-        [onNode node1 ["GET", "k"] [thrownFailure $ MultiplexerDead "boom"]] $
+        [onNode node1 ["GET", "k"] [notSentFailure $ MultiplexerDead "boom"]] $
         \_ client -> do
           result <- runClusterCommandClientUsingDelay noDelay client
             (get "k")
           result `shouldBe`
             Left (RedisClusterError $ RedisRetryExhausted 1 deadMultiplexerError)
+
+    it "classifies a dead multiplexer with an unknown outcome the same way, without retrying" $
+      withFakeCluster (retryTestConfig 3 1) (mkTopology node1)
+        [onNode node1 ["GET", "k"] [thrownFailure $ MultiplexerDead "boom"]] $
+        \fake client -> do
+          result <- runClusterCommandClientUsingDelay noDelay client
+            (get "k")
+          result `shouldBe` Left deadMultiplexerError
+          fakeCalls fake `shouldReturn` [FakeCall node1 FrameChannel ["GET", "k"]]
 
     it "classifies a parse failure in the attempt loop as a protocol failure" $
       withFakeCluster (retryTestConfig 3 1) (mkTopology node1)
@@ -1351,6 +1362,14 @@ clusterAuthenticationSpec =
       client <- createClusterClient
         testClusterConfig { clusterAuthentication = Just credentials }
         connector
+      -- The GET may have run, so it is not resubmitted (ADR-0012); the
+      -- next command replaces the failed multiplexer.
+      failed <- executeKeyedClusterCommand client key ["GET", key]
+      case failed of
+        Left (RedisTransportError cause) ->
+          commandDelivery cause `shouldBe` Just OutcomeUnknown
+        other -> expectationFailure $
+          "Expected an unknown-outcome transport failure, got: " ++ show other
       executeKeyedClusterCommand client key ["GET", key]
         `shouldReturn` Right (RespBulkString "replacement-value")
       records <- getRecords
@@ -1918,6 +1937,43 @@ clusterErrorClassificationSpec =
 
         it ("classifies " ++ label ++ " on an ASK target") $ do
           runRedirectTargetErrorPath True reply >>= assertPathError expected
+
+    describe "transport failures (ADR-0012)" $ do
+      it "returns an unknown-outcome failure after one attempt, without refreshing the topology" $
+        withFakeCluster (retryTestConfig 3 1) (mkTopology node1)
+          [ onNode node1 ["INCR", "counter"]
+              [ unknownOutcomeFailure "reset after write"
+              , respond $ RespInteger 2
+              ]
+          , onAnyNode ["CLUSTER", "SLOTS"] [respond validClusterSlots]
+          ] $ \fake client -> do
+            outcome <- executeKeyedClusterCommandUsingDelay
+              noDelay client "counter" ["INCR", "counter"]
+            case outcome of
+              Left (RedisTransportError cause) ->
+                commandDelivery cause `shouldBe` Just OutcomeUnknown
+              other -> expectationFailure $
+                "Expected RedisTransportError after one attempt, got: "
+                  ++ show other
+            fakeCalls fake `shouldReturn`
+              [FakeCall node1 FrameChannel ["INCR", "counter"]]
+
+      it "retries a command that was never sent, after refreshing the topology" $
+        withFakeCluster (retryTestConfig 3 1) (mkTopology node1)
+          [ onNode node1 ["INCR", "counter"]
+              [ notSentFailure $ MultiplexerDead "refused at admission"
+              , respond $ RespInteger 1
+              ]
+          , onAnyNode ["CLUSTER", "SLOTS"] [respond validClusterSlots]
+          ] $ \fake client -> do
+            executeKeyedClusterCommandUsingDelay
+              noDelay client "counter" ["INCR", "counter"]
+              `shouldReturn` Right (RespInteger 1)
+            fakeCalls fake `shouldReturn`
+              [ FakeCall node1 FrameChannel ["INCR", "counter"]
+              , FakeCall node1 SessionChannel ["CLUSTER", "SLOTS"]
+              , FakeCall node1 FrameChannel ["INCR", "counter"]
+              ]
 
     it "retries TRYAGAIN on the same route with exact exponential delays" $ do
       (delays, recordDelay) <- delayRecorder
@@ -2568,12 +2624,19 @@ rawFrameIdentitySpec =
             <> commandBytes ["CLUSTER", "SLOTS"] <> encodeResp rawFrame
       closeClusterClient client
 
-    it "reconnects after a transport failure following the first raw write" $ do
+    it "does not resubmit a raw frame after a transport failure following its write, and reconnects for the next" $ do
       let key = "raw-reconnect-low"
           expectedSlot = 5979
       calculateSlot key `shouldBe` expectedSlot
       (connector, getRecords) <- createPostWriteFailureConnector
       client <- createClusterClient (retryTestConfig 2 7) connector
+      failed <- executeRawClusterCommand client (RawRouteByKey key) rawFrame
+      case failed of
+        Left (RedisTransportError cause) ->
+          commandDelivery cause `shouldBe` Just OutcomeUnknown
+        other -> expectationFailure $
+          "Expected an unknown-outcome transport failure, got: " ++ show other
+      length <$> getRecords `shouldReturn` 2
       executeRawClusterCommand client (RawRouteByKey key) rawFrame
         `shouldReturn` Right (RespSimpleString "OK")
       records <- getRecords

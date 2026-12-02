@@ -57,46 +57,47 @@ module Database.Redis.Standalone
   , isConnectionLost
   ) where
 
-import           Control.Concurrent                  (threadDelay)
-import           Control.Concurrent.MVar             (MVar, modifyMVar, newMVar)
-import           Control.Exception                   (SomeAsyncException,
-                                                      SomeException, bracket,
-                                                      fromException, mask,
-                                                      onException, throwIO,
-                                                      toException, try)
-import           Control.Monad                       ((<=<))
-import           Control.Monad.Catch                 (MonadCatch (..),
-                                                      MonadThrow (..))
-import           Control.Monad.IO.Class              (MonadIO (..))
-import           Control.Monad.Reader                (MonadReader (..), ReaderT,
-                                                      runReaderT)
-import           Data.IORef                          (IORef, atomicModifyIORef',
-                                                      newIORef, readIORef)
-import           Database.Redis.Client               (Client, PlainTextClient)
-import           Database.Redis.Cluster              (NodeAddress (..))
-import           Database.Redis.Command              (RedisCommands (..),
-                                                      commandDescriptorFrame,
-                                                      encodeCommandBuilder)
-import           Database.Redis.Connector            (Connector,
-                                                      clusterPlaintextConnector)
-import           Database.Redis.Env                  (HasRedis (..),
-                                                      RedisBackend (..))
-import           Database.Redis.Internal.Connector   (Authentication (..),
-                                                      AuthenticationFailed (..),
-                                                      ConnectionPhase (ConnectorSetup),
-                                                      ConnectionSetup (..),
-                                                      RuntimeAuthenticationUnsupported (..),
-                                                      boundConnector,
-                                                      connectBounded)
-import           Database.Redis.Internal.Multiplexer (Multiplexer,
-                                                      MultiplexerException (..),
-                                                      createMultiplexerFromConnector,
-                                                      destroyMultiplexer,
-                                                      isMultiplexerAlive,
-                                                      submitCommand)
-import           Database.Redis.RedisError           (RedisClientError (..),
-                                                      RedisLifecycleFailure (..),
-                                                      tryRedisClient)
+import           Control.Concurrent                     (threadDelay)
+import           Control.Exception                      (SomeAsyncException,
+                                                         SomeException, bracket,
+                                                         fromException, mask,
+                                                         onException, throwIO,
+                                                         toException, try)
+import           Control.Monad                          ((<=<))
+import           Control.Monad.Catch                    (MonadCatch (..),
+                                                         MonadThrow (..))
+import           Control.Monad.IO.Class                 (MonadIO (..))
+import           Control.Monad.Reader                   (MonadReader (..),
+                                                         ReaderT, runReaderT)
+import           Database.Redis.Client                  (Client,
+                                                         PlainTextClient)
+import           Database.Redis.Cluster                 (NodeAddress (..))
+import           Database.Redis.Command                 (RedisCommands (..),
+                                                         commandDescriptorFrame,
+                                                         encodeCommandBuilder)
+import           Database.Redis.Connector               (Connector,
+                                                         clusterPlaintextConnector)
+import           Database.Redis.Env                     (HasRedis (..),
+                                                         RedisBackend (..))
+import           Database.Redis.Internal.Connector      (Authentication (..),
+                                                         AuthenticationFailed (..),
+                                                         ConnectionPhase (ConnectorSetup),
+                                                         ConnectionSetup (..),
+                                                         RuntimeAuthenticationUnsupported (..),
+                                                         boundConnector,
+                                                         connectBounded)
+import           Database.Redis.Internal.Multiplexer    (MultiplexerException (..),
+                                                         createMultiplexerFromConnector,
+                                                         destroyMultiplexer)
+import           Database.Redis.Internal.NodeConnection (AfterExhaustion (..),
+                                                         NodeConnection,
+                                                         ReconnectPolicy (..),
+                                                         backoffDelays,
+                                                         newNodeConnection)
+import qualified Database.Redis.Internal.NodeConnection as NodeConnection
+import           Database.Redis.RedisError              (RedisClientError (..),
+                                                         RedisLifecycleFailure (..),
+                                                         tryRedisClient)
 
 
 -- | Configuration for a standalone Redis client.
@@ -125,8 +126,10 @@ data StandaloneConfig client = StandaloneConfig
 -- between commands:
 --
 -- * The command that saw the failure still returns
---   @Left ('RedisTransportError' _)@. Nothing is retried, so the caller still
---   learns that a write may or may not have run.
+--   @Left ('RedisTransportError' _)@ when it may have reached Redis, so the
+--   caller still learns that a write may or may not have run. Only a command
+--   that failed before it was sent is resubmitted, once, on the new
+--   connection (ADR-0012).
 -- * The next command that finds the connection dead reconnects before it
 --   runs. Concurrent callers wait for that one reconnect; the dead transport
 --   is closed exactly once.
@@ -178,15 +181,17 @@ defaultStandaloneReconnect = StandaloneReconnect
 -- >>> reconnectBackoffDelays (StandaloneReconnect 100 1000 6)
 -- [100,200,400,800,1000]
 reconnectBackoffDelays :: StandaloneReconnect -> [Int]
-reconnectBackoffDelays policy =
-  take (reconnectMaxAttempts policy - 1) $ iterate double (bound base)
-  where
-    maxDelay = max 0 (reconnectMaxDelay policy)
-    base = max 0 (reconnectBaseDelay policy)
-    bound = min maxDelay
-    double delay
-      | delay > maxDelay `div` 2 = maxDelay
-      | otherwise = delay * 2
+reconnectBackoffDelays = backoffDelays . nodeReconnectPolicy
+
+-- | The node connection policy for an opted-in client: it stays dead once
+-- its attempts run out (ADR-0009).
+nodeReconnectPolicy :: StandaloneReconnect -> ReconnectPolicy
+nodeReconnectPolicy policy = ReconnectPolicy
+  { reconnectPolicyBaseDelay = reconnectBaseDelay policy
+  , reconnectPolicyMaxDelay = reconnectMaxDelay policy
+  , reconnectPolicyMaxAttempts = reconnectMaxAttempts policy
+  , afterExhaustion = StayDead
+  }
 
 -- | Default configuration connecting to @localhost:6379@ over plaintext with
 -- 1 multiplexer, a 5-second connection deadline and no reconnect.
@@ -218,28 +223,13 @@ defaultStandaloneConfig = StandaloneConfig
 defaultStandaloneConnectionTimeout :: Int
 defaultStandaloneConnectionTimeout = 5
 
--- | A standalone Redis client backed by a multiplexer.
-data StandaloneClient = StandaloneClient
-  { standaloneMux         :: !(IORef Multiplexer)
-    -- ^ The current multiplexer. Only an opt-in reconnect replaces it.
-  , standaloneClosed      :: !(IORef Bool)
-    -- ^ Set once 'closeStandaloneClient' runs. It tells a user close apart
-    -- from a transport failure, which also leaves the multiplexer dead.
-  , standaloneReconnector :: !(Maybe Reconnector)
+-- | A standalone Redis client backed by one node connection.
+newtype StandaloneClient = StandaloneClient
+  { standaloneConnection :: NodeConnection
+    -- ^ Replaces a dead multiplexer only when the client opted in to
+    -- reconnecting. Its closed flag tells a user close apart from a
+    -- transport failure, which also leaves the multiplexer dead.
   }
-
--- | Replaces a dead multiplexer when the client opted in to reconnecting.
-data Reconnector = Reconnector
-  { reconnectorPolicy  :: !StandaloneReconnect
-  , reconnectorConnect :: !(IO Multiplexer)
-  , reconnectorState   :: !(MVar ReconnectState)
-    -- ^ Held while reconnecting, so concurrent callers reconnect once.
-  }
-
-data ReconnectState
-  = ReconnectAvailable
-  | ReconnectExhausted
-    -- ^ The attempts ran out; the client stays dead until closed.
 
 -- | Create a standalone multiplexed client by connecting to a single Redis node.
 -- This is the simple API; for more control, use 'createStandaloneClientFromConfig'.
@@ -270,35 +260,22 @@ createStandaloneClientFromConfig
   => StandaloneConfig client
   -> IO StandaloneClient
 createStandaloneClientFromConfig config = do
-  -- The reconnector opens connections through this same action, so a
+  -- The node connection reopens through this same action, so a
   -- reconnected connection is authenticated before its first command.
   let connectMux = createMultiplexerFromConnector
         (connectBounded $ boundConnector setup $ standaloneConnector config)
         (standaloneNodeAddress config)
   mux <- connectMux
-  newStandaloneClient mux
-    ((\policy -> (policy, connectMux)) <$> standaloneReconnect config)
+  (StandaloneClient <$> newNodeConnection
+      (nodeReconnectPolicy <$> standaloneReconnect config)
+      threadDelay connectMux mux)
+    `onException` destroyMultiplexer mux
   where
     setup = ConnectionSetup
       { setupTimeoutSeconds = standaloneConnectionTimeout config
       , setupPhase = ConnectorSetup
       , setupAuthentication = standaloneAuthentication config
       }
-
-newStandaloneClient
-  :: Multiplexer
-  -> Maybe (StandaloneReconnect, IO Multiplexer)
-  -> IO StandaloneClient
-newStandaloneClient mux reconnectSetup =
-  (do
-    muxRef <- newIORef mux
-    closed <- newIORef False
-    reconnector <- traverse newReconnector reconnectSetup
-    return $ StandaloneClient muxRef closed reconnector)
-    `onException` closeStandaloneMux mux
-  where
-    newReconnector (policy, connectMux) =
-      Reconnector policy connectMux <$> newMVar ReconnectAvailable
 
 -- | Close the standalone client, destroying the underlying multiplexer.
 -- The owned plaintext or TLS transport is closed exactly once. Closure is
@@ -307,14 +284,7 @@ newStandaloneClient mux reconnectSetup =
 --
 -- Consider using 'withStandaloneClient' instead for automatic cleanup.
 closeStandaloneClient :: StandaloneClient -> IO ()
-closeStandaloneClient client = do
-  -- Set the flag before reading the multiplexer: a reconnect installs its
-  -- multiplexer before checking the flag, so one of the two closes it.
-  atomicModifyIORef' (standaloneClosed client) $ const (True, ())
-  readIORef (standaloneMux client) >>= closeStandaloneMux
-
-closeStandaloneMux :: Multiplexer -> IO ()
-closeStandaloneMux = destroyMultiplexer
+closeStandaloneClient = NodeConnection.close . standaloneConnection
 
 -- | Bracket-style resource management for standalone clients.
 --
@@ -427,65 +397,11 @@ isConnectionLost _ = False
 standaloneFailure :: StandaloneClient -> RedisClientError -> IO RedisClientError
 standaloneFailure client failure
   | isConnectionLost failure = do
-      closed <- readIORef (standaloneClosed client)
+      closed <- NodeConnection.isClosed (standaloneConnection client)
       pure $ if closed
         then RedisLifecycleError RedisClientClosed
         else failure
   | otherwise = pure failure
-
--- | The multiplexer a command runs on. An opted-in client replaces a dead
--- one first; any other client runs on what it has.
-currentMultiplexer :: StandaloneClient -> IO Multiplexer
-currentMultiplexer client = do
-  mux <- readIORef (standaloneMux client)
-  case standaloneReconnector client of
-    Nothing -> return mux
-    Just reconnector -> do
-      alive <- isMultiplexerAlive mux
-      if alive then return mux else reconnect client reconnector
-
--- | Replace the dead multiplexer, once for all callers waiting on the lock.
--- Returns the multiplexer to run on: a new one, or the dead one when the
--- client is closed or gave up. Throws the last connection failure when this
--- caller used up the attempts.
-reconnect :: StandaloneClient -> Reconnector -> IO Multiplexer
-reconnect client reconnector = do
-  outcome <- modifyMVar (reconnectorState reconnector) $ \state -> do
-    current <- readIORef (standaloneMux client)
-    alive <- isMultiplexerAlive current
-    closed <- readIORef (standaloneClosed client)
-    case state of
-      _ | alive || closed -> return (state, Right current)
-      ReconnectExhausted -> return (state, Right current)
-      ReconnectAvailable -> do
-        -- Destroying is idempotent, so a racing close is harmless.
-        closeStandaloneMux current
-        attempt current Nothing attempts
-  either throwIO return outcome
-  where
-    policy = reconnectorPolicy reconnector
-    -- The first attempt is immediate; each later one waits its backoff.
-    attempts = take (reconnectMaxAttempts policy)
-      (Nothing : map Just (reconnectBackoffDelays policy))
-    attempt dead lastFailure [] =
-      return (ReconnectExhausted, maybe (Right dead) Left lastFailure)
-    attempt dead _ (delay : rest) = do
-      mapM_ threadDelay delay
-      closed <- readIORef (standaloneClosed client)
-      if closed
-        then return (ReconnectAvailable, Right dead)
-        else mask $ \restore -> do
-          connected <- try $ restore $ reconnectorConnect reconnector
-          case connected of
-            Left (failure :: SomeException)
-              | Just async <- fromException failure ->
-                  throwIO (async :: SomeAsyncException)
-              | otherwise -> restore $ attempt dead (Just failure) rest
-            Right mux -> do
-              atomicModifyIORef' (standaloneMux client) $ const (mux, ())
-              closedSince <- readIORef (standaloneClosed client)
-              if closedSince then closeStandaloneMux mux else return ()
-              return (ReconnectAvailable, Right mux)
 
 rethrowAsyncOr :: RedisClientError -> IO (Either RedisClientError a)
 rethrowAsyncOr redisError =
@@ -532,10 +448,12 @@ instance MonadCatch StandaloneCommandClient where
 -- a failure as the 'RedisClientError' 'runStandaloneClient' would return.
 instance RedisBackend StandaloneClient where
   runDescriptor client descriptor =
-    tryRedisClient (currentMultiplexer client >>= (`submitCommand` frame))
-      >>= either (throwIO <=< standaloneFailure client) pure
+    tryRedisClient (NodeConnection.submit (standaloneConnection client) [frame])
+      >>= either (throwIO <=< standaloneFailure client) single
     where
       frame = encodeCommandBuilder (commandDescriptorFrame descriptor)
+      single [response] = pure response
+      single _          = throwIO $ MultiplexerDead "expected one response"
 
 -- | A standalone client is its own environment, so the commands in
 -- "Database.Redis.Env" run inside 'runStandaloneClient'.
