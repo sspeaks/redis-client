@@ -9,3 +9,5 @@ The first attempt is immediate. Later attempts back off exponentially from `reco
 We chose a config option over a separate client type so the opt-in client keeps the standalone API, and reconnecting lazily on the next command over a background reconnect thread so the client owns no extra thread and an idle client makes no connection attempts.
 
 Amended by ADR-0011: a reconnect authenticates the new connection with the configured credentials.
+
+Amended by ADR-0012: the rule that the command which saw the failure is never retried now covers the cluster client as well. Reconnecting moves into the node connection, which the standalone client and the cluster pool share.
