@@ -123,8 +123,7 @@ assertBoundedOutage
   -> ByteString
   -> Expectation
 assertBoundedOutage client key = do
-  result <- timeout 10000000 $
-    executeKeyedClusterCommand client key ["GET", key]
+  result <- runOnStoppedNode client key ["GET", key]
   case result of
     Nothing ->
       expectationFailure "Stopped-node command exceeded the 10-second bound"

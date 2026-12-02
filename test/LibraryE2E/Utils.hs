@@ -13,6 +13,7 @@ module LibraryE2E.Utils
     -- * Command helpers
   , runCmd
   , flushAllNodes
+  , runOnStoppedNode
     -- * Docker node management
   , withStoppedNode
   , withStoppedNodes
@@ -36,8 +37,11 @@ import           Database.Redis.Cluster                (NodeAddress (..))
 import           Database.Redis.Cluster.Client         (ClusterClient,
                                                         ClusterCommandClient,
                                                         ClusterConfig (..),
+                                                        RedisClientError (..),
+                                                        RedisProtocolFailure (..),
                                                         clusterTopologySnapshot,
                                                         createClusterClient,
+                                                        executeKeyedClusterCommand,
                                                         forEachMaster,
                                                         runClusterCommandClient)
 import           Database.Redis.Cluster.ConnectionPool (PoolConfig (..))
@@ -55,6 +59,7 @@ import           LibraryE2E.NodeTargeting              (NodeOutageScenario (..),
                                                         dockerNodeTarget,
                                                         resolveNodeOutageScenario)
 import           System.Process                        (readProcessWithExitCode)
+import           System.Timeout                        (timeout)
 
 -- | Seed node for cluster discovery
 seedNode :: NodeAddress
@@ -194,3 +199,23 @@ runRaw connection arguments = runDirect connection $ RedisCommandClient $ do
   ClientState connected _ <- State.get
   liftIO $ send connected $ LBS.fromStrict $ encodeCommand arguments
   parseWith $ liftIO $ receive connected
+
+-- | Run a keyed command against a stopped node, each attempt bounded to ten
+-- seconds. An idle connection to the node only notices the stop once a
+-- command has been written to it, so that command fails with an unknown
+-- outcome and the client returns the failure instead of resubmitting it
+-- (ADR-0012). In that case the command runs once more, as a caller would,
+-- and the result of that second attempt is returned.
+runOnStoppedNode
+  :: ClusterClient PlainTextClient
+  -> BS.ByteString
+  -> [BS.ByteString]
+  -> IO (Maybe (Either RedisClientError RespData))
+runOnStoppedNode client key args = do
+  first <- attempt
+  case first of
+    Just (Left (RedisProtocolError RedisConnectionClosed)) -> attempt
+    Just (Left (RedisTransportError _))                    -> attempt
+    _                                                      -> return first
+  where
+    attempt = timeout 10000000 $ executeKeyedClusterCommand client key args
