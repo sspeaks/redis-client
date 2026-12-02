@@ -3,6 +3,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE PatternSynonyms   #-}
 {-# LANGUAGE RankNTypes        #-}
+{-# LANGUAGE TypeFamilies      #-}
 {-# LANGUAGE ViewPatterns      #-}
 
 -- | Cluster-aware Redis command client with automatic slot routing, MOVED\/ASK
@@ -127,6 +128,8 @@ import           Control.Exception                              (Exception (..),
                                                                  try)
 import           Control.Monad                                  (join, void,
                                                                  when)
+import           Control.Monad.Catch                            (MonadCatch (..),
+                                                                 MonadThrow (..))
 import           Control.Monad.IO.Class                         (MonadIO (..))
 import qualified Control.Monad.Reader                           as Reader
 import qualified Control.Monad.State                            as State
@@ -173,6 +176,8 @@ import           Database.Redis.Command                         (ClientReplyMode
                                                                  parseWith,
                                                                  runRedisCommandClient)
 import qualified Database.Redis.Command                         as RedisCommandClient
+import           Database.Redis.Env                             (HasRedis (..),
+                                                                 RedisBackend (..))
 import           Database.Redis.Internal.Connector              (ClusterAuthentication (..),
                                                                  ClusterAuthenticationException (..),
                                                                  ConnectionSetupException,
@@ -517,6 +522,24 @@ instance (Client client) => State.MonadState (ClusterClient client) (ClusterComm
   get = ClusterCommandClient State.get
   put :: ClusterClient client -> ClusterCommandClient client ()
   put = ClusterCommandClient . State.put
+
+-- | The environment is the client the runner was given.
+instance (Client client) => Reader.MonadReader (ClusterClient client) (ClusterCommandClient client) where
+  ask = ClusterCommandClient State.get
+  local f (ClusterCommandClient action) = ClusterCommandClient $ do
+    client <- State.get
+    State.put (f client)
+    result <- action
+    State.put client
+    pure result
+
+instance (Client client) => MonadThrow (ClusterCommandClient client) where
+  throwM = liftIO . throwIO
+
+instance (Client client) => MonadCatch (ClusterCommandClient client) where
+  catch (ClusterCommandClient action) handler =
+    ClusterCommandClient $
+      catch action (\failure -> let ClusterCommandClient recovery = handler failure in recovery)
 
 instance (Client client) => MonadFail (ClusterCommandClient client) where
   fail :: String -> ClusterCommandClient client a
@@ -1358,6 +1381,20 @@ renderClusterErrorReply = RespError . renderMessage
     singleLine character
       | character == '\r' || character == '\n' = ' '
       | otherwise = character
+
+-- | The cluster backend: route the command through the same attempt loop as
+-- 'runClusterCommandClient', and throw a failure as the 'RedisClientError'
+-- that runner would return.
+instance (Client client) => RedisBackend (ClusterClient client) where
+  runDescriptor client descriptor =
+    runClusterCommandClient client (executeCommandDescriptorCluster descriptor)
+      >>= either throwIO pure
+
+-- | A cluster client is its own environment, so the commands in
+-- "Database.Redis.Env" run inside 'runClusterCommandClient'.
+instance (Client client) => HasRedis (ClusterClient client) where
+  type RedisClientOf (ClusterClient client) = ClusterClient client
+  redisClient = id
 
 instance (Client client) => RedisCommands (ClusterCommandClient client) where
   interpretCommandDescriptor = executeCommandDescriptorCluster

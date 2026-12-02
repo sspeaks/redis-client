@@ -113,6 +113,10 @@ module Database.Redis
   , module Database.Redis.Standalone
     -- * Connection Helpers
   , module Database.Redis.Connector
+    -- * Application environments
+    -- | The commands for an application's own monad stack live in
+    -- "Database.Redis.Env"; import that module qualified for them.
+  , module Database.Redis.Env
     -- * ByteString (re-exported for convenience)
   , ByteString
   ) where
@@ -181,6 +185,9 @@ import           Database.Redis.Connector              (ConnectionPhase (..),
                                                         connectPlaintextWithTimeout,
                                                         connectTLS,
                                                         connectTLSWithTimeout)
+import           Database.Redis.Env                    (HasRedis (..),
+                                                        RedisBackend (..),
+                                                        tryRedis)
 import           Database.Redis.FromResp               (FromResp (..))
 import           Database.Redis.Resp                   (Encodable (..),
                                                         RespData (..),

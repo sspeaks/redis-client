@@ -1,4 +1,5 @@
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE TypeFamilies      #-}
 
 -- | Standalone multiplexed Redis client.
 --
@@ -51,18 +52,23 @@ import           Control.Exception                   (SomeAsyncException,
                                                       SomeException, bracket,
                                                       fromException, mask,
                                                       onException, throwIO, try)
+import           Control.Monad                       ((<=<))
+import           Control.Monad.Catch                 (MonadCatch (..),
+                                                      MonadThrow (..))
 import           Control.Monad.IO.Class              (MonadIO (..))
-import           Control.Monad.Reader                (ReaderT, ask, runReaderT)
+import           Control.Monad.Reader                (MonadReader (..), ReaderT,
+                                                      runReaderT)
 import           Data.IORef                          (IORef, atomicWriteIORef,
                                                       newIORef, readIORef)
 import           Database.Redis.Client               (Client, PlainTextClient)
 import           Database.Redis.Cluster              (NodeAddress (..))
-import           Database.Redis.Command              (CommandDescriptor,
-                                                      RedisCommands (..),
+import           Database.Redis.Command              (RedisCommands (..),
                                                       commandDescriptorFrame,
                                                       encodeCommandBuilder)
 import           Database.Redis.Connector            (Connector,
                                                       clusterPlaintextConnector)
+import           Database.Redis.Env                  (HasRedis (..),
+                                                      RedisBackend (..))
 import           Database.Redis.Internal.Connector   (ConnectionPhase (ConnectorSetup),
                                                       ConnectionSetup (..),
                                                       boundConnector,
@@ -75,7 +81,6 @@ import           Database.Redis.Internal.Multiplexer (Multiplexer,
 import           Database.Redis.RedisError           (RedisClientError (..),
                                                       RedisLifecycleFailure (..),
                                                       tryRedisClient)
-import           Database.Redis.Resp                 (RespData)
 
 
 -- | Configuration for a standalone Redis client.
@@ -272,16 +277,22 @@ runStandaloneClient
   :: StandaloneClient
   -> StandaloneCommandClient a
   -> IO (Either RedisClientError a)
-runStandaloneClient client (StandaloneCommandClient action) = do
-  result <- tryRedisClient $ runReaderT action client
-  case result of
-    Left (RedisTransportError cause)
+runStandaloneClient client (StandaloneCommandClient action) =
+  tryRedisClient (runReaderT action client)
+    >>= either (fmap Left . standaloneFailure client) (pure . Right)
+
+-- | A dead multiplexer is a transport failure unless the caller closed the
+-- client (ADR-0007).
+standaloneFailure :: StandaloneClient -> RedisClientError -> IO RedisClientError
+standaloneFailure client failure =
+  case failure of
+    RedisTransportError cause
       | Just (MultiplexerDead _) <- fromException cause -> do
           closed <- readIORef (standaloneClosed client)
           pure $ if closed
-            then Left $ RedisLifecycleError RedisClientClosed
-            else result
-    _ -> pure result
+            then RedisLifecycleError RedisClientClosed
+            else failure
+    _ -> pure failure
 
 rethrowAsyncOr :: RedisClientError -> IO (Either RedisClientError a)
 rethrowAsyncOr redisError =
@@ -312,13 +323,34 @@ instance MonadIO StandaloneCommandClient where
 instance MonadFail StandaloneCommandClient where
   fail = StandaloneCommandClient . liftIO . Prelude.fail
 
--- | The standalone descriptor interpreter: send the frame through the
--- multiplexer.
-submitMuxDescriptor :: CommandDescriptor -> StandaloneCommandClient RespData
-submitMuxDescriptor descriptor = do
-  client <- StandaloneCommandClient ask
-  let cmdBuilder = encodeCommandBuilder (commandDescriptorFrame descriptor)
-  liftIO $ submitCommand (standaloneMux client) cmdBuilder
+instance MonadReader StandaloneClient StandaloneCommandClient where
+  ask = StandaloneCommandClient ask
+  local f (StandaloneCommandClient r) = StandaloneCommandClient (local f r)
+
+instance MonadThrow StandaloneCommandClient where
+  throwM = liftIO . throwIO
+
+instance MonadCatch StandaloneCommandClient where
+  catch (StandaloneCommandClient r) handler =
+    StandaloneCommandClient $
+      catch r (unStandaloneCommandClient . handler)
+
+-- | The standalone backend: send the frame through the multiplexer and throw
+-- a failure as the 'RedisClientError' 'runStandaloneClient' would return.
+instance RedisBackend StandaloneClient where
+  runDescriptor client descriptor =
+    tryRedisClient (submitCommand (standaloneMux client) frame)
+      >>= either (throwIO <=< standaloneFailure client) pure
+    where
+      frame = encodeCommandBuilder (commandDescriptorFrame descriptor)
+
+-- | A standalone client is its own environment, so the commands in
+-- "Database.Redis.Env" run inside 'runStandaloneClient'.
+instance HasRedis StandaloneClient where
+  type RedisClientOf StandaloneClient = StandaloneClient
+  redisClient = id
 
 instance RedisCommands StandaloneCommandClient where
-  interpretCommandDescriptor = submitMuxDescriptor
+  interpretCommandDescriptor descriptor = do
+    client <- ask
+    liftIO $ runDescriptor client descriptor
