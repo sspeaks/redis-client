@@ -110,8 +110,10 @@ class (MonadIO m) => RedisCommands m where
   -- derived from it by building its descriptor in the method default.
   interpretCommandDescriptor :: CommandDescriptor -> m RespData
 
-  -- | Authenticate the current standalone physical connection. Cluster
-  -- clients reject this operation; use construction-time cluster credentials.
+  -- | Authenticate the current physical connection of a sequential
+  -- 'RedisCommandClient'. Multiplexed clients, standalone and cluster, reject
+  -- this operation with @RuntimeAuthenticationUnsupported@ (ADR-0011); set
+  -- credentials in their config instead.
   auth :: ByteString -> ByteString -> m ()
   auth username password =
     interpretCommandDescriptorAs $

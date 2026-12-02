@@ -30,8 +30,7 @@
 -- the same @get@\/@set@\/@del@\/… API as single-node Redis with transparent
 -- cluster slot routing, MOVED\/ASK handling, and connection pooling.
 -- Runtime 'auth' is intentionally unsupported because it cannot authenticate
--- every physical cluster connection; use
--- 'createClusterClientWithAuthentication' instead.
+-- every physical cluster connection; set 'clusterAuthentication' instead.
 --
 -- For advanced use (e.g.\ forwarding raw RESP commands), the low-level
 -- 'executeKeyedClusterCommand' and 'executeKeylessClusterCommand' are also
@@ -47,16 +46,14 @@ module Database.Redis.Cluster.Internal.ClientImplementation
     RedisLifecycleFailure (..),
     RedisProtocolFailure (..),
     ClusterConfig (..),
-    ClusterAuthentication (..),
-    ClusterAuthenticationException (..),
-    ClusterRuntimeAuthenticationUnsupported (..),
+    Authentication (..),
+    AuthenticationFailed (..),
+    RuntimeAuthenticationUnsupported (..),
     -- * Client Lifecycle
     createClusterClient,
-    createClusterClientWithAuthentication,
     createClusterClientWithFactories,
     closeClusterClient,
     withClusterClient,
-    withClusterClientAuthentication,
     refreshTopology,
     -- * Running Commands (monadic, recommended)
     runClusterCommandClient,
@@ -137,7 +134,6 @@ import           Database.Redis.Cluster.ConnectionPool          (ConnectionPool 
                                                                  PoolConfig (..),
                                                                  closePool,
                                                                  createPool,
-                                                                 createPoolWithAuthentication,
                                                                  withConnection)
 import           Database.Redis.Cluster.Internal.CommandGrammar (CommandFrameRouting (..),
                                                                  classifyCommandFrame,
@@ -163,10 +159,11 @@ import           Database.Redis.Command.Internal                (ClientState (..
                                                                  parseWith)
 import           Database.Redis.Env                             (HasRedis (..),
                                                                  RedisBackend (..))
-import           Database.Redis.Internal.Connector              (ClusterAuthentication (..),
-                                                                 ClusterAuthenticationException (..),
+import           Database.Redis.Internal.Connector              (Authentication (..),
+                                                                 AuthenticationFailed (..),
                                                                  ConnectionSetupException,
                                                                  Connector,
+                                                                 RuntimeAuthenticationUnsupported (..),
                                                                  connectBounded)
 import           Database.Redis.Internal.MultiplexPool          (MultiplexPool,
                                                                  closeMultiplexPool,
@@ -225,16 +222,13 @@ data ClusterConfig = ClusterConfig
   , clusterRetryDelay              :: Int -- ^ Initial retry delay in microseconds; doubled on each retry (default: 100000 = 100ms).
   , clusterTopologyRefreshInterval :: Int -- ^ Seconds between automatic background topology refreshes (default: 600 = 10 min).
   , clusterMultiplexerCount        :: Int -- ^ Multiplexers per node for keyed commands (default: 1). Values below 1 are treated as 1.
+  , clusterAuthentication          :: Maybe Authentication
+    -- ^ Credentials every physical connection authenticates with before
+    -- first use: pooled, multiplexed and dedicated connections alike
+    -- (ADR-0011). 'Nothing' (the usual choice) sends no credentials. It
+    -- replaces 'poolAuthentication' in 'clusterPoolConfig'.
   }
   deriving (Show)
-
--- | Runtime cluster authentication is unsupported because Redis credentials
--- are connection-scoped. Configure authentication during client construction.
-data ClusterRuntimeAuthenticationUnsupported
-  = ClusterRuntimeAuthenticationUnsupported
-  deriving (Eq, Show)
-
-instance Exception ClusterRuntimeAuthenticationUnsupported
 
 -- | A cluster client that manages topology discovery, a per-node connection pool
 -- (for keyless commands and topology refresh), and a multiplexer pool for
@@ -411,47 +405,34 @@ createClusterClient ::
   ClusterConfig ->
   Connector client ->
   IO (ClusterClient client)
-createClusterClient config =
-  createClusterClientUsing createMultiplexPool config Nothing
-
--- | Construct a cluster client whose every physical connection is
--- authenticated before first use. Authentication shares the configured
--- per-attempt connection deadline and abortively closes failed transports.
-createClusterClientWithAuthentication
-  :: (Client client)
-  => ClusterConfig
-  -> ClusterAuthentication
-  -> Connector client
-  -> IO (ClusterClient client)
-createClusterClientWithAuthentication config authentication =
-  createClusterClientUsing createMultiplexPool config (Just authentication)
+createClusterClient =
+  createClusterClientUsing createMultiplexPool
 
 -- | Internal construction seam for deterministic failure-injection tests:
--- builds an unauthenticated client with the given multiplexer pool factory.
+-- builds a client with the given multiplexer pool factory.
 createClusterClientWithFactories
   :: (Client client)
   => (Connector client -> Int -> IO (MultiplexPool client))
   -> ClusterConfig
   -> Connector client
   -> IO (ClusterClient client)
-createClusterClientWithFactories createMuxPool config =
-  createClusterClientUsing createMuxPool config Nothing
+createClusterClientWithFactories = createClusterClientUsing
 
+-- | Every physical connection, pooled or multiplexed, is authenticated with
+-- 'clusterAuthentication' inside the configured per-attempt deadline, and a
+-- transport that fails authentication is aborted.
 createClusterClientUsing
   :: (Client client)
   => (Connector client -> Int -> IO (MultiplexPool client))
   -> ClusterConfig
-  -> Maybe ClusterAuthentication
   -> Connector client
   -> IO (ClusterClient client)
-createClusterClientUsing createMuxPool config authentication connector = do
-  pool <- case authentication of
-    Nothing -> createPool poolCfg connector
-    Just credentials ->
-      createPoolWithAuthentication poolCfg credentials connector
+createClusterClientUsing createMuxPool config connector = do
+  pool <- createPool poolCfg connector
   build pool `onException` closePool pool
   where
-    poolCfg = clusterPoolConfig config
+    poolCfg = (clusterPoolConfig config)
+      { poolAuthentication = clusterAuthentication config }
     build pool = do
       -- Discover initial topology before creating TVar
       response <- withConnection pool (clusterSeedNode config) $ \conn -> do
@@ -504,20 +485,6 @@ withClusterClient
   -> IO a
 withClusterClient config connector =
   bracket (createClusterClient config connector) closeClusterClient
-
--- | Bracket-style authenticated cluster construction. The supplied
--- credentials are applied independently to every physical connection.
-withClusterClientAuthentication
-  :: (Client client)
-  => ClusterConfig
-  -> ClusterAuthentication
-  -> Connector client
-  -> (ClusterClient client -> IO a)
-  -> IO a
-withClusterClientAuthentication config authentication connector =
-  bracket
-    (createClusterClientWithAuthentication config authentication connector)
-    closeClusterClient
 
 -- | Refresh cluster topology by querying known masters and then the seed.
 -- Uses a lock to prevent thundering herd: if another thread is already
@@ -932,7 +899,7 @@ withRetryAndRefreshPolicyUsing retryPolicy delayAction
                       return $ Left refreshErr
                     _ -> retryAfterDelay err RouteBySlot delay
             Left err@(RedisTransportError cause)
-              | Just (_ :: ClusterAuthenticationException) <-
+              | Just (_ :: AuthenticationFailed) <-
                   fromException cause ->
                   return $ Left err
               | retryPolicy == KeyedRetryPolicy -> do
@@ -1260,4 +1227,4 @@ instance (Client client) => RedisCommands (ClusterCommandClient client) where
   interpretCommandDescriptor = executeCommandDescriptorCluster
   auth _ _ = liftIO $ throwIO $ RedisLifecycleError $
     RedisUnsupportedOperation $
-      toException ClusterRuntimeAuthenticationUnsupported
+      toException RuntimeAuthenticationUnsupported

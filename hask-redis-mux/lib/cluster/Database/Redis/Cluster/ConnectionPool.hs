@@ -5,9 +5,9 @@
 -- | Thread-safe connection pool for managing Redis connections.
 --
 -- The pool owns its connector. 'createPool' wraps it once with the
--- configured setup deadline (and 'createPoolWithAuthentication' adds
--- authentication inside that same deadline), so every connection the pool
--- opens is bounded exactly once.
+-- configured setup deadline, and authenticates inside that same deadline
+-- when 'poolAuthentication' is set, so every connection the pool opens is
+-- bounded and authenticated exactly once.
 --
 -- Connections are created lazily and managed per-node. Each call to
 -- 'withConnection' checks out an exclusive connection for the caller,
@@ -24,7 +24,6 @@ module Database.Redis.Cluster.ConnectionPool
     ConnectionPoolStats (..),
     PoolConfig (..),
     createPool,
-    createPoolWithAuthentication,
     withConnection,
     getConnectionPoolStats,
     closePool,
@@ -52,8 +51,8 @@ import           Data.Typeable                     (Typeable)
 import           Database.Redis.Client             (Client (..),
                                                     ConnectionStatus (..))
 import           Database.Redis.Cluster            (NodeAddress (..))
-import           Database.Redis.Internal.Connector (BoundedConnector,
-                                                    ClusterAuthentication,
+import           Database.Redis.Internal.Connector (Authentication,
+                                                    BoundedConnector,
                                                     ConnectionSetup (..),
                                                     Connector, boundConnector,
                                                     connectBounded)
@@ -85,7 +84,11 @@ data ConnectionPoolStats = ConnectionPoolStats
 -- | Configuration for the connection pool.
 data PoolConfig = PoolConfig
   { maxConnectionsPerNode :: Int  -- ^ Maximum number of connections kept per node. Callers block when all connections are in use.
-  , connectionTimeout     :: Int  -- ^ Per-attempt setup deadline in seconds. Covers DNS, TCP connect, and TLS context/handshake when enabled.
+  , connectionTimeout     :: Int  -- ^ Per-attempt setup deadline in seconds. Covers DNS, TCP connect, TLS context/handshake when enabled, and authentication.
+  , poolAuthentication    :: Maybe Authentication
+    -- ^ Credentials every new connection authenticates with before use
+    -- ('Nothing': no authentication). A cluster client replaces this with
+    -- its 'Database.Redis.Cluster.Client.clusterAuthentication'.
   }
   deriving (Show)
 
@@ -126,33 +129,17 @@ data ConnectionPool client = ConnectionPool
 -- | Create a new empty connection pool that opens connections with the given
 -- untimed connector. Each connection attempt is bounded by
 -- 'connectionTimeout'. Connections are created lazily when first requested.
+--
+-- With 'poolAuthentication' set, every new connection is authenticated
+-- before use, within the same setup deadline. A rejected credential throws
+-- 'Database.Redis.Connector.AuthenticationFailed' and the connection is
+-- aborted.
 createPool
-  :: (Client client)
-  => PoolConfig
-  -> Connector client
-  -> IO (ConnectionPool client)
-createPool config = createPoolWithSetup config Nothing
-
--- | Like 'createPool', but every new connection is authenticated before use,
--- within the same setup deadline. A rejected credential throws
--- 'Database.Redis.Cluster.Client.ClusterAuthenticationFailed' and the
--- connection is aborted.
-createPoolWithAuthentication
-  :: (Client client)
-  => PoolConfig
-  -> ClusterAuthentication
-  -> Connector client
-  -> IO (ConnectionPool client)
-createPoolWithAuthentication config authentication =
-  createPoolWithSetup config (Just authentication)
-
-createPoolWithSetup
   :: forall client. (Client client)
   => PoolConfig
-  -> Maybe ClusterAuthentication
   -> Connector client
   -> IO (ConnectionPool client)
-createPoolWithSetup config authentication connector = do
+createPool config connector = do
   connections <- newIORef Map.empty
   registryLock <- newMVar ()
   closed <- newIORef False
@@ -162,7 +149,7 @@ createPoolWithSetup config authentication connector = do
     setup = ConnectionSetup
       { setupTimeoutSeconds = connectionTimeout config
       , setupPhase = connectionSetupPhase (Proxy :: Proxy client)
-      , setupAuthentication = authentication
+      , setupAuthentication = poolAuthentication config
       }
 
 -- | What to do after acquiring the MVar lock

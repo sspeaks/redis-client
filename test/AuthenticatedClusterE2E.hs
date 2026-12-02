@@ -6,7 +6,7 @@ module Main where
 
 import           Control.Concurrent              (threadDelay)
 import           Control.Exception               (SomeException, bracket,
-                                                  throwIO, try)
+                                                  fromException, throwIO, try)
 import           Control.Monad.IO.Class          (liftIO)
 import qualified Control.Monad.State             as State
 import qualified Data.ByteString                 as BS
@@ -41,12 +41,18 @@ testClusterConfig = ClusterConfig
   , clusterPoolConfig = PoolConfig
       { maxConnectionsPerNode = 2
       , connectionTimeout = 10
+      , poolAuthentication = Nothing
       }
   , clusterMaxRetries = 5
   , clusterRetryDelay = 100000
   , clusterTopologyRefreshInterval = 600
   , clusterMultiplexerCount = 1
+  , clusterAuthentication = Nothing
   }
+
+authenticated :: Authentication -> ClusterConfig
+authenticated credentials =
+  testClusterConfig { clusterAuthentication = Just credentials }
 
 main :: IO ()
 main = hspec $ describe "authenticated Redis Cluster interoperability" $ do
@@ -63,8 +69,8 @@ main = hspec $ describe "authenticated Redis Cluster interoperability" $ do
     counts <- newIORef Map.empty
     let connector = trackingConnector counts
     bracket
-      (createClusterClientWithAuthentication
-        testClusterConfig (ClusterPassword defaultPassword) connector)
+      (createClusterClient
+        (authenticated (Password defaultPassword)) connector)
       closeClusterClient $ \client -> do
         (firstAddress, firstKey, secondAddress, secondKey) <-
           keysOnTwoMasters client
@@ -97,7 +103,7 @@ main = hspec $ describe "authenticated Redis Cluster interoperability" $ do
 
         connectionsBefore <- connectionCount counts replacementAddress
         killed <- killNormalClients
-          (ClusterPassword defaultPassword) replacementAddress
+          (Password defaultPassword) replacementAddress
         killed `shouldSatisfy` (> 0)
         threadDelay 250000
 
@@ -112,8 +118,8 @@ main = hspec $ describe "authenticated Redis Cluster interoperability" $ do
   it "uses ACL authentication while retaining RESP2 on separate masters" $ do
     counts <- newIORef Map.empty
     bracket
-      (createClusterClientWithAuthentication testClusterConfig
-        (ClusterACL aclUsername aclPassword) (trackingConnector counts))
+      (createClusterClient (authenticated (ACL aclUsername aclPassword))
+        (trackingConnector counts))
       closeClusterClient $ \client -> do
         (_, firstKey, _, secondKey) <- keysOnTwoMasters client
 
@@ -130,6 +136,50 @@ main = hspec $ describe "authenticated Redis Cluster interoperability" $ do
           `shouldReturn` Just "acl-first"
         runCluster client (get secondKey)
           `shouldReturn` Just "acl-second"
+
+  it "authenticates a standalone client on connect and after a reconnect" $ do
+    counts <- newIORef Map.empty
+    let config = defaultStandaloneConfig
+          { standaloneNodeAddress = seedNode
+          , standaloneConnector = trackingConnector counts
+          , standaloneReconnect = Just defaultStandaloneReconnect
+          , standaloneAuthentication = Just (Password defaultPassword)
+          }
+        standalonePing = ping :: StandaloneCommandClient ByteString
+    withStandaloneClient config $ \client -> do
+      runStandaloneClient client standalonePing `shouldReturn` Right "PONG"
+      connectionCount counts seedNode `shouldReturn` 1
+
+      killed <- killNormalClients (Password defaultPassword) seedNode
+      killed `shouldSatisfy` (> 0)
+      threadDelay 250000
+      -- The command that meets the dead connection may return the
+      -- transport failure (ADR-0009); the one after it must not.
+      _ <- runStandaloneClient client standalonePing
+      runStandaloneClient client standalonePing `shouldReturn` Right "PONG"
+      connectionCount counts seedNode `shouldReturn` 2
+
+  it "rejects a standalone client with wrong credentials" $ do
+    let config = defaultStandaloneConfig
+          { standaloneNodeAddress = seedNode
+          , standaloneAuthentication = Just (Password "wrong-password")
+          }
+    result <- runRedis config (ping :: StandaloneCommandClient ByteString)
+    case result of
+      Left (RedisLifecycleError (RedisSetupFailure cause)) ->
+        fromException cause `shouldBe` Just (AuthenticationFailed seedNode)
+      other -> expectationFailure $ "unexpected result: " ++ show other
+
+  it "rejects runtime auth on an authenticated standalone client" $ do
+    let config = defaultStandaloneConfig
+          { standaloneNodeAddress = seedNode
+          , standaloneAuthentication = Just (ACL aclUsername aclPassword)
+          }
+    result <- runRedis config (auth aclUsername aclPassword)
+    case result of
+      Left (RedisLifecycleError (RedisUnsupportedOperation cause)) ->
+        fromException cause `shouldBe` Just RuntimeAuthenticationUnsupported
+      other -> expectationFailure $ "unexpected result: " ++ show other
 
 trackingConnector
   :: IORef (Map.Map NodeAddress Int)
@@ -179,14 +229,14 @@ keyForAddress topology expected = findKey (0 :: Int)
         candidate = BS8.pack $ "authenticated-e2e-key-" ++ show index
 
 killNormalClients
-  :: ClusterAuthentication
+  :: Authentication
   -> NodeAddress
   -> IO Integer
 killNormalClients authentication address =
   bracket (clusterPlaintextConnector address) close $ \admin -> do
     runDirect admin $ case authentication of
-      ClusterPassword password     -> auth "default" password
-      ClusterACL username password -> auth username password
+      Password password     -> auth "default" password
+      ACL username password -> auth username password
 
     response <- runRaw admin ["CLIENT", "KILL", "TYPE", "normal", "SKIPME", "yes"]
     case response of

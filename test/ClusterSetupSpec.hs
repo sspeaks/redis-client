@@ -23,7 +23,7 @@ import           Data.IORef                    (IORef, atomicModifyIORef',
 import           Database.Redis.Client         (Client (..),
                                                 ConnectionStatus (..))
 import           Database.Redis.Cluster        (NodeAddress (..))
-import           Database.Redis.Cluster.Client (ClusterAuthenticationException (..),
+import           Database.Redis.Cluster.Client (AuthenticationFailed (..),
                                                 ClusterClient,
                                                 closeClusterClient)
 import           Database.Redis.Command        (encodeCommandBuilder)
@@ -144,7 +144,7 @@ main = hspec $ describe "cluster executable setup" $ do
           expectationFailure "rejected AUTH unexpectedly created a client"
         Just (Left err) -> do
           fromException err `shouldBe`
-            Just (ClusterAuthenticationFailed seedNode)
+            Just (AuthenticationFailed seedNode)
           show err `shouldNotContain` BS8.unpack secret
       readIORef (recordSent record) `shouldReturn`
         commandBytes ["AUTH", secret]

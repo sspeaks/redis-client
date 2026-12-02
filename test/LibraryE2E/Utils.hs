@@ -65,6 +65,7 @@ defaultPoolConfig :: PoolConfig
 defaultPoolConfig = PoolConfig
   { maxConnectionsPerNode = 4
   , connectionTimeout     = 5000
+  , poolAuthentication    = Nothing
   }
 
 -- | Default cluster config for tests
@@ -76,6 +77,7 @@ defaultTestConfig = ClusterConfig
   , clusterRetryDelay              = 100000  -- 100ms
   , clusterTopologyRefreshInterval = 600     -- 10 minutes
   , clusterMultiplexerCount = 1
+  , clusterAuthentication          = Nothing
   }
 
 -- | Plaintext connector for tests

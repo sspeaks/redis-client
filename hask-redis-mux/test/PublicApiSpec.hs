@@ -323,25 +323,26 @@ publicApiSpec = describe "Database.Redis timeout-aware public API" $ do
     unlines topLevelReexports `shouldNotContain`
       "Database.Redis.Cluster.Internal"
 
-  it "exports redaction-safe cluster authentication policies" $ do
-    let createAuthenticated
-          :: ClusterConfig
-          -> ClusterAuthentication
-          -> Connector PlainTextClient
-          -> IO (ClusterClient PlainTextClient)
-        createAuthenticated = createClusterClientWithAuthentication
-        withAuthenticated
-          :: ClusterConfig
-          -> ClusterAuthentication
-          -> Connector PlainTextClient
-          -> (ClusterClient PlainTextClient -> IO ())
-          -> IO ()
-        withAuthenticated = withClusterClientAuthentication
-    show (ClusterPassword "public-password")
-      `shouldBe` "ClusterPassword <redacted>"
-    show (ClusterACL "public-user" "public-password")
-      `shouldBe` "ClusterACL <redacted> <redacted>"
-    createAuthenticated `seq` withAuthenticated `seq` return ()
+  it "exports redaction-safe credentials configured per connection" $ do
+    let standaloneCredentials :: StandaloneConfig PlainTextClient -> Maybe Authentication
+        standaloneCredentials = standaloneAuthentication
+        clusterCredentials :: ClusterConfig -> Maybe Authentication
+        clusterCredentials = clusterAuthentication
+        poolCredentials :: PoolConfig -> Maybe Authentication
+        poolCredentials = poolAuthentication
+        rejected :: RuntimeAuthenticationUnsupported
+        rejected = RuntimeAuthenticationUnsupported
+        failed :: AuthenticationFailed
+        failed = AuthenticationFailed (NodeAddress "localhost" 6379)
+    show (Password "public-password")
+      `shouldBe` "Password <redacted>"
+    show (ACL "public-user" "public-password")
+      `shouldBe` "ACL <redacted> <redacted>"
+    standaloneCredentials defaultStandaloneConfig `shouldBe` Nothing
+    show (PoolConfig 2 5 (Just $ Password "public-password"))
+      `shouldNotContain` "public-password"
+    clusterCredentials `seq` poolCredentials `seq` rejected `seq` failed
+      `seq` return ()
 
   it "exports and enforces the documented direct TLS deadline" $ do
     result <- try $ connectTLSWithTimeout 0 "redis.example.net" 6380
@@ -530,6 +531,12 @@ supportedInterfaceSpec = describe "the supported interface (ADR-0010)" $ do
         (moduleName, field `elem` exportedWords section)
           `shouldBe` (moduleName, False)
 
+  it "keeps runtime auth out of the environment commands (ADR-0011)" $ do
+    exports <- supportedExports
+    case lookup "Database.Redis.Env" exports of
+      Just section -> exportedWords section `shouldNotContain` ["auth"]
+      Nothing      -> expectationFailure "Database.Redis.Env is not re-exported"
+
   it "keeps reconnectBackoffDelays out of Database.Redis" $ do
     exports <- supportedExports
     case lookup "Database.Redis" exports of
@@ -538,7 +545,7 @@ supportedInterfaceSpec = describe "the supported interface (ADR-0010)" $ do
       Nothing -> expectationFailure "Database.Redis is not re-exported"
 
   it "configures a cluster pool with only the fields it reads" $ do
-    let config = PoolConfig 2 5
+    let config = PoolConfig 2 5 Nothing
     maxConnectionsPerNode config `shouldBe` 2
     connectionTimeout config `shouldBe` 5
 
@@ -546,6 +553,7 @@ supportedInterfaceSpec = describe "the supported interface (ADR-0010)" $ do
     let config :: StandaloneConfig PlainTextClient
         config = StandaloneConfig
           (NodeAddress "localhost" 6379) clusterPlaintextConnector 5 Nothing
+          Nothing
     standaloneConnectionTimeout config `shouldBe` 5
 
   it "tells a closed client from a lost connection" $ do
@@ -563,6 +571,12 @@ removedNames =
   , "MaxRetriesExceeded", "TopologyError", "ConnectionError"
   , "ConnectionTimeoutError", "ClusterAuthenticationError"
   , "ClusterClientClosed"
+    -- Renamed or removed by ADR-0011
+  , "ClusterAuthentication", "ClusterPassword", "ClusterACL"
+  , "ClusterAuthenticationException", "ClusterAuthenticationFailed"
+  , "ClusterRuntimeAuthenticationUnsupported"
+  , "createClusterClientWithAuthentication"
+  , "withClusterClientAuthentication", "createPoolWithAuthentication"
   , "executeKeyedClusterCommandUsingDelay"
   , "executeKeylessClusterCommandUsingDelay"
   , "RedirectionInfo", "parseRedirectionError"

@@ -32,12 +32,14 @@ spec = describe "Topology refresh" $ do
             { clusterSeedNode = NodeAddress "redis1.local" 6379,
               clusterPoolConfig = PoolConfig
                 { maxConnectionsPerNode = 1,
-                  connectionTimeout = 5000
+                  connectionTimeout = 5000,
+                  poolAuthentication = Nothing
                 },
               clusterMaxRetries = 3,
               clusterRetryDelay = 100000,
               clusterTopologyRefreshInterval = 1,  -- 1 second for fast testing
-              clusterMultiplexerCount = 1
+              clusterMultiplexerCount = 1,
+              clusterAuthentication = Nothing
             }
           connector (NodeAddress host port) = connect (NotConnectedPlainTextClient host (Just port))
 
@@ -109,12 +111,14 @@ spec = describe "Topology refresh" $ do
             { clusterSeedNode = NodeAddress "redis1.local" 6379,
               clusterPoolConfig = PoolConfig
                 { maxConnectionsPerNode = 1,  -- Currently only 1 connection is used regardless
-                  connectionTimeout = 5000
+                  connectionTimeout = 5000,
+                  poolAuthentication = Nothing
                 },
               clusterMaxRetries = 3,
               clusterRetryDelay = 100000,
               clusterTopologyRefreshInterval = 1,  -- 1 second
-              clusterMultiplexerCount = 1
+              clusterMultiplexerCount = 1,
+              clusterAuthentication = Nothing
             }
           connector (NodeAddress host port) = connect (NotConnectedPlainTextClient host (Just port))
 

@@ -274,11 +274,13 @@ exampleClusterConfig = ClusterConfig
   , clusterPoolConfig = PoolConfig
       { maxConnectionsPerNode = 2
       , connectionTimeout = 5
+      , poolAuthentication = Nothing
       }
   , clusterMaxRetries = 3
   , clusterRetryDelay = 100000
   , clusterTopologyRefreshInterval = 600
   , clusterMultiplexerCount = 1
+  , clusterAuthentication = Nothing
   }
 ```
 
@@ -496,37 +498,50 @@ main = do
         , standaloneConnector       = clusterPlaintextConnector
         , standaloneConnectionTimeout = 5 -- seconds to connect
         , standaloneReconnect       = Nothing  -- see "Opt-in standalone reconnect"
+        , standaloneAuthentication  = Nothing  -- see "Authentication"
         }
   result <- withStandaloneClient config $ \client ->
     runStandaloneClient client (Redis.set "key" "value")
   print result
 ```
 
-## Cluster Authentication
+## Authentication
 
-Redis authentication is connection-scoped. Authenticated cluster clients must
-therefore apply credentials while each physical connection is created, before
-topology discovery or application commands:
+Redis credentials belong to a connection. Standalone and cluster clients
+multiplex every caller over shared connections and replace connections that
+die, so they take credentials once, in their config, and authenticate every
+connection they open before it is used (ADR-0011). Set
+`standaloneAuthentication` in `StandaloneConfig` or `clusterAuthentication` in
+`ClusterConfig`; both default to `Nothing`.
 
 ```haskell
 {-# LANGUAGE OverloadedStrings #-}
 
 import Database.Redis ( ByteString
-                      , ClusterAuthentication (..)
+                      , Authentication (..)
                       , ClusterConfig (..)
                       , NodeAddress (..)
                       , PoolConfig (..)
                       , RedisClientError (..)
+                      , StandaloneConfig (..)
                       , clusterTLSConnector
+                      , defaultStandaloneConfig
                       , runClusterCommandClient
-                      , withClusterClientAuthentication )
+                      , runRedis
+                      , withClusterClient )
 import qualified Database.Redis as Redis
 
-authenticatedExample :: IO (Either RedisClientError (Maybe ByteString))
-authenticatedExample =
-  withClusterClientAuthentication
+authenticatedStandaloneExample :: IO (Either RedisClientError (Maybe ByteString))
+authenticatedStandaloneExample =
+  runRedis config $ Redis.get "key"
+  where
+    config = defaultStandaloneConfig
+      { standaloneAuthentication = Just (ACL "app-user" "secret") }
+
+authenticatedClusterExample :: IO (Either RedisClientError (Maybe ByteString))
+authenticatedClusterExample =
+  withClusterClient
       exampleClusterConfig
-      (ClusterPassword "secret")
       (clusterTLSConnector "redis.example.net") $ \client ->
     runClusterCommandClient client $ Redis.get "{example}:key"
 
@@ -536,40 +551,48 @@ exampleClusterConfig = ClusterConfig
   , clusterPoolConfig = PoolConfig
       { maxConnectionsPerNode = 2
       , connectionTimeout = 5
+      , poolAuthentication = Nothing
       }
   , clusterMaxRetries = 3
   , clusterRetryDelay = 100000
   , clusterTopologyRefreshInterval = 600
   , clusterMultiplexerCount = 1
+  , clusterAuthentication = Just (Password "secret")
   }
 ```
 
-`ClusterPassword password` sends `AUTH password`, which authenticates the
+`Password password` sends `AUTH password`, which authenticates the
 default user and remains compatible with legacy password-protected Redis.
-`ClusterACL username password` sends
+`ACL username password` sends
 `HELLO 2 AUTH username password`; the explicit protocol version preserves the
 library's RESP2 contract and never negotiates RESP3.
 
-The policy is applied exactly once to every seed, topology-refresh, pooled,
+The credentials are applied exactly once to every connection before that
+connection is exposed: the standalone connection and each connection an
+opt-in reconnect opens, and every cluster seed, topology-refresh, pooled,
 keyed multiplexer, MOVED/ASK target, replacement, reconnect, and stored
-connector connection before that connection is exposed. After a successful
+connector connection. A cluster client's `clusterAuthentication` replaces
+`poolAuthentication` in its `clusterPoolConfig`; `poolAuthentication` is for a
+`ConnectionPool` created on its own with `createPool`.
+After a successful
 authentication the library names itself with `CLIENT SETINFO LIB-NAME` and
 `LIB-VER`; an error reply to those, as from servers older than Redis 7.2, is
 ignored. Authentication failure
 or timeout abortively closes the transport, and
-`ClusterAuthenticationException` contains only the endpoint, never the
-credential or server response.
+`AuthenticationFailed` contains only the endpoint, never the
+credential or server response. It is classified as a `RedisTransportError`,
+both at construction and when a reconnect is refused.
 
-Calling the shared `auth` command through `ClusterCommandClient` now throws
-`ClusterRuntimeAuthenticationUnsupported`, because authenticating one arbitrary
-socket cannot establish cluster-wide state. Migrate custom connector wrappers
-to `createClusterClientWithAuthentication` or
-`withClusterClientAuthentication`. Existing unauthenticated constructors remain
-unchanged.
+Calling the shared `auth` command through `StandaloneCommandClient` or
+`ClusterCommandClient` throws `RedisUnsupportedOperation` holding
+`RuntimeAuthenticationUnsupported`. A runtime `AUTH` on a shared connection
+would switch the user for every concurrent caller, and the next reconnect would
+silently drop it.
 
-Standalone `auth` remains meaningful because a standalone client owns one
-physical connection. It uses `AUTH password` for an empty or `default` username
-and `HELLO 2 AUTH username password` for a named ACL user.
+`auth` remains meaningful on a sequential `RedisCommandClient`, which owns one
+physical connection and runs one caller's commands in order. It uses
+`AUTH password` for an empty or `default` username and
+`HELLO 2 AUTH username password` for a named ACL user.
 
 ## Transport Security
 

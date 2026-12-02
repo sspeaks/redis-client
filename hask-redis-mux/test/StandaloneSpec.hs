@@ -12,7 +12,7 @@ import           Control.Concurrent.MVar               (MVar, newEmptyMVar,
                                                         putMVar, readMVar,
                                                         takeMVar, tryPutMVar,
                                                         tryTakeMVar)
-import           Control.Exception                     (SomeException, bracket,
+import           Control.Exception                     (SomeException,
                                                         displayException,
                                                         fromException, throwIO,
                                                         toException, try)
@@ -138,6 +138,8 @@ data FlakyConnection = FlakyConnection
   { flakyCloseCount :: !(IORef Int)
   , flakyReplies    :: !(MVar (Maybe ByteString))
   , flakySent       :: !(MVar ())
+  , flakyFrames     :: !(Chan ByteString)
+    -- ^ Every frame sent on this connection, in order.
   }
 
 instance Client FlakyClient where
@@ -145,8 +147,9 @@ instance Client FlakyClient where
   close (FlakyConnected connection) =
     liftIO $ atomicModifyIORef' (flakyCloseCount connection) $ \count ->
       (count + 1, ())
-  send (FlakyConnected connection) _ =
-    liftIO $ void $ tryPutMVar (flakySent connection) ()
+  send (FlakyConnected connection) bytes = liftIO $ do
+    writeChan (flakyFrames connection) (LBS.toStrict bytes)
+    void $ tryPutMVar (flakySent connection) ()
   receive (FlakyConnected connection) = liftIO $ do
     reply <- takeMVar (flakyReplies connection)
     maybe (throwIO $ userError "connection reset by peer") return reply
@@ -167,7 +170,7 @@ newFlakyServer beforeAttempt = do
         attempt <- atomicModifyIORef' attempts $ \n -> (n + 1, n + 1)
         beforeAttempt attempt
         connection <- FlakyConnection
-          <$> newIORef 0 <*> newEmptyMVar <*> newEmptyMVar
+          <$> newIORef 0 <*> newEmptyMVar <*> newEmptyMVar <*> newChan
         writeChan connections connection
         return $ FlakyConnected connection
   return (FlakyServer attempts connections, connector)
@@ -294,6 +297,7 @@ main = hspec $ do
             , standaloneConnector = \_ -> throwIO failure :: IO (MockClient 'Connected)
             , standaloneConnectionTimeout = 5
             , standaloneReconnect = Nothing
+            , standaloneAuthentication = Nothing
             }
       result <- runRedis config (ping :: StandaloneCommandClient ByteString)
       result `shouldBe`
@@ -502,20 +506,114 @@ main = hspec $ do
       readIORef connectionCount `shouldReturn` 1
       readIORef closeCount `shouldReturn` 1
 
-  describe "Standalone authentication protocol" $ do
-    it "uses one-argument AUTH for the default user" $
-      expectAuthenticationExchange
-        "default"
-        "password-secret"
-        (commandBytes ["AUTH", "password-secret"])
-        "+OK\r\n"
+  describe "Standalone configured credentials" $ do
+    it "has no credentials by default" $
+      standaloneAuthentication defaultStandaloneConfig `shouldBe` Nothing
 
-    it "uses HELLO 2 AUTH for a named ACL user" $
-      expectAuthenticationExchange
-        "acl-user"
-        "acl-secret"
+    it "sends AUTH for a password before the first command" $ do
+      (server, connector) <- newFlakyServer (const $ return ())
+      created <- createInBackground $
+        (flakyConfig connector Nothing)
+          { standaloneAuthentication = Just (Password "password-secret") }
+      conn0 <- within $ readChan (flakyNewConnections server)
+      expectAuthentication conn0
+        (commandBytes ["AUTH", "password-secret"]) "+OK\r\n"
+      client <- within (takeMVar created) >>= either throwIO return
+
+      expectPing client conn0
+      closeStandaloneClient client
+
+    it "sends HELLO 2 AUTH for an ACL user before the first command" $ do
+      (server, connector) <- newFlakyServer (const $ return ())
+      created <- createInBackground $
+        (flakyConfig connector Nothing)
+          { standaloneAuthentication = Just (ACL "acl-user" "acl-secret") }
+      conn0 <- within $ readChan (flakyNewConnections server)
+      expectAuthentication conn0
         (commandBytes ["HELLO", "2", "AUTH", "acl-user", "acl-secret"])
         "*2\r\n$5\r\nproto\r\n:2\r\n"
+      client <- within (takeMVar created) >>= either throwIO return
+
+      expectPing client conn0
+      closeStandaloneClient client
+
+    it "fails to connect with rejected credentials and closes the transport" $ do
+      (server, connector) <- newFlakyServer (const $ return ())
+      created <- createInBackground $
+        (flakyConfig connector Nothing)
+          { standaloneAuthentication = Just (Password "wrong") }
+      conn0 <- within $ readChan (flakyNewConnections server)
+      within (readChan (flakyFrames conn0))
+        `shouldReturn` commandBytes ["AUTH", "wrong"]
+      putMVar (flakyReplies conn0) (Just wrongPassword)
+      outcome <- within (takeMVar created)
+      case outcome of
+        Left failure ->
+          fromException failure `shouldBe` Just (AuthenticationFailed flakyAddress)
+        Right client -> do
+          closeStandaloneClient client
+          expectationFailure "connected with rejected credentials"
+      readIORef (flakyCloseCount conn0) `shouldReturn` 1
+
+    it "authenticates the new connection again after a reconnect" $ do
+      (server, connector) <- newFlakyServer (const $ return ())
+      created <- createInBackground $
+        (flakyConfig connector (Just fastReconnect))
+          { standaloneAuthentication = Just (Password "password-secret") }
+      conn0 <- within $ readChan (flakyNewConnections server)
+      expectAuthentication conn0
+        (commandBytes ["AUTH", "password-secret"]) "+OK\r\n"
+      client <- within (takeMVar created) >>= either throwIO return
+      void $ tryTakeMVar (flakySent conn0)
+      failInFlight client conn0 >>= (`shouldSatisfy` isTransportError)
+
+      next <- pingInBackground client
+      conn1 <- within $ readChan (flakyNewConnections server)
+      expectAuthentication conn1
+        (commandBytes ["AUTH", "password-secret"]) "+OK\r\n"
+      within (readChan (flakyFrames conn1)) `shouldReturn` commandBytes ["PING"]
+      putMVar (flakyReplies conn1) (Just "+PONG\r\n")
+      within (takeMVar next) `shouldReturn` Right "PONG"
+      closeStandaloneClient client
+
+    it "returns a rejected credential on reconnect as a connect-time authentication failure" $ do
+      (server, connector) <- newFlakyServer (const $ return ())
+      created <- createInBackground $
+        (flakyConfig connector (Just fastReconnect { reconnectMaxAttempts = 1 }))
+          { standaloneAuthentication = Just (Password "password-secret") }
+      conn0 <- within $ readChan (flakyNewConnections server)
+      expectAuthentication conn0
+        (commandBytes ["AUTH", "password-secret"]) "+OK\r\n"
+      client <- within (takeMVar created) >>= either throwIO return
+      void $ tryTakeMVar (flakySent conn0)
+      failInFlight client conn0 >>= (`shouldSatisfy` isTransportError)
+
+      next <- pingInBackground client
+      conn1 <- within $ readChan (flakyNewConnections server)
+      within (readChan (flakyFrames conn1))
+        `shouldReturn` commandBytes ["AUTH", "password-secret"]
+      putMVar (flakyReplies conn1) (Just wrongPassword)
+      result <- within (takeMVar next)
+      result `shouldBe`
+        Left (classifyRedisFailure $ toException $ AuthenticationFailed flakyAddress)
+      case result of
+        Left (RedisTransportError cause) ->
+          fromException cause `shouldBe` Just (AuthenticationFailed flakyAddress)
+        _ -> expectationFailure $ "unexpected result: " <> show result
+      readIORef (flakyCloseCount conn1) `shouldReturn` 1
+      closeStandaloneClient client
+
+    it "rejects runtime auth without sending anything" $ do
+      (server, connector) <- newFlakyServer (const $ return ())
+      client <- createStandaloneClientFromConfig (flakyConfig connector Nothing)
+      conn0 <- within $ readChan (flakyNewConnections server)
+      result <- within $ runStandaloneClient client (auth "user" "secret")
+      case result of
+        Left (RedisLifecycleError (RedisUnsupportedOperation cause)) ->
+          fromException cause `shouldBe` Just RuntimeAuthenticationUnsupported
+        _ -> expectationFailure $ "runtime auth was not rejected: " <> show result
+      tryTakeMVar (flakySent conn0) `shouldReturn` Nothing
+      closeStandaloneClient client
 
   describe "Standalone CLIENT REPLY protocol" $ do
     it "rejects OFF and SKIP before sending, leaving later commands reply-safe" $ do
@@ -708,38 +806,40 @@ createCommandClient = do
     (NodeAddress "127.0.0.1" 6379)
   return (client, replies, sent, sentEvent)
 
-expectAuthenticationExchange
-  :: ByteString
-  -> ByteString
-  -> ByteString
-  -> ByteString
-  -> IO ()
-expectAuthenticationExchange username password expectedBytes reply =
-  bracket createCommandClient closeCommandClient $
-    \(client, replies, sent, sentEvent) -> do
-      completed <- newEmptyMVar
-      bracket
-        (forkFinally
-          (runStandaloneClient client
-            (auth username password))
-          (putMVar completed))
-        killThread $
-        \_ -> do
-          awaitSent sentEvent `shouldReturn` Just expectedBytes
-          readIORef sent `shouldReturn` expectedBytes
-          putMVar replies reply
-          result <- timeout 1000000 (takeMVar completed)
-          case result of
-            Just (Right (Right response)) -> response `shouldBe` ()
-            Just (Right (Left failure)) ->
-              expectationFailure $
-                "authentication returned typed failure: " <> show failure
-            Just (Left failure) ->
-              expectationFailure $
-                "authentication failed: " <> displayException failure
-            Nothing -> expectationFailure "authentication did not complete"
-  where
-    closeCommandClient (client, _, _, _) = closeStandaloneClient client
+-- | Answer the setup exchange on a new connection: the credential command,
+-- then the two CLIENT SETINFO commands.
+expectAuthentication :: FlakyConnection -> ByteString -> ByteString -> IO ()
+expectAuthentication connection expectedCommand reply = do
+  within (readChan (flakyFrames connection)) `shouldReturn` expectedCommand
+  putMVar (flakyReplies connection) (Just reply)
+  forM_ ["LIB-NAME", "LIB-VER"] $ \attribute -> do
+    frame <- within $ readChan (flakyFrames connection)
+    frame `shouldSatisfy` \sent ->
+      "SETINFO" `BS.isInfixOf` sent && attribute `BS.isInfixOf` sent
+    putMVar (flakyReplies connection) (Just "+OK\r\n")
+
+-- | Run a PING on the client and answer it on the given connection.
+expectPing :: StandaloneClient -> FlakyConnection -> IO ()
+expectPing client connection = do
+  next <- pingInBackground client
+  within (readChan (flakyFrames connection)) `shouldReturn` commandBytes ["PING"]
+  putMVar (flakyReplies connection) (Just "+PONG\r\n")
+  within (takeMVar next) `shouldReturn` Right "PONG"
+
+createInBackground
+  :: (Client client)
+  => StandaloneConfig client
+  -> IO (MVar (Either SomeException StandaloneClient))
+createInBackground config = do
+  result <- newEmptyMVar
+  _ <- forkIO $ try (createStandaloneClientFromConfig config) >>= putMVar result
+  return result
+
+wrongPassword :: ByteString
+wrongPassword = "-WRONGPASS invalid username-password pair\r\n"
+
+flakyAddress :: NodeAddress
+flakyAddress = NodeAddress "127.0.0.1" 6379
 
 commandBytes :: [ByteString] -> ByteString
 commandBytes =
@@ -818,6 +918,7 @@ flakyConfig connector policy = StandaloneConfig
   , standaloneConnector = connector
   , standaloneConnectionTimeout = 5
   , standaloneReconnect = policy
+  , standaloneAuthentication = Nothing
   }
 
 -- | Send a PING, then reset the connection under it, and return its result.
@@ -863,6 +964,7 @@ mockConfig = do
             const $ return $ MockConnected closeCount replies sent sentEvent
         , standaloneConnectionTimeout = 5
         , standaloneReconnect = Nothing
+        , standaloneAuthentication = Nothing
         }
   return (config, closeCount, replies)
 

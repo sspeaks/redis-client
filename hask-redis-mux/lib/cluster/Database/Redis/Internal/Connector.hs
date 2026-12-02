@@ -23,8 +23,9 @@ module Database.Redis.Internal.Connector
   , ConnectionSetup (..)
   , boundConnector
     -- * Authentication
-  , ClusterAuthentication (..)
-  , ClusterAuthenticationException (..)
+  , Authentication (..)
+  , AuthenticationFailed (..)
+  , RuntimeAuthenticationUnsupported (..)
   , authenticateConnection
   , clientLibraryName
   , clientLibraryVersion
@@ -92,7 +93,7 @@ data ConnectionSetup = ConnectionSetup
   , setupPhase          :: !ConnectionPhase
     -- ^ The phase reported if the raw connector is still running at the
     -- deadline.
-  , setupAuthentication :: !(Maybe ClusterAuthentication)
+  , setupAuthentication :: !(Maybe Authentication)
     -- ^ Credentials applied to the connection before it is returned.
   }
 
@@ -119,32 +120,58 @@ boundConnector setup connector =
             (authenticateConnection authentication addr conn >> return conn)
               `onException` cleanup
 
--- | Authentication applied once to every physical connection before it is
--- used for topology discovery, pooling, multiplexing, or redirects.
+-- | Credentials a client applies once to every physical connection it opens,
+-- before the connection is used for anything else (ADR-0011). That covers
+-- the standalone client's connection and each connection an opt-in
+-- reconnect opens, and every cluster connection used for topology
+-- discovery, pooling, multiplexing or redirects.
 --
 -- Password authentication sends @AUTH password@. ACL authentication sends
 -- @HELLO 2 AUTH username password@, explicitly retaining RESP2.
-data ClusterAuthentication
-  = ClusterPassword !ByteString
-  | ClusterACL !ByteString !ByteString
+--
+-- 'Show' redacts the credentials.
+--
+-- @since 0.3.0.0
+data Authentication
+  = Password !ByteString
+    -- ^ The password of the default user.
+  | ACL !ByteString !ByteString
+    -- ^ An ACL user name and its password.
   deriving (Eq)
 
-instance Show ClusterAuthentication where
-  show (ClusterPassword _) = "ClusterPassword <redacted>"
-  show (ClusterACL _ _)    = "ClusterACL <redacted> <redacted>"
+instance Show Authentication where
+  show (Password _) = "Password <redacted>"
+  show (ACL _ _)    = "ACL <redacted> <redacted>"
 
 -- | Authentication failed for a physical connection. The server response and
--- credentials are intentionally omitted.
-newtype ClusterAuthenticationException
-  = ClusterAuthenticationFailed NodeAddress
+-- credentials are intentionally omitted. It is classified as a
+-- 'RedisTransportError', whether the connection was opened at construction
+-- or by a reconnect.
+--
+-- @since 0.3.0.0
+newtype AuthenticationFailed
+  = AuthenticationFailed NodeAddress
   deriving (Eq, Show)
 
-instance Exception ClusterAuthenticationException where
+instance Exception AuthenticationFailed where
   toException = redisFailureToException
   fromException = redisFailureFromException
 
-instance RedisFailure ClusterAuthenticationException where
+instance RedisFailure AuthenticationFailed where
   redisFailure = RedisTransportError . toException
+
+-- | Runtime @auth@ is unsupported on a multiplexed client, standalone or
+-- cluster, because Redis credentials belong to a connection that every
+-- caller shares and that the client may replace (ADR-0011). Configure
+-- credentials in the client's config instead. A client reports it as the
+-- cause of 'Database.Redis.RedisError.RedisUnsupportedOperation'.
+--
+-- @since 0.3.0.0
+data RuntimeAuthenticationUnsupported
+  = RuntimeAuthenticationUnsupported
+  deriving (Eq, Show)
+
+instance Exception RuntimeAuthenticationUnsupported
 
 -- | The library name sent with @CLIENT SETINFO LIB-NAME@.
 clientLibraryName :: ByteString
@@ -158,13 +185,13 @@ clientLibraryVersion = BS8.pack CURRENT_PACKAGE_VERSION
 -- @CLIENT SETINFO@.
 --
 -- A rejected credential, or any synchronous failure while authenticating,
--- throws 'ClusterAuthenticationFailed' for the endpoint without the server
+-- throws 'AuthenticationFailed' for the endpoint without the server
 -- response or the credentials. Asynchronous exceptions are rethrown.
 -- An error reply to @CLIENT SETINFO@, as from a server older than Redis 7.2,
 -- is ignored.
 authenticateConnection
   :: (Client client)
-  => ClusterAuthentication
+  => Authentication
   -> NodeAddress
   -> client 'Connected
   -> IO ()
@@ -174,11 +201,11 @@ authenticateConnection authentication addr conn = do
     (ClientState conn BS8.empty)
   case outcome of
     Right True -> return ()
-    Right False -> throwIO $ ClusterAuthenticationFailed addr
+    Right False -> throwIO $ AuthenticationFailed addr
     Left (err :: SomeException) ->
       case fromException err of
         Just async -> throwIO (async :: SomeAsyncException)
-        Nothing    -> throwIO $ ClusterAuthenticationFailed addr
+        Nothing    -> throwIO $ AuthenticationFailed addr
   where
     setupCommands = do
       response <- authenticationCommand
@@ -195,9 +222,9 @@ authenticateConnection authentication addr conn = do
       CommandDescriptor (["CLIENT", "SETINFO"] ++ attribute) CommandKeyless
     authenticationCommand =
       case authentication of
-        ClusterPassword password ->
+        Password password ->
           RedisCommand.authenticatePassword password
-        ClusterACL username password ->
+        ACL username password ->
           RedisCommand.authenticateACL username password
 
 -- | Hooks exposed to a production connector running under a deadline.

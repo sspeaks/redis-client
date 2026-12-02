@@ -21,7 +21,6 @@ import           Database.Redis.Cluster                (NodeAddress (..))
 import           Database.Redis.Cluster.Client         (ClusterClient,
                                                         ClusterConfig (..),
                                                         createClusterClient,
-                                                        createClusterClientWithAuthentication,
                                                         forEachMaster)
 import           Database.Redis.Cluster.ConnectionPool (PoolConfig (PoolConfig))
 import qualified Database.Redis.Cluster.ConnectionPool as CP
@@ -57,6 +56,7 @@ clusterConfigFromState state =
       poolConfig = PoolConfig
         { CP.maxConnectionsPerNode = 10
         , CP.connectionTimeout = 300
+        , CP.poolAuthentication = Nothing
         }
   in ClusterConfig
       { clusterSeedNode = seedNode
@@ -65,6 +65,7 @@ clusterConfigFromState state =
       , clusterRetryDelay = 100000
       , clusterTopologyRefreshInterval = 600
       , clusterMultiplexerCount = 1
+      , clusterAuthentication = runStateAuthentication state
       }
 
 -- | Create a cluster client with the given number of multiplexers per node.
@@ -74,11 +75,8 @@ createClusterClientFromStateWithMuxCount :: (Client client) =>
   Int ->
   Connector client ->
   IO (ClusterClient client)
-createClusterClientFromStateWithMuxCount state requestedMuxCount connector =
-  case runStateAuthentication state of
-    Nothing -> createClusterClient clusterCfg connector
-    Just authentication ->
-      createClusterClientWithAuthentication clusterCfg authentication connector
+createClusterClientFromStateWithMuxCount state requestedMuxCount =
+  createClusterClient clusterCfg
   where
     clusterCfg = (clusterConfigFromState state)
       { clusterMultiplexerCount = max 1 requestedMuxCount }

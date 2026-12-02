@@ -33,6 +33,10 @@ module Database.Redis.Standalone
   ( -- * Configuration
     StandaloneConfig (..)
   , defaultStandaloneConfig
+    -- * Credentials
+  , Authentication (..)
+  , AuthenticationFailed (..)
+  , RuntimeAuthenticationUnsupported (..)
     -- * Opt-in reconnect
   , StandaloneReconnect (..)
   , defaultStandaloneReconnect
@@ -58,7 +62,8 @@ import           Control.Concurrent.MVar             (MVar, modifyMVar, newMVar)
 import           Control.Exception                   (SomeAsyncException,
                                                       SomeException, bracket,
                                                       fromException, mask,
-                                                      onException, throwIO, try)
+                                                      onException, throwIO,
+                                                      toException, try)
 import           Control.Monad                       ((<=<))
 import           Control.Monad.Catch                 (MonadCatch (..),
                                                       MonadThrow (..))
@@ -76,8 +81,11 @@ import           Database.Redis.Connector            (Connector,
                                                       clusterPlaintextConnector)
 import           Database.Redis.Env                  (HasRedis (..),
                                                       RedisBackend (..))
-import           Database.Redis.Internal.Connector   (ConnectionPhase (ConnectorSetup),
+import           Database.Redis.Internal.Connector   (Authentication (..),
+                                                      AuthenticationFailed (..),
+                                                      ConnectionPhase (ConnectorSetup),
                                                       ConnectionSetup (..),
+                                                      RuntimeAuthenticationUnsupported (..),
                                                       boundConnector,
                                                       connectBounded)
 import           Database.Redis.Internal.Multiplexer (Multiplexer,
@@ -99,6 +107,15 @@ data StandaloneConfig client = StandaloneConfig
   , standaloneReconnect         :: !(Maybe StandaloneReconnect)
     -- ^ Opt-in reconnect after a transport failure (default: 'Nothing', no
     -- reconnect). See 'StandaloneReconnect'.
+  , standaloneAuthentication    :: !(Maybe Authentication)
+    -- ^ Credentials the client authenticates with on every connection it
+    -- opens, before the first command: when it is created and after each
+    -- reconnect (default: 'Nothing', no authentication). Authentication
+    -- runs within 'standaloneConnectionTimeout'. A rejected credential fails
+    -- with 'AuthenticationFailed'. Runtime 'Database.Redis.Command.auth' is
+    -- rejected on a standalone client (ADR-0011).
+    --
+    -- @since 0.3.0.0
   }
 
 -- | Opt-in reconnect policy for a standalone client (ADR-0009).
@@ -195,6 +212,7 @@ defaultStandaloneConfig = StandaloneConfig
   , standaloneConnector        = clusterPlaintextConnector
   , standaloneConnectionTimeout = defaultStandaloneConnectionTimeout
   , standaloneReconnect        = Nothing
+  , standaloneAuthentication   = Nothing
   }
 
 defaultStandaloneConnectionTimeout :: Int
@@ -239,16 +257,21 @@ createStandaloneClient connector addr =
     , standaloneConnector = connector
     , standaloneConnectionTimeout = defaultStandaloneConnectionTimeout
     , standaloneReconnect = Nothing
+    , standaloneAuthentication = Nothing
     }
 
--- | Create a standalone client from a 'StandaloneConfig'. Connecting is
--- bounded by 'standaloneConnectionTimeout'; a connector still running at the
--- deadline fails with 'Database.Redis.Connector.ConnectionSetupTimeout'.
+-- | Create a standalone client from a 'StandaloneConfig'. Connecting, and
+-- authenticating with 'standaloneAuthentication' when set, is bounded by
+-- 'standaloneConnectionTimeout'; a connector still running at the deadline
+-- fails with 'Database.Redis.Connector.ConnectionSetupTimeout'. Every
+-- reconnect opens its connection the same way.
 createStandaloneClientFromConfig
   :: (Client client)
   => StandaloneConfig client
   -> IO StandaloneClient
 createStandaloneClientFromConfig config = do
+  -- The reconnector opens connections through this same action, so a
+  -- reconnected connection is authenticated before its first command.
   let connectMux = createMultiplexerFromConnector
         (connectBounded $ boundConnector setup $ standaloneConnector config)
         (standaloneNodeAddress config)
@@ -259,7 +282,7 @@ createStandaloneClientFromConfig config = do
     setup = ConnectionSetup
       { setupTimeoutSeconds = standaloneConnectionTimeout config
       , setupPhase = ConnectorSetup
-      , setupAuthentication = Nothing
+      , setupAuthentication = standaloneAuthentication config
       }
 
 newStandaloneClient
@@ -520,7 +543,12 @@ instance HasRedis StandaloneClient where
   type RedisClientOf StandaloneClient = StandaloneClient
   redisClient = id
 
+-- | Runtime 'auth' is rejected (ADR-0011): the connection is shared by every
+-- caller and a reconnect replaces it. Set 'standaloneAuthentication' instead.
 instance RedisCommands StandaloneCommandClient where
   interpretCommandDescriptor descriptor = do
     client <- ask
     liftIO $ runDescriptor client descriptor
+  auth _ _ = liftIO $ throwIO $ RedisLifecycleError $
+    RedisUnsupportedOperation $
+      toException RuntimeAuthenticationUnsupported
