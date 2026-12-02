@@ -3,9 +3,10 @@
 
 -- | Pool of 'Multiplexer's for cluster-mode usage.
 --
--- Manages one or more multiplexed connections per node, matching the
--- StackExchange.Redis architecture. Automatically reconnects dead multiplexers
--- until the pool is closed.
+-- Manages one or more node connections per node, matching the
+-- StackExchange.Redis architecture. Each node connection replaces its own
+-- dead multiplexer (see "Database.Redis.Internal.NodeConnection") until the
+-- pool is closed.
 --
 -- @
 -- pool <- createMultiplexPool connector 1
@@ -28,42 +29,47 @@ module Database.Redis.Internal.MultiplexPool
   , closeMultiplexPool
   ) where
 
-import           Control.Concurrent.MVar             (MVar, modifyMVar, newMVar)
-import           Control.Exception                   (Exception (..),
-                                                      SomeAsyncException,
-                                                      SomeException, catch,
-                                                      fromException, mask_,
-                                                      throwIO, try)
-import qualified Data.ByteString.Builder             as Builder
-import           Data.IORef                          (IORef, atomicModifyIORef',
-                                                      atomicWriteIORef,
-                                                      newIORef, readIORef)
-import           Data.Map.Strict                     (Map)
-import qualified Data.Map.Strict                     as Map
-import           Data.Typeable                       (Typeable)
-import           Data.Vector                         (Vector)
-import qualified Data.Vector                         as V
-import           Database.Redis.Client               (Client,
-                                                      ConnectionStatus (..))
-import           Database.Redis.Cluster              (NodeAddress (..))
-import           Database.Redis.Connector            (Connector)
-import           Database.Redis.Internal.Multiplexer (Multiplexer,
-                                                      MultiplexerStats,
-                                                      ResponseChannel,
-                                                      awaitResponse,
-                                                      createMultiplexerFromConnectorWithHandoffHook,
-                                                      destroyMultiplexer,
-                                                      isMultiplexerAlive,
-                                                      readMultiplexerStats,
-                                                      submitCommand,
-                                                      submitCommandAsync,
-                                                      submitCommandBatch)
-import           Database.Redis.RedisError           (RedisClientError (..),
-                                                      RedisFailure (..),
-                                                      RedisLifecycleFailure (..),
-                                                      redisFailureFromException,
-                                                      redisFailureToException)
-import           Database.Redis.Resp                 (RespData)
+import           Control.Concurrent.MVar                (MVar, modifyMVar,
+                                                         newMVar)
+import           Control.Exception                      (Exception (..),
+                                                         SomeAsyncException,
+                                                         SomeException, catch,
+                                                         fromException, mask_,
+                                                         throwIO, try)
+import qualified Data.ByteString.Builder                as Builder
+import           Data.IORef                             (IORef,
+                                                         atomicModifyIORef',
+                                                         atomicWriteIORef,
+                                                         newIORef, readIORef)
+import           Data.Map.Strict                        (Map)
+import qualified Data.Map.Strict                        as Map
+import           Data.Typeable                          (Typeable)
+import           Data.Vector                            (Vector)
+import qualified Data.Vector                            as V
+import           Database.Redis.Client                  (Client,
+                                                         ConnectionStatus (..))
+import           Database.Redis.Cluster                 (NodeAddress (..))
+import           Database.Redis.Connector               (Connector)
+import           Database.Redis.Internal.Multiplexer    (Delivery (..),
+                                                         Multiplexer,
+                                                         MultiplexerStats,
+                                                         ResponseChannel,
+                                                         awaitResponse,
+                                                         createMultiplexerFromConnectorWithHandoffHook,
+                                                         destroyMultiplexer,
+                                                         withDelivery)
+import           Database.Redis.Internal.NodeConnection (AfterExhaustion (..),
+                                                         NodeConnection,
+                                                         ReconnectPolicy (..),
+                                                         newNodeConnection)
+import qualified Database.Redis.Internal.NodeConnection as NodeConnection
+import           Database.Redis.RedisError              (RedisClientError (..),
+                                                         RedisFailure (..),
+                                                         RedisLifecycleFailure (..),
+                                                         SomeRedisFailure,
+                                                         redisFailureFromException,
+                                                         redisFailureToException)
+import           Database.Redis.Resp                    (RespData)
 
 -- | Exception thrown when a terminally closed multiplexer pool is used.
 data MultiplexPoolException = MultiplexPoolClosed
@@ -80,16 +86,16 @@ instance RedisFailure MultiplexPoolException where
 -- Keeping the counter per-node eliminates cross-node CAS contention
 -- on the shared counter that existed before.
 data NodeMuxes = NodeMuxes
-  { nmMuxes   :: !(Vector Multiplexer)
-  , nmCounter :: !(IORef Int)
+  { nmConnections :: !(Vector NodeConnection)
+  , nmCounter     :: !(IORef Int)
   }
 
--- | A pool of multiplexers, N per node address (round-robin selected).
--- Uses IORef for fast lock-free reads on the hot path,
--- with MVar protecting creation/replacement (exclusive writes).
+-- | A pool of node connections, N per node address (round-robin selected).
+-- Uses IORef for fast lock-free reads on the hot path, with an MVar guarding
+-- only the creation of a node's entry and closing the pool.
 data MultiplexPool client = MultiplexPool
   { poolNodesRef    :: !(IORef (Map NodeAddress NodeMuxes))  -- fast reads
-  , poolNodesLock   :: !(MVar ())                            -- protects writes
+  , poolNodesLock   :: !(MVar ())                            -- guards creation and close
   , poolClosed      :: !(IORef Bool)                         -- terminal state
   , poolConnector   :: !(Connector client)
   , poolHandoffHook :: !(client 'Connected -> IO ())
@@ -124,9 +130,11 @@ createMultiplexPoolWithHandoffHook connector handoffHook muxCnt = do
     MultiplexPool nodesRef nodesLock closed connector handoffHook
       (max 1 muxCnt)
 
--- | Submit a pre-encoded RESP command (as a Builder) to the multiplexer for a given node.
--- Creates the multiplexer on demand if the node hasn't been seen before.
--- On submission failure (dead multiplexer), replaces it and retries once.
+-- | Submit a pre-encoded RESP command (as a Builder) to a node.
+-- Creates the node's connections on demand if the node hasn't been seen
+-- before. A dead multiplexer is replaced before submitting, and a command
+-- that was never sent is resubmitted once; one whose outcome is unknown is
+-- not (ADR-0012).
 submitToNode
   :: (Client client)
   => MultiplexPool client
@@ -134,16 +142,19 @@ submitToNode
   -> Builder.Builder
   -> IO RespData
 submitToNode pool addr cmdBuilder = do
-  mux <- getMultiplexer pool addr
-  submitCommand mux cmdBuilder
-    `catch` retryAfterDeadMultiplexer pool addr mux
-      (\newMux -> submitCommand newMux cmdBuilder)
+  conn <- getNodeConnection pool addr
+  responses <- NodeConnection.submit conn [cmdBuilder]
+  case responses of
+    [resp] -> return resp
+    _      -> fail "submitToNode: expected one response"
 {-# INLINE submitToNode #-}
 
 -- | Submit an ASKING command followed by a real command atomically to a node.
 -- Both commands are enqueued in a single atomic operation so no other command
 -- can be interleaved between them on the same connection. The ASKING response
--- is discarded; only the real command's response is returned.
+-- is discarded; only the real command's response is returned. The pair is
+-- resubmitted only when the real command was never sent; resending ASKING is
+-- harmless.
 submitToNodeWithAsking
   :: (Client client)
   => MultiplexPool client
@@ -152,16 +163,11 @@ submitToNodeWithAsking
   -> Builder.Builder  -- ^ The actual command builder
   -> IO RespData
 submitToNodeWithAsking pool addr askingBuilder cmdBuilder = do
-  mux <- getMultiplexer pool addr
-  submitAsking mux
-    `catch` retryAfterDeadMultiplexer pool addr mux submitAsking
-  where
-    -- The ASKING response is discarded; only the command's response returns.
-    submitAsking target = do
-      responses <- submitCommandBatch target [askingBuilder, cmdBuilder]
-      case responses of
-        [_, resp] -> return resp
-        _         -> fail "submitToNodeWithAsking: expected two responses"
+  conn <- getNodeConnection pool addr
+  responses <- NodeConnection.submit conn [askingBuilder, cmdBuilder]
+  case responses of
+    [_, resp] -> return resp
+    _         -> fail "submitToNodeWithAsking: expected two responses"
 {-# INLINE submitToNodeWithAsking #-}
 
 -- | Async version of submitToNode: enqueue the command and return its
@@ -173,131 +179,121 @@ submitToNodeAsync
   -> Builder.Builder
   -> IO ResponseChannel
 submitToNodeAsync pool addr cmdBuilder = do
-  mux <- getMultiplexer pool addr
-  submitCommandAsync mux cmdBuilder
+  conn <- getNodeConnection pool addr
+  NodeConnection.submitAsync conn cmdBuilder
 {-# INLINE submitToNodeAsync #-}
 
 getMultiplexPoolMuxStats :: MultiplexPool client -> IO [MultiplexerStats]
 getMultiplexPoolMuxStats pool = do
   nodes <- readIORef (poolNodesRef pool)
-  mapM readMultiplexerStats $
-    concatMap (V.toList . nmMuxes) (Map.elems nodes)
+  mapM NodeConnection.stats $
+    concatMap (V.toList . nmConnections) (Map.elems nodes)
 
--- | Get or create a multiplexer for a node, round-robin among N muxes.
+-- | Get or create the connections for a node, round-robin among N.
 -- Uses readIORef for the common path (lock-free, no MVar overhead).
 -- Per-node counter eliminates cross-node CAS contention.
--- When only 1 mux per node, skips the counter entirely.
-getMultiplexer
+-- When only 1 connection per node, skips the counter entirely.
+getNodeConnection
   :: (Client client)
   => MultiplexPool client
   -> NodeAddress
-  -> IO Multiplexer
-getMultiplexer pool addr = do
+  -> IO NodeConnection
+getNodeConnection pool addr = do
   ensurePoolOpen pool
   m <- readIORef (poolNodesRef pool)
   case Map.lookup addr m of
-    Just nm -> pickMux nm
+    Just nm -> pickConnection nm
     Nothing -> modifyMVar (poolNodesLock pool) $ \() -> do
       ensurePoolOpen pool
       -- Double-check after acquiring lock
       m' <- readIORef (poolNodesRef pool)
       case Map.lookup addr m' of
         Just nm -> do
-          mux <- pickMux nm
-          return ((), mux)
+          conn <- pickConnection nm
+          return ((), conn)
         Nothing -> do
-          nm <- createNodeMuxes
-            (poolConnector pool) (poolHandoffHook pool) addr (poolMuxCount pool)
+          nm <- createNodeConnections pool addr
           atomicWriteIORef (poolNodesRef pool) (Map.insert addr nm m')
-          return ((), V.head (nmMuxes nm))
-{-# INLINE getMultiplexer #-}
+          return ((), V.head (nmConnections nm))
+{-# INLINE getNodeConnection #-}
 
--- | Pick a multiplexer from a NodeMuxes using round-robin.
--- Fast path: single mux skips atomic counter entirely.
-pickMux :: NodeMuxes -> IO Multiplexer
-pickMux nm
-  | V.length (nmMuxes nm) == 1 = return $! V.unsafeHead (nmMuxes nm)
+-- | Pick a node connection using round-robin.
+-- Fast path: a single connection skips the atomic counter entirely.
+pickConnection :: NodeMuxes -> IO NodeConnection
+pickConnection nm
+  | V.length (nmConnections nm) == 1 =
+      return $! V.unsafeHead (nmConnections nm)
   | otherwise = do
       idx <- atomicModifyIORef' (nmCounter nm) (\n -> (n + 1, n))
-      return $! nmMuxes nm `V.unsafeIndex` (idx `mod` V.length (nmMuxes nm))
-{-# INLINE pickMux #-}
+      return $! nmConnections nm
+        `V.unsafeIndex` (idx `mod` V.length (nmConnections nm))
+{-# INLINE pickConnection #-}
 
--- | Create N multiplexers for a node address, bundled with a per-node counter.
-createNodeMuxes
+-- | The cluster pool's node connections make one attempt with no delay and
+-- try again on the next command: the keyed retry policy already backs off
+-- and refreshes the topology (ADR-0012).
+poolReconnectPolicy :: ReconnectPolicy
+poolReconnectPolicy = ReconnectPolicy
+  { reconnectPolicyBaseDelay = 0
+  , reconnectPolicyMaxDelay = 0
+  , reconnectPolicyMaxAttempts = 1
+  , afterExhaustion = TryAgainOnNextSubmit
+  }
+
+-- | Open one multiplexer for a node. A failure to connect means no command
+-- was sent, so an unclassified one (a refused connection, say) carries
+-- 'NotSent' and the keyed retry policy retries it, as it did before
+-- ADR-0012. Classified setup failures, such as a deadline or a rejected
+-- credential, keep their own type and their own retry rule.
+openMultiplexer
   :: (Client client)
-  => Connector client
-  -> (client 'Connected -> IO ())
+  => MultiplexPool client
   -> NodeAddress
-  -> Int
+  -> IO Multiplexer
+openMultiplexer pool addr =
+  createMultiplexerFromConnectorWithHandoffHook
+    (poolConnector pool) addr (poolHandoffHook pool)
+    `catch` \failure -> throwIO $
+      case fromException failure of
+        Just (_ :: SomeRedisFailure) -> failure
+        Nothing                      -> withDelivery NotSent failure
+
+-- | Create N node connections for a node, bundled with a per-node counter.
+createNodeConnections
+  :: (Client client)
+  => MultiplexPool client
+  -> NodeAddress
   -> IO NodeMuxes
-createNodeMuxes connector handoffHook addr count = do
-  muxes <- mask_ $ createAll [] count
+createNodeConnections pool addr = do
+  conns <- mask_ $ createAll [] (poolMuxCount pool)
   counter <- newIORef 1 `catch` \(e :: SomeException) -> do
-    destroyMuxes muxes
+    closeConnections conns
     throwIO e
-  return $ NodeMuxes (V.fromList $ reverse muxes) counter
+  return $ NodeMuxes (V.fromList $ reverse conns) counter
   where
+    open = openMultiplexer pool addr
     createAll acc 0 = return acc
     createAll acc remaining = do
       result <- try $ do
-        createMultiplexerFromConnectorWithHandoffHook
-          connector addr handoffHook
+        mux <- open
+        newNodeConnection (Just poolReconnectPolicy) (const $ return ()) open mux
+          `catch` \(e :: SomeException) -> do
+            destroyQuietly mux
+            throwIO e
       case result of
-        Right mux -> createAll (mux : acc) (remaining - 1)
+        Right conn -> createAll (conn : acc) (remaining - 1)
         Left (e :: SomeException) -> do
-          destroyMuxes acc
+          closeConnections acc
           throwIO e
 
--- | Replace a dead multiplexer for a node.
-replaceMux
-  :: (Client client)
-  => MultiplexPool client
-  -> NodeAddress
-  -> Multiplexer
-  -> IO Multiplexer
-replaceMux pool addr _oldMux = do
-  modifyMVar (poolNodesLock pool) $ \() -> do
-    ensurePoolOpen pool
-    m <- readIORef (poolNodesRef pool)
-    case Map.lookup addr m of
-      Just nm -> do
-        newMuxes <- replaceDeadMuxes pool addr (V.toList $ nmMuxes nm)
-        let nm' = nm { nmMuxes = V.fromList newMuxes }
-        atomicWriteIORef (poolNodesRef pool) (Map.insert addr nm' m)
-        -- Return the first alive one
-        mux <- pickMux nm'
-        return ((), mux)
-      Nothing -> do
-        nm <- createNodeMuxes
-          (poolConnector pool) (poolHandoffHook pool) addr (poolMuxCount pool)
-        atomicWriteIORef (poolNodesRef pool) (Map.insert addr nm m)
-        return ((), V.head (nmMuxes nm))
-
-retryAfterDeadMultiplexer
-  :: (Client client)
-  => MultiplexPool client
-  -> NodeAddress
-  -> Multiplexer
-  -> (Multiplexer -> IO a)
-  -> SomeException
-  -> IO a
-retryAfterDeadMultiplexer pool addr mux retry exception =
-  case fromException exception of
-    Just async -> throwIO (async :: SomeAsyncException)
-    Nothing -> do
-      alive <- isMultiplexerAlive mux
-      if alive
-        then throwIO exception
-        else replaceMux pool addr mux >>= retry
-
--- | Tear down all multiplexers and their owned transports across all nodes.
--- Closure is terminal and idempotent; later submissions throw
+-- | Tear down all node connections and their owned transports across all
+-- nodes. Closure is terminal and idempotent; later submissions throw
 -- 'MultiplexPoolClosed' rather than reconnecting.
 closeMultiplexPool
   :: MultiplexPool client
   -> IO ()
 closeMultiplexPool pool = do
-  muxes <- modifyMVar (poolNodesLock pool) $ \() -> do
+  conns <- modifyMVar (poolNodesLock pool) $ \() -> do
     alreadyClosed <- readIORef (poolClosed pool)
     m <- readIORef (poolNodesRef pool)
     if alreadyClosed
@@ -305,39 +301,23 @@ closeMultiplexPool pool = do
       else do
         atomicWriteIORef (poolClosed pool) True
         atomicWriteIORef (poolNodesRef pool) Map.empty
-        return ((), concatMap (V.toList . nmMuxes) $ Map.elems m)
-  destroyMuxes muxes
+        return ((), concatMap (V.toList . nmConnections) $ Map.elems m)
+  closeConnections conns
 
 ensurePoolOpen :: MultiplexPool client -> IO ()
 ensurePoolOpen pool = do
   closed <- readIORef (poolClosed pool)
   if closed then throwIO MultiplexPoolClosed else return ()
 
-destroyMuxes :: [Multiplexer] -> IO ()
-destroyMuxes =
-  mapM_ (\mux -> destroyMultiplexer mux `catch` \(_ :: SomeException) -> return ())
+closeConnections :: [NodeConnection] -> IO ()
+closeConnections =
+  mapM_ (\conn -> NodeConnection.close conn `catch` ignoreSync)
 
-replaceDeadMuxes
-  :: (Client client)
-  => MultiplexPool client
-  -> NodeAddress
-  -> [Multiplexer]
-  -> IO [Multiplexer]
-replaceDeadMuxes pool addr muxes =
-  mask_ $ go [] [] muxes
-  where
-    go kept _ [] = return $ reverse kept
-    go kept created (mux:rest) = do
-      alive <- isMultiplexerAlive mux
-      if alive
-        then go (mux : kept) created rest
-        else do
-          destroyMultiplexer mux `catch` \(_ :: SomeException) -> return ()
-          result <- try $ do
-            createMultiplexerFromConnectorWithHandoffHook
-              (poolConnector pool) addr (poolHandoffHook pool)
-          case result of
-            Right newMux -> go (newMux : kept) (newMux : created) rest
-            Left (e :: SomeException) -> do
-              destroyMuxes created
-              throwIO e
+destroyQuietly :: Multiplexer -> IO ()
+destroyQuietly mux = destroyMultiplexer mux `catch` ignoreSync
+
+ignoreSync :: SomeException -> IO ()
+ignoreSync failure =
+  case fromException failure of
+    Just async -> throwIO (async :: SomeAsyncException)
+    Nothing    -> return ()

@@ -156,10 +156,9 @@ runStoppedOperation
   -> ByteString
   -> IO Bool
 runStoppedOperation client targetKey = do
-  targetResult <- timeout 10000000 $
-    executeKeyedClusterCommand client
-      targetKey
-      ["SET", targetKey, "target-during"]
+  targetResult <- runOnStoppedNode client
+    targetKey
+    ["SET", targetKey, "target-during"]
   return $ isExpectedOutage targetResult
 
 runHealthyOperation

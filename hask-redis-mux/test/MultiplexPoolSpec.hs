@@ -26,6 +26,8 @@ import           Data.IORef                            (IORef,
 import           Database.Redis.Client                 (Client (..),
                                                         ConnectionStatus (..))
 import           Database.Redis.Cluster                (NodeAddress (..))
+import           Database.Redis.Internal.Multiplexer   (Delivery (..),
+                                                        commandDelivery)
 import           Database.Redis.Internal.MultiplexPool
 import           Database.Redis.Resp                   (Encodable (..),
                                                         RespData (..))
@@ -229,6 +231,17 @@ waitForZero ref = do
   if count == 0
     then return ()
     else threadDelay 1000 >> waitForZero ref
+
+-- | Wait for the @n@th connection to a node and return its addRecv.
+waitForAddRecv :: AddRecvMap -> NodeAddress -> Int -> IO (ByteString -> IO ())
+waitForAddRecv mapRef addr n = go (200 :: Int)
+  where
+    go 0 = expectationFailure "connection never opened" >> error "unreachable"
+    go tries = do
+      fns <- getAddRecvs mapRef addr
+      if length fns >= n
+        then return (fns !! (n - 1))
+        else threadDelay 5000 >> go (tries - 1)
 
 -- | Get addRecv functions for a given node address.
 getAddRecvs :: AddRecvMap -> NodeAddress -> IO [ByteString -> IO ()]
@@ -589,10 +602,50 @@ replacementFailureSpec = describe "Multiplexer replacement failure" $ do
         closeMultiplexPool pool
         readIORef closeCount `shouldReturn` 1
 
+  it "does not resubmit a command whose send failed (ADR-0012)" $ do
+    (connector, _, attempts, closeCount) <-
+      createCountingConnector Nothing True
+    pool <- createMultiplexPool connector 1
+
+    result <- try (submitToNode pool node1 $ encodeCmd ["INCR", "counter"])
+      :: IO (Either SomeException RespData)
+    either (Just . commandDelivery) (const Nothing) result
+      `shouldBe` Just (Just OutcomeUnknown)
+    readIORef attempts `shouldReturn` 1
+
+    closeMultiplexPool pool
+    readIORef closeCount `shouldReturn` 1
+
+  it "replaces a dead multiplexer before the next command" $ do
+    (connector, addRecvMap, attempts, closeCount) <-
+      createCountingConnector Nothing True
+    pool <- createMultiplexPool connector 1
+
+    failed <- try (submitToNode pool node1 $ encodeCmd ["PING"])
+      :: IO (Either SomeException RespData)
+    failed `shouldSatisfy` either (const True) (const False)
+
+    resultMVar <- newEmptyMVar
+    _ <- forkIO $ submitToNode pool node1 (encodeCmd ["PING"]) >>= putMVar resultMVar
+    addRecv <- waitForAddRecv addRecvMap node1 2
+    addRecv (encodeResp (RespSimpleString "PONG"))
+    timeout 1000000 (takeMVar resultMVar)
+      `shouldReturn` Just (RespSimpleString "PONG")
+    readIORef attempts `shouldReturn` 2
+    readIORef closeCount `shouldReturn` 1
+
+    closeMultiplexPool pool
+    readIORef closeCount `shouldReturn` 2
+
   it "closes the dead transport and leaves no replacement behind" $ do
     (connector, _, attempts, closeCount) <-
       createCountingConnector (Just 2) True
     pool <- createMultiplexPool connector 1
+
+    failed <- try (submitToNode pool node1 $ encodeCmd ["PING"])
+      :: IO (Either SomeException RespData)
+    failed `shouldSatisfy` either (const True) (const False)
+    readIORef attempts `shouldReturn` 1
 
     result <- try (submitToNode pool node1 $ encodeCmd ["PING"])
       :: IO (Either SomeException RespData)
@@ -610,6 +663,12 @@ replacementFailureSpec = describe "Multiplexer replacement failure" $ do
     releaseHandoff <- newEmptyMVar
     pool <- createMultiplexPoolWithHandoffHook
       connector (handoffGate 2 handoffStarted releaseHandoff) 1
+
+    -- The first command's send fails; the next command replaces the
+    -- dead multiplexer.
+    failed <- try (submitToNode pool node1 $ encodeCmd ["PING"])
+      :: IO (Either SomeException RespData)
+    failed `shouldSatisfy` either (const True) (const False)
 
     finished <- newEmptyMVar
     owner <- forkFinally

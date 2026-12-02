@@ -30,6 +30,7 @@ module Database.Redis.Internal.Multiplexer
   , MultiplexerException (..)
   , Delivery (..)
   , commandDelivery
+  , withDelivery
   , ResponseChannel
   , defaultMultiplexerConfig
   , createMultiplexer

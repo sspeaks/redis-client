@@ -165,6 +165,8 @@ import           Database.Redis.Internal.Connector              (Authentication 
                                                                  Connector,
                                                                  RuntimeAuthenticationUnsupported (..),
                                                                  connectBounded)
+import           Database.Redis.Internal.Multiplexer            (Delivery (NotSent),
+                                                                 commandDelivery)
 import           Database.Redis.Internal.MultiplexPool          (MultiplexPool,
                                                                  closeMultiplexPool,
                                                                  createMultiplexPool,
@@ -902,7 +904,10 @@ withRetryAndRefreshPolicyUsing retryPolicy delayAction
               | Just (_ :: AuthenticationFailed) <-
                   fromException cause ->
                   return $ Left err
-              | retryPolicy == KeyedRetryPolicy -> do
+              -- Only a command that was never sent is retried. One whose
+              -- outcome is unknown may already have run (ADR-0012).
+              | retryPolicy == KeyedRetryPolicy
+              , commandDelivery cause == Just NotSent -> do
                   refreshResult <- refreshForRoute route
                   case refreshResult of
                     Left closed@(RedisLifecycleError RedisClientClosed) ->

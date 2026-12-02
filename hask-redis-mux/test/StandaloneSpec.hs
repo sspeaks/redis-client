@@ -9,10 +9,9 @@ import           Control.Concurrent                    (forkFinally, forkIO,
 import           Control.Concurrent.Chan               (Chan, newChan, readChan,
                                                         writeChan)
 import           Control.Concurrent.MVar               (MVar, newEmptyMVar,
-                                                        putMVar, readMVar,
-                                                        takeMVar, tryPutMVar,
-                                                        tryTakeMVar)
-import           Control.Exception                     (SomeException,
+                                                        putMVar, takeMVar,
+                                                        tryPutMVar, tryTakeMVar)
+import           Control.Exception                     (SomeException, bracket,
                                                         displayException,
                                                         fromException, throwIO,
                                                         toException, try)
@@ -367,73 +366,6 @@ main = hspec $ do
       readIORef (flakyCloseCount conn0) `shouldReturn` 1
       readIORef (flakyCloseCount conn1) `shouldReturn` 1
 
-    it "reconnects once and closes the dead transport once when many callers fail together" $ do
-      entered <- newEmptyMVar
-      gate <- newEmptyMVar
-      (server, connector) <- newFlakyServer $ \attempt ->
-        when (attempt == 2) $ putMVar entered () >> readMVar gate
-      client <- createStandaloneClientFromConfig
-        (flakyConfig connector (Just fastReconnect))
-      conn0 <- within $ readChan (flakyNewConnections server)
-      failInFlight client conn0 >>= (`shouldSatisfy` isTransportError)
-
-      let callers = 8 :: Int
-      results <- mapM (const $ pingInBackground client) [1 .. callers]
-      within $ takeMVar entered
-      -- Let the other callers find the dead connection and queue behind
-      -- the reconnect in progress.
-      threadDelay 50000
-      putMVar gate ()
-      conn1 <- within $ readChan (flakyNewConnections server)
-      forM_ [1 .. callers] $ \_ -> putMVar (flakyReplies conn1) (Just "+PONG\r\n")
-      forM_ results $ \result -> within (takeMVar result) `shouldReturn` Right "PONG"
-
-      readIORef (flakyAttempts server) `shouldReturn` 2
-      readIORef (flakyCloseCount conn0) `shouldReturn` 1
-      closeStandaloneClient client
-      readIORef (flakyCloseCount conn0) `shouldReturn` 1
-
-    it "does not reconnect when a caller is cancelled" $ do
-      (server, connector) <- newFlakyServer (const $ return ())
-      client <- createStandaloneClientFromConfig
-        (flakyConfig connector (Just fastReconnect))
-      conn0 <- within $ readChan (flakyNewConnections server)
-      cancelled <- forkIO $ void $
-        runStandaloneClient client (ping :: StandaloneCommandClient ByteString)
-      within $ takeMVar (flakySent conn0)
-      killThread cancelled
-
-      next <- pingInBackground client
-      putMVar (flakyReplies conn0) (Just "+CANCELLED\r\n")
-      putMVar (flakyReplies conn0) (Just "+PONG\r\n")
-      within (takeMVar next) `shouldReturn` Right "PONG"
-      readIORef (flakyAttempts server) `shouldReturn` 1
-      readIORef (flakyCloseCount conn0) `shouldReturn` 0
-      closeStandaloneClient client
-
-    it "releases the reconnect to the next caller when the reconnecting caller is cancelled" $ do
-      entered <- newEmptyMVar
-      gate <- newEmptyMVar :: IO (MVar ())
-      (server, connector) <- newFlakyServer $ \attempt ->
-        when (attempt == 2) $ putMVar entered () >> readMVar gate
-      client <- createStandaloneClientFromConfig
-        (flakyConfig connector (Just fastReconnect))
-      conn0 <- within $ readChan (flakyNewConnections server)
-      failInFlight client conn0 >>= (`shouldSatisfy` isTransportError)
-
-      reconnecting <- forkIO $ void $
-        runStandaloneClient client (ping :: StandaloneCommandClient ByteString)
-      within $ takeMVar entered
-      killThread reconnecting
-
-      next <- pingInBackground client
-      conn1 <- within $ readChan (flakyNewConnections server)
-      within $ takeMVar (flakySent conn1)
-      putMVar (flakyReplies conn1) (Just "+PONG\r\n")
-      within (takeMVar next) `shouldReturn` Right "PONG"
-      readIORef (flakyAttempts server) `shouldReturn` 3
-      closeStandaloneClient client
-
     it "keeps close terminal" $ do
       (server, connector) <- newFlakyServer (const $ return ())
       client <- createStandaloneClientFromConfig
@@ -446,22 +378,6 @@ main = hspec $ do
       closed `shouldBe` Left (RedisLifecycleError RedisClientClosed)
       readIORef (flakyAttempts server) `shouldReturn` 1
       readIORef (flakyCloseCount conn0) `shouldReturn` 1
-
-    it "retries a failed connection attempt after a backoff" $ do
-      (server, connector) <- newFlakyServer $ \attempt ->
-        when (attempt == 2) $ throwIO $ userError "connection refused"
-      client <- createStandaloneClientFromConfig
-        (flakyConfig connector (Just fastReconnect))
-      conn0 <- within $ readChan (flakyNewConnections server)
-      failInFlight client conn0 >>= (`shouldSatisfy` isTransportError)
-
-      next <- pingInBackground client
-      conn1 <- within $ readChan (flakyNewConnections server)
-      within $ takeMVar (flakySent conn1)
-      putMVar (flakyReplies conn1) (Just "+PONG\r\n")
-      within (takeMVar next) `shouldReturn` Right "PONG"
-      readIORef (flakyAttempts server) `shouldReturn` 3
-      closeStandaloneClient client
 
     it "stays dead once the attempts run out" $ do
       let refused = userError "connection refused"

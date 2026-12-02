@@ -403,6 +403,13 @@ client its owner closed, through `closeStandaloneClient`,
 multiplexers itself. See
 [ADR-0007](../docs/adr/0007-report-standalone-transport-failure-distinctly.md).
 
+Neither client resubmits a command that may have reached Redis. A command
+that fails after its bytes may have been written returns `RedisTransportError`
+even from the cluster client, because Redis may already have run it; repeat it
+yourself only if running it twice is safe. Only a command that was never sent
+is retried. See
+[ADR-0012](../docs/adr/0012-never-resubmit-a-command-with-an-unknown-outcome.md).
+
 ### Opt-in standalone reconnect
 
 A long-running application can instead ask its standalone client to replace a
@@ -422,8 +429,10 @@ reconnectingConfig =
     { standaloneReconnect = Just defaultStandaloneReconnect }
 ```
 
-- The command that saw the failure still returns `RedisTransportError`; it is
-  never retried, so a write in flight may or may not have run.
+- The command that saw the failure still returns `RedisTransportError` when
+  it may have been sent; it is never retried, so a write in flight may or may
+  not have run. A command that failed before it was sent is resubmitted once
+  on the new connection.
 - The next command that finds the connection dead reconnects before it runs.
   Concurrent callers share that one reconnect, and the dead transport is
   closed exactly once.

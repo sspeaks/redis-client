@@ -230,6 +230,22 @@
         ADR-0009.
     *   New exports: `StandaloneReconnect (..)`, `defaultStandaloneReconnect`
         and `reconnectBackoffDelays`.
+*   **No resubmitting a command whose outcome is unknown (ADR-0012)**
+    *   Cluster: a command that fails after it may have reached Redis is no
+        longer resubmitted. It returns `RedisTransportError`, and the caller
+        decides whether to repeat it (ADR-0012). The keyed retry policy still
+        retries a command that was never sent, including one that failed
+        because the node refused the connection, and a connection setup
+        timeout. Such a connection failure now carries the never-sent
+        delivery, so its cause no longer matches `fromException` for the
+        underlying `IOException`.
+    *   Standalone with `standaloneReconnect`: a command that failed before it
+        was sent is resubmitted once on the new connection. A command that may
+        have been sent is still returned as `RedisTransportError` and never
+        resubmitted.
+    *   Replacing a dead multiplexer now lives in one internal module,
+        `Database.Redis.Internal.NodeConnection`, shared by the standalone
+        client and the cluster multiplexer pool.
 *   **One failure classifier for every runner**
     *   `Database.Redis.RedisError` adds `classifyRedisFailure`, used by
         `runRedis`, `runStandaloneClient`, `runRedisCommandClient` and the
