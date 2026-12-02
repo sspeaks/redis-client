@@ -403,6 +403,41 @@ reserved for a client its owner closed, through `closeStandaloneClient`,
 multiplexers itself. See
 [ADR-0007](../docs/adr/0007-report-standalone-transport-failure-distinctly.md).
 
+### Opt-in standalone reconnect
+
+A long-running application can instead ask its standalone client to replace a
+dead connection by setting `standaloneReconnect` in `StandaloneConfig`. It is
+off (`Nothing`) by default. See
+[ADR-0009](../docs/adr/0009-opt-in-standalone-reconnect.md).
+
+```haskell
+import Database.Redis ( PlainTextClient
+                      , StandaloneConfig (..)
+                      , defaultStandaloneConfig
+                      , defaultStandaloneReconnect )
+
+reconnectingConfig :: StandaloneConfig PlainTextClient
+reconnectingConfig =
+  defaultStandaloneConfig
+    { standaloneReconnect = Just defaultStandaloneReconnect }
+```
+
+- The command that saw the failure still returns `RedisTransportError`; it is
+  never retried, so a write in flight may or may not have run.
+- The next command that finds the connection dead reconnects before it runs.
+  Concurrent callers share that one reconnect, and the dead transport is
+  closed exactly once.
+- The first attempt is immediate. Later attempts back off exponentially from
+  `reconnectBaseDelay` up to `reconnectMaxDelay`, for at most
+  `reconnectMaxAttempts` attempts per outage. Callers wait while it retries.
+- `defaultStandaloneReconnect` uses a 100 ms base delay, a 5 s maximum delay
+  and 10 attempts, about 21 seconds of retrying in all.
+- When the attempts run out, the reconnecting command returns the last
+  connection failure and the client stays dead: later commands return
+  `RedisTransportError` until it is closed.
+- Cancellation never reconnects, and closing stays terminal: later commands
+  return `RedisLifecycleError RedisClientClosed`.
+
 This is a breaking replacement for the former mix of thrown runner failures,
 `Either ClusterError`, and `MonadFail`. Migration consists of matching the
 runner result:
@@ -464,6 +499,7 @@ main = do
         , standaloneConnector       = clusterPlaintextConnector
         , standaloneMultiplexerCount = 4  -- 4 multiplexed connections
         , standaloneConnectionTimeout = 5 -- seconds to connect
+        , standaloneReconnect       = Nothing  -- see "Opt-in standalone reconnect"
         }
   result <- withStandaloneClient config $ \client ->
     runStandaloneClient client
