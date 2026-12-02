@@ -13,9 +13,11 @@ import           Control.Concurrent.MVar             (MVar, newEmptyMVar,
                                                       putMVar, takeMVar,
                                                       tryPutMVar)
 import           Control.Exception                   (AsyncException (ThreadKilled),
+                                                      SomeAsyncException,
                                                       SomeException,
                                                       fromException, throwIO,
-                                                      try, uninterruptibleMask_)
+                                                      toException, try,
+                                                      uninterruptibleMask_)
 import           Control.Monad                       (replicateM, replicateM_,
                                                       void)
 import           Control.Monad.IO.Class              (liftIO)
@@ -29,6 +31,9 @@ import           Database.Redis.Client               (Client (..),
                                                       ConnectionStatus (..))
 import           Database.Redis.Cluster              (NodeAddress (..))
 import           Database.Redis.Internal.Multiplexer
+import           Database.Redis.RedisError           (RedisClientError (..),
+                                                      RedisProtocolFailure (..),
+                                                      classifyRedisFailure)
 import           Database.Redis.Resp                 (Encodable (..),
                                                       RespData (..))
 import           System.Timeout                      (timeout)
@@ -124,6 +129,43 @@ createBlockingClient = do
         observed `shouldBe` Just ()
       reply = putMVar replies
   return (BlockingConnected sent replies, awaitSend, reply)
+
+-- | Transport whose every 'send' and 'recv' waits for the test to decide its
+-- outcome. 'send' signals that the writer entered it before waiting, so a
+-- test knows exactly which commands are in the writer's batch.
+data GatedClient (a :: ConnectionStatus) where
+  GatedConnected
+    :: !(MVar ())
+    -> !(MVar (Either SomeException ()))
+    -> !(MVar (Either SomeException ByteString))
+    -> GatedClient 'Connected
+
+instance Client GatedClient where
+  connect = error "GatedClient: connect not supported"
+  close _ = return ()
+  send (GatedConnected entered gate _) _ = liftIO $ do
+    putMVar entered ()
+    takeMVar gate >>= either throwIO return
+  receive (GatedConnected _ _ replies) =
+    liftIO $ takeMVar replies >>= either throwIO return
+
+data Gates = Gates
+  { awaitWriterInSend :: IO ()
+  , finishSend        :: Either SomeException () -> IO ()
+  , finishRecv        :: Either SomeException ByteString -> IO ()
+  }
+
+createGatedMultiplexer :: IO (Multiplexer, Gates)
+createGatedMultiplexer = do
+  entered <- newEmptyMVar
+  gate <- newEmptyMVar
+  replies <- newEmptyMVar
+  let client = GatedConnected entered gate replies
+      awaitEntered = do
+        observed <- timeout 1000000 (takeMVar entered)
+        observed `shouldBe` Just ()
+  mux <- createMultiplexer client (receive client)
+  return (mux, Gates awaitEntered (putMVar gate) (putMVar replies))
 
 -- | Transport with a reader-owned first slot, a pending second slot whose send
 -- is uninterruptibly gated, and a blocked writer that leaves later submissions
@@ -255,6 +297,7 @@ spec = do
   admissionBackpressureSpec
   commandQueueBatchingSpec
   multiplexerLifecycleSpec
+  deliverySpec
   isMultiplexerAliveSpec
 
 -- | A multiplexer configuration that differs from the defaults only in its
@@ -906,6 +949,165 @@ multiplexerLifecycleSpec = describe "Multiplexer lifecycle" $ do
     resp <- submitCommand mux (encodeCmd ["GET"])
     resp `shouldBe` RespError "ERR wrong number of arguments"
     destroyMultiplexer mux
+
+-- | ADR-0012: every failure the multiplexer gives a submitter says whether the
+-- command was never sent or its outcome is unknown, and classifies exactly as
+-- the bare cause did before.
+deliverySpec :: Spec
+deliverySpec = describe "Command delivery" $ do
+  it "reports a submission refused after destroy as NotSent" $ do
+    (client, _) <- createMockClient
+    mux <- createMultiplexer client (receive client)
+    destroyMultiplexer mux
+    result <- try $ submitCommand mux (encodeCmd ["GET", "late"])
+    failure <- expectFailure result
+    expectDelivery NotSent destroyedCause failure
+
+  it "reports a batch refused after destroy as NotSent" $ do
+    (client, _) <- createMockClient
+    mux <- createMultiplexer client (receive client)
+    destroyMultiplexer mux
+    result <- try $ submitCommandBatch mux
+      [encodeCmd ["ASKING"], encodeCmd ["GET", "late"]]
+    failure <- expectFailure result
+    expectDelivery NotSent destroyedCause failure
+
+  it "reports a submission refused after a transport failure as NotSent" $ do
+    (mux, gates) <- createGatedMultiplexer
+    first <- submitCommandAsync mux (encodeCmd ["GET", "first"])
+    awaitWriterInSend gates
+    finishSend gates (Left sendFailure)
+    _ <- awaitFailure first
+    result <- try $ submitCommand mux (encodeCmd ["GET", "late"])
+    failure <- expectFailure result
+    expectDelivery NotSent destroyedCause failure
+    destroyMultiplexer mux
+
+  it "splits a failed send into the batch it wrote and the commands still queued" $ do
+    (mux, gates) <- createGatedMultiplexer
+    inBatch <- submitCommandAsync mux (encodeCmd ["INCR", "counter"])
+    awaitWriterInSend gates
+    queued <- submitCommandAsync mux (encodeCmd ["GET", "queued"])
+    finishSend gates (Left sendFailure)
+    awaitFailure inBatch >>= expectDelivery OutcomeUnknown sendFailure
+    awaitFailure queued >>= expectDelivery NotSent sendFailure
+    destroyMultiplexer mux
+
+  it "reports written commands as OutcomeUnknown when recv fails" $ do
+    (mux, gates) <- createGatedMultiplexer
+    (written, inBatch, queued) <- writtenActiveAndQueued mux gates
+    finishRecv gates (Left recvFailure)
+    awaitFailure written >>= expectDelivery OutcomeUnknown recvFailure
+    awaitFailure inBatch >>= expectDelivery OutcomeUnknown recvFailure
+    awaitFailure queued >>= expectDelivery NotSent recvFailure
+    destroyMultiplexer mux
+
+  it "reports written commands as OutcomeUnknown when the peer closes" $ do
+    (mux, gates) <- createGatedMultiplexer
+    (written, inBatch, queued) <- writtenActiveAndQueued mux gates
+    finishRecv gates (Right BS.empty)
+    let closed = toException MultiplexerConnectionClosed
+    awaitFailure written >>= expectDelivery OutcomeUnknown closed
+    awaitFailure inBatch >>= expectDelivery OutcomeUnknown closed
+    awaitFailure queued >>= expectDelivery NotSent closed
+    destroyMultiplexer mux
+
+  it "reports written commands as OutcomeUnknown on a parse failure" $ do
+    (mux, gates) <- createGatedMultiplexer
+    written <- submitCommandAsync mux (encodeCmd ["GET", "written"])
+    awaitWriterInSend gates
+    finishSend gates (Right ())
+    finishRecv gates (Right "+OK\rX")
+    failure <- awaitFailure written
+    commandDelivery failure `shouldBe` Just OutcomeUnknown
+    case classifyRedisFailure failure of
+      RedisProtocolError (RedisParseFailure _) -> return ()
+      other -> expectationFailure $ "unexpected classification: " ++ show other
+    destroyMultiplexer mux
+
+  it "reports pending commands as OutcomeUnknown and queued ones as NotSent on destroy" $ do
+    (mux, gates) <- createGatedMultiplexer
+    (written, inBatch, queued) <- writtenActiveAndQueued mux gates
+    destroyMultiplexer mux
+    awaitFailure written >>= expectDelivery OutcomeUnknown destroyedCause
+    awaitFailure inBatch >>= expectDelivery OutcomeUnknown destroyedCause
+    awaitFailure queued >>= expectDelivery NotSent destroyedCause
+
+  it "leaves an asynchronous cause unwrapped so it still reads as cancellation" $ do
+    (mux, gates) <- createGatedMultiplexer
+    inBatch <- submitCommandAsync mux (encodeCmd ["GET", "cancelled"])
+    awaitWriterInSend gates
+    queued <- submitCommandAsync mux (encodeCmd ["GET", "queued"])
+    finishSend gates (Left $ toException ThreadKilled)
+    let isCancellation failure =
+          maybe False (const True)
+            (fromException failure :: Maybe SomeAsyncException)
+    awaitFailure inBatch >>= (`shouldSatisfy` isCancellation)
+    awaitFailure queued >>= (`shouldSatisfy` isCancellation)
+    destroyMultiplexer mux
+
+  it "keeps a dead multiplexer recognisable as MultiplexerDead" $ do
+    (client, _) <- createMockClient
+    mux <- createMultiplexer client (receive client)
+    destroyMultiplexer mux
+    result <- try $ submitCommand mux (encodeCmd ["GET", "late"])
+    failure <- expectFailure result
+    case classifyRedisFailure failure of
+      RedisTransportError cause ->
+        case fromException cause of
+          Just (MultiplexerDead _) -> return ()
+          _ -> expectationFailure "transport cause is not MultiplexerDead"
+      other -> expectationFailure $ "unexpected classification: " ++ show other
+
+  it "has no delivery for failures the multiplexer did not produce" $ do
+    commandDelivery sendFailure `shouldBe` Nothing
+    commandDelivery destroyedCause `shouldBe` Nothing
+    case classifyRedisFailure sendFailure of
+      RedisTransportError cause -> commandDelivery cause `shouldBe` Nothing
+      other -> expectationFailure $ "unexpected classification: " ++ show other
+  where
+    sendFailure = toException $ userError "send failed"
+    recvFailure = toException $ userError "recv failed"
+    destroyedCause = toException $ MultiplexerDead "Multiplexer destroyed"
+
+-- | One command written and awaiting its reply, one in the batch the writer
+-- is still sending, and one queued behind that batch.
+writtenActiveAndQueued
+  :: Multiplexer
+  -> Gates
+  -> IO (ResponseChannel, ResponseChannel, ResponseChannel)
+writtenActiveAndQueued mux gates = do
+  written <- submitCommandAsync mux (encodeCmd ["INCR", "written"])
+  awaitWriterInSend gates
+  finishSend gates (Right ())
+  inBatch <- submitCommandAsync mux (encodeCmd ["INCR", "in-batch"])
+  awaitWriterInSend gates
+  queued <- submitCommandAsync mux (encodeCmd ["INCR", "queued"])
+  return (written, inBatch, queued)
+
+awaitFailure :: ResponseChannel -> IO SomeException
+awaitFailure channel = do
+  outcome <- timeout 1000000 (try $ awaitResponse channel)
+  case outcome of
+    Nothing     -> expectationFailure "command did not fail" >> error "unreachable"
+    Just result -> expectFailure result
+
+expectFailure :: Either SomeException a -> IO SomeException
+expectFailure (Left failure) = return failure
+expectFailure (Right _) =
+  expectationFailure "expected a failure" >> error "unreachable"
+
+-- | The failure carries the expected delivery, classifies exactly as its bare
+-- cause, and keeps the delivery inside a classified transport error.
+expectDelivery :: Delivery -> SomeException -> SomeException -> Expectation
+expectDelivery expected cause failure = do
+  commandDelivery failure `shouldBe` Just expected
+  classifyRedisFailure failure `shouldBe` classifyRedisFailure cause
+  show failure `shouldBe` show cause
+  case classifyRedisFailure failure of
+    RedisTransportError classified ->
+      commandDelivery classified `shouldBe` Just expected
+    _ -> return ()
 
 isMultiplexerAliveSpec :: Spec
 isMultiplexerAliveSpec = describe "isMultiplexerAlive" $ do
