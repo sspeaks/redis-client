@@ -65,12 +65,14 @@ createTestClusterClient = do
         { clusterSeedNode = NodeAddress "redis1.local" 6379,
           clusterPoolConfig = PoolConfig
             { maxConnectionsPerNode = 1,
-              connectionTimeout = 5000
+              connectionTimeout = 5000,
+              poolAuthentication = Nothing
             },
           clusterMaxRetries = 3,
           clusterRetryDelay = 100000,
           clusterTopologyRefreshInterval = 600,  -- 10 minutes
-          clusterMultiplexerCount = 1
+          clusterMultiplexerCount = 1,
+          clusterAuthentication = Nothing
         }
   createClusterClient config connector
   where

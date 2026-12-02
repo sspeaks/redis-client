@@ -211,11 +211,13 @@ createTLSCluster =
       , clusterPoolConfig = PoolConfig
           { maxConnectionsPerNode = 2
           , connectionTimeout = 5
+          , poolAuthentication = Nothing
           }
       , clusterMaxRetries = 3
       , clusterRetryDelay = 100000
       , clusterTopologyRefreshInterval = 600
       , clusterMultiplexerCount = 1
+      , clusterAuthentication = Nothing
       }
 
 runCluster

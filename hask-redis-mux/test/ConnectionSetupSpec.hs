@@ -24,8 +24,8 @@ import           Database.Redis.Client.ConnectionSetup (PlaintextSetupOperations
                                                         runPlaintextSetup,
                                                         runTLSSetup)
 import           Database.Redis.Cluster                (NodeAddress (..))
-import           Database.Redis.Cluster.Client         (ClusterAuthentication (..),
-                                                        ClusterAuthenticationException (..))
+import           Database.Redis.Cluster.Client         (Authentication (..),
+                                                        AuthenticationFailed (..))
 import           Database.Redis.Connector              (ConnectionSetupException (..),
                                                         connectNode)
 import           Database.Redis.Internal.Connector     (ConnectionSupervisor (..),
@@ -123,13 +123,13 @@ main = hspec $ do
       aborts <- newIORef 0
       closes <- newIORef 0
       result <- try $ connectNode 5
-        (Just $ ClusterPassword "rejected-secret")
+        (Just $ Password "rejected-secret")
         (const $ return $ ReplyConnected replies aborts closes)
         testNode
       case result of
         Left err -> do
           fromException err `shouldBe`
-            Just (ClusterAuthenticationFailed testNode)
+            Just (AuthenticationFailed testNode)
           show err `shouldNotContain` "rejected-secret"
         Right _ -> expectationFailure "rejected AUTH unexpectedly connected"
       awaitExpected aborts 1
@@ -145,7 +145,7 @@ main = hspec $ do
       aborts <- newIORef 0
       closes <- newIORef 0
       conn <- connectNode 5
-        (Just $ ClusterACL "acl-user" "acl-secret")
+        (Just $ ACL "acl-user" "acl-secret")
         (const $ return $ ReplyConnected replies aborts closes)
         testNode
       readIORef replies `shouldReturn` []

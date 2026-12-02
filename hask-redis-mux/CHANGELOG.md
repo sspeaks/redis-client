@@ -2,6 +2,52 @@
 
 ## 0.3.0.0 -- Unreleased
 
+*   **Breaking: credentials are configured per connection (ADR-0011)**
+    *   Renamed the credentials types, because standalone clients use them
+        too:
+        *   `ClusterAuthentication` → `Authentication`
+        *   `ClusterPassword` → `Password`
+        *   `ClusterACL` → `ACL`
+        *   `ClusterAuthenticationException` → `AuthenticationFailed` (the
+            exception type; its constructor `ClusterAuthenticationFailed` →
+            `AuthenticationFailed`)
+        *   `ClusterRuntimeAuthenticationUnsupported` →
+            `RuntimeAuthenticationUnsupported`
+
+        `Show` still redacts the credentials. The new names are exported from
+        `Database.Redis`, `Database.Redis.Connector`,
+        `Database.Redis.Cluster.Client` and `Database.Redis.Standalone`.
+    *   Removed the separate authenticated constructors. Set the credentials
+        in config and use the plain constructor:
+        *   `createClusterClientWithAuthentication config credentials` →
+            `createClusterClient config { clusterAuthentication = Just credentials }`
+        *   `withClusterClientAuthentication config credentials` →
+            `withClusterClient config { clusterAuthentication = Just credentials }`
+        *   `createPoolWithAuthentication config credentials` →
+            `createPool config { poolAuthentication = Just credentials }`
+    *   New config fields, each `Nothing` for no authentication:
+        *   `standaloneAuthentication :: Maybe Authentication` in
+            `StandaloneConfig` (`Nothing` in `defaultStandaloneConfig`). The
+            standalone client authenticates its connection before the first
+            command, and authenticates again every connection an opt-in
+            reconnect opens. A rejected credential on reconnect is returned
+            as `RedisTransportError` holding `AuthenticationFailed`, as at
+            construction.
+        *   `clusterAuthentication :: Maybe Authentication` in
+            `ClusterConfig`. Every pooled, multiplexed and dedicated cluster
+            connection uses it; it replaces `poolAuthentication` in
+            `clusterPoolConfig`.
+        *   `poolAuthentication :: Maybe Authentication` in `PoolConfig`, read
+            by `createPool`.
+    *   Behaviour change: runtime `auth` on a standalone client
+        (`StandaloneCommandClient`) is now rejected with
+        `RedisLifecycleError (RedisUnsupportedOperation cause)`, where `cause`
+        is `RuntimeAuthenticationUnsupported`, as on a cluster client. A
+        runtime `AUTH` on the shared connection switched the user for every
+        concurrent caller and was lost on reconnect. Set
+        `standaloneAuthentication` instead. `auth` on a sequential
+        `RedisCommandClient` is unchanged.
+
 *   **Breaking: supported modules are separated from internal ones (ADR-0010)**
     *   The main library re-exports only supported modules, which follow the
         PVP. Modules with `Internal` in their name carry no stability promise

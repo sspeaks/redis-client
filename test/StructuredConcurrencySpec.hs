@@ -484,6 +484,7 @@ testPoolConfig :: PoolConfig
 testPoolConfig = PoolConfig
   { maxConnectionsPerNode = 4
   , connectionTimeout = 1
+  , poolAuthentication = Nothing
   }
 
 testClusterConfig :: ClusterConfig
@@ -494,6 +495,7 @@ testClusterConfig = ClusterConfig
   , clusterRetryDelay = 1
   , clusterTopologyRefreshInterval = 600
   , clusterMultiplexerCount = 1
+  , clusterAuthentication = Nothing
   }
 
 testNodeId :: BS.ByteString

@@ -17,14 +17,12 @@ module Database.Redis.Cluster.Client
   , RedisLifecycleFailure (..)
   , RedisProtocolFailure (..)
   , ClusterConfig (..)
-  , ClusterAuthentication (..)
-  , ClusterAuthenticationException (..)
-  , ClusterRuntimeAuthenticationUnsupported (..)
+  , Authentication (..)
+  , AuthenticationFailed (..)
+  , RuntimeAuthenticationUnsupported (..)
   , createClusterClient
-  , createClusterClientWithAuthentication
   , closeClusterClient
   , withClusterClient
-  , withClusterClientAuthentication
   , refreshTopology
   , clusterTopologySnapshot
   , runClusterCommandClient

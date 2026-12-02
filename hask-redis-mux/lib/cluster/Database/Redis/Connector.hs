@@ -33,11 +33,13 @@
 --   , clusterPoolConfig = PoolConfig
 --       { maxConnectionsPerNode = 2
 --       , connectionTimeout = 5
+--       , poolAuthentication = Nothing
 --       }
 --   , clusterMaxRetries = 3
 --   , clusterRetryDelay = 100000
 --   , clusterTopologyRefreshInterval = 600
 --   , clusterMultiplexerCount = 1
+--   , clusterAuthentication = Nothing
 --   }
 -- @
 --
@@ -47,6 +49,10 @@ module Database.Redis.Connector
     Connector
   , ConnectionPhase (..)
   , ConnectionSetupException (..)
+    -- * Credentials
+  , Authentication (..)
+  , AuthenticationFailed (..)
+  , RuntimeAuthenticationUnsupported (..)
     -- * Standalone connections
   , connectPlaintext
   , connectPlaintextWithTimeout
@@ -65,12 +71,15 @@ import           Database.Redis.Client             (Client (connect),
                                                     connectPlaintextWithCleanup,
                                                     connectTLSWithCleanup)
 import           Database.Redis.Cluster            (NodeAddress (..))
-import           Database.Redis.Internal.Connector (ClusterAuthentication,
+import           Database.Redis.Internal.Connector (Authentication (..),
+                                                    AuthenticationFailed (..),
                                                     ConnectionPhase (..),
                                                     ConnectionSetup (..),
                                                     ConnectionSetupException (..),
                                                     ConnectionSupervisor (..),
-                                                    Connector, boundConnector,
+                                                    Connector,
+                                                    RuntimeAuthenticationUnsupported (..),
+                                                    boundConnector,
                                                     connectBounded,
                                                     withConnectionTimeoutSupervised)
 
@@ -78,7 +87,7 @@ import           Database.Redis.Internal.Connector (ClusterAuthentication,
 -- use: the connector, then authentication when credentials are given, all
 -- under one deadline in seconds. A connection that fails authentication or
 -- outlives the deadline is aborted, and the call throws
--- 'Database.Redis.Cluster.Client.ClusterAuthenticationFailed' or
+-- 'AuthenticationFailed' or
 -- 'ConnectionSetupTimeout'. The caller owns the returned connection and must
 -- close it.
 --
@@ -87,7 +96,7 @@ import           Database.Redis.Internal.Connector (ClusterAuthentication,
 connectNode
   :: (Client client)
   => Int
-  -> Maybe ClusterAuthentication
+  -> Maybe Authentication
   -> Connector client
   -> NodeAddress
   -> IO (client 'Connected)
@@ -180,11 +189,13 @@ connectTLSWithTimeout seconds host port =
 --   , clusterPoolConfig = PoolConfig
 --       { maxConnectionsPerNode = 2
 --       , connectionTimeout = 5
+--       , poolAuthentication = Nothing
 --       }
 --   , clusterMaxRetries = 3
 --   , clusterRetryDelay = 100000
 --   , clusterTopologyRefreshInterval = 600
 --   , clusterMultiplexerCount = 1
+--   , clusterAuthentication = Nothing
 --   }
 -- @
 clusterPlaintextConnector :: Connector PlainTextClient
@@ -212,11 +223,13 @@ clusterPlaintextConnector addr =
 --   , clusterPoolConfig = PoolConfig
 --       { maxConnectionsPerNode = 2
 --       , connectionTimeout = 5
+--       , poolAuthentication = Nothing
 --       }
 --   , clusterMaxRetries = 3
 --   , clusterRetryDelay = 100000
 --   , clusterTopologyRefreshInterval = 600
 --   , clusterMultiplexerCount = 1
+--   , clusterAuthentication = Nothing
 --   }
 -- @
 clusterTLSConnector :: String -> Connector TLSClient

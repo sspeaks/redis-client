@@ -55,6 +55,13 @@
 --     return (n, bs, mt)
 -- @
 --
+-- __Credentials:__ a client authenticates every connection it opens,
+-- including each reconnect, with the credentials in its config: set
+-- @standaloneAuthentication = Just (Password \"secret\")@ in
+-- 'StandaloneConfig', or 'clusterAuthentication' in 'ClusterConfig'
+-- (ADR-0011). Runtime @auth@ is rejected on standalone and cluster clients
+-- with 'RuntimeAuthenticationUnsupported'.
+--
 -- __Cluster usage with bracket pattern:__
 --
 -- @
@@ -83,11 +90,13 @@
 --   , clusterPoolConfig = PoolConfig
 --       { maxConnectionsPerNode = 2
 --       , connectionTimeout = 5
+--       , poolAuthentication = Nothing
 --       }
 --   , clusterMaxRetries = 3
 --   , clusterRetryDelay = 100000
 --   , clusterTopologyRefreshInterval = 600
 --   , clusterMultiplexerCount = 1
+--   , clusterAuthentication = Nothing
 --   }
 -- @
 --
@@ -129,27 +138,21 @@ import           Database.Redis.Cluster                (ClusterNode (..),
                                                         SlotRange (..),
                                                         topologyNodes,
                                                         topologyUpdateTime)
-import           Database.Redis.Cluster.Client         (ClusterAuthentication (..),
-                                                        ClusterAuthenticationException (..),
-                                                        ClusterClient,
+import           Database.Redis.Cluster.Client         (ClusterClient,
                                                         ClusterCommandClient,
                                                         ClusterConfig (..),
-                                                        ClusterRuntimeAuthenticationUnsupported (..),
                                                         closeClusterClient,
                                                         clusterTopologySnapshot,
                                                         createClusterClient,
-                                                        createClusterClientWithAuthentication,
                                                         forEachMaster,
                                                         refreshTopology,
                                                         runClusterCommandClient,
-                                                        withClusterClient,
-                                                        withClusterClientAuthentication)
+                                                        withClusterClient)
 import           Database.Redis.Cluster.ConnectionPool (ConnectionPool (..),
                                                         ConnectionPoolException (..),
                                                         ConnectionPoolStats (..),
                                                         PoolConfig (..),
                                                         closePool, createPool,
-                                                        createPoolWithAuthentication,
                                                         getConnectionPoolStats,
                                                         withConnection)
 import           Database.Redis.Command                (ClientReplyModeUnsupported (..),
@@ -167,9 +170,12 @@ import           Database.Redis.Command                (ClientReplyModeUnsupport
                                                         encodeCommand,
                                                         encodeCommandBuilder,
                                                         tryRedisClient)
-import           Database.Redis.Connector              (ConnectionPhase (..),
+import           Database.Redis.Connector              (Authentication (..),
+                                                        AuthenticationFailed (..),
+                                                        ConnectionPhase (..),
                                                         ConnectionSetupException (..),
                                                         Connector,
+                                                        RuntimeAuthenticationUnsupported (..),
                                                         clusterPlaintextConnector,
                                                         clusterTLSConnector,
                                                         connectNode,

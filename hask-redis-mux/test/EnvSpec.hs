@@ -352,11 +352,13 @@ withCluster rules action = do
       , clusterPoolConfig = PoolConfig
           { maxConnectionsPerNode = 1
           , connectionTimeout = 5
+          , poolAuthentication = Nothing
           }
       , clusterMaxRetries = 1
       , clusterRetryDelay = 1
       , clusterTopologyRefreshInterval = 600
       , clusterMultiplexerCount = 1
+      , clusterAuthentication = Nothing
       }
 
 showBytes :: Integer -> ByteString

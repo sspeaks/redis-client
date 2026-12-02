@@ -119,6 +119,7 @@ testPoolConfig :: PoolConfig
 testPoolConfig = PoolConfig
   { maxConnectionsPerNode = 1
   , connectionTimeout = 5
+  , poolAuthentication = Nothing
   }
 
 createCountingConnector

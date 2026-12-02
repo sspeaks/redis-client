@@ -282,7 +282,8 @@ spec = do
     it "creates valid cluster config" $ do
       let poolConfig = PoolConfig
             { maxConnectionsPerNode = 1,
-              connectionTimeout = 5000
+              connectionTimeout = 5000,
+              poolAuthentication = Nothing
             }
           config = ClusterConfig
             { clusterSeedNode = NodeAddress "127.0.0.1" 7000,
@@ -290,7 +291,8 @@ spec = do
               clusterMaxRetries = 3,
               clusterRetryDelay = 100000,
               clusterTopologyRefreshInterval = 600,
-              clusterMultiplexerCount = 1
+              clusterMultiplexerCount = 1,
+              clusterAuthentication = Nothing
             }
       clusterMaxRetries config `shouldBe` 3
       clusterRetryDelay config `shouldBe` 100000
@@ -421,6 +423,7 @@ testPoolConfig :: PoolConfig
 testPoolConfig = PoolConfig
   { maxConnectionsPerNode = 1
   , connectionTimeout     = 5000
+  , poolAuthentication    = Nothing
   }
 
 testClusterConfig :: ClusterConfig
@@ -431,6 +434,7 @@ testClusterConfig = ClusterConfig
   , clusterRetryDelay              = 1000
   , clusterTopologyRefreshInterval = 600
   , clusterMultiplexerCount = 1
+  , clusterAuthentication          = Nothing
   }
 
 -- | Build a ClusterClient backed by a mock connector and a given topology.
@@ -1032,12 +1036,12 @@ commandBytes :: [ByteString] -> ByteString
 commandBytes =
   LBS.toStrict . Builder.toLazyByteString . encodeCommandBuilder
 
-authCommandFor :: ClusterAuthentication -> ByteString
+authCommandFor :: Authentication -> ByteString
 authCommandFor = commandBytes . authCommandArguments
 
 -- | What a successfully authenticated connection sends before its first
 -- command: the authentication command, then the library's name and version.
-authSetupFor :: ClusterAuthentication -> ByteString
+authSetupFor :: Authentication -> ByteString
 authSetupFor credentials =
   authCommandFor credentials
     <> commandBytes ["CLIENT", "SETINFO", "LIB-NAME", "hask-redis-mux"]
@@ -1054,10 +1058,10 @@ authenticatedReplies authReply =
   , replyWith $ RespSimpleString "OK"
   ]
 
-authCommandArguments :: ClusterAuthentication -> [ByteString]
-authCommandArguments (ClusterPassword password) =
+authCommandArguments :: Authentication -> [ByteString]
+authCommandArguments (Password password) =
   ["AUTH", password]
-authCommandArguments (ClusterACL username password) =
+authCommandArguments (ACL username password) =
   ["HELLO", "2", "AUTH", username, password]
 
 recordSentBytes :: AuthConnectionRecord -> IO ByteString
@@ -1133,7 +1137,7 @@ clusterAuthenticationSpec :: Spec
 clusterAuthenticationSpec =
   describe "per-connection cluster authentication" $ do
     it "authenticates the seed with AUTH before topology discovery" $ do
-      let credentials = ClusterPassword "password-secret"
+      let credentials = Password "password-secret"
       (connector, getRecords) <- createAuthMockConnector $ \_ _ ->
         return
           [ replyWith $ RespSimpleString "OK"
@@ -1141,8 +1145,9 @@ clusterAuthenticationSpec =
           , replyWith $ RespSimpleString "OK"
           , replyWith validClusterSlots
           ]
-      client <- createClusterClientWithAuthentication
-        testClusterConfig credentials connector
+      client <- createClusterClient
+        testClusterConfig { clusterAuthentication = Just credentials }
+        connector
       records <- getRecords
       let seedRecord = findAuthRecord records node1 0
       awaitCommandCount seedRecord ["CLUSTER", "SLOTS"] 1
@@ -1152,7 +1157,7 @@ clusterAuthenticationSpec =
       closeClusterClient client
 
     it "authenticates ACL users with HELLO 2 before topology discovery" $ do
-      let credentials = ClusterACL "acl-user" "acl-password-secret"
+      let credentials = ACL "acl-user" "acl-password-secret"
       (connector, getRecords) <- createAuthMockConnector $ \_ _ ->
         return
           [ replyWith $ RespArray
@@ -1161,8 +1166,9 @@ clusterAuthenticationSpec =
           , replyWith $ RespSimpleString "OK"
           , replyWith validClusterSlots
           ]
-      client <- createClusterClientWithAuthentication
-        testClusterConfig credentials connector
+      client <- createClusterClient
+        testClusterConfig { clusterAuthentication = Just credentials }
+        connector
       records <- getRecords
       let seedRecord = findAuthRecord records node1 0
       awaitCommandCount seedRecord ["CLUSTER", "SLOTS"] 1
@@ -1172,7 +1178,7 @@ clusterAuthenticationSpec =
       closeClusterClient client
 
     it "initializes pooled and keyed connections once across two masters" $ do
-      let credentials = ClusterPassword "multi-master-secret"
+      let credentials = Password "multi-master-secret"
           key1 = keyForSlotRange (< 8192)
           key2 = keyForSlotRange (>= 8192)
           script addr index
@@ -1199,8 +1205,9 @@ clusterAuthenticationSpec =
                   , replyWith $ RespBulkString "node-two"
                   ]
       (connector, getRecords) <- createAuthMockConnector script
-      client <- createClusterClientWithAuthentication
-        testClusterConfig credentials connector
+      client <- createClusterClient
+        testClusterConfig { clusterAuthentication = Just credentials }
+        connector
       executeKeyedClusterCommand client key1 ["GET", key1]
         `shouldReturn` Right (RespBulkString "node-one")
       executeKeyedClusterCommand client key2 ["GET", key2]
@@ -1222,7 +1229,7 @@ clusterAuthenticationSpec =
       closeClusterClient client
 
     it "authenticates ASK targets before ASKING and the redirected command" $ do
-      let credentials = ClusterPassword "ask-secret"
+      let credentials = Password "ask-secret"
           key = "ask-key"
           script addr index
             | addr == node1 && index == 0 =
@@ -1248,8 +1255,9 @@ clusterAuthenticationSpec =
                   , replyWith $ RespBulkString "ask-value"
                   ]
       (connector, getRecords) <- createAuthMockConnector script
-      client <- createClusterClientWithAuthentication
-        testClusterConfig credentials connector
+      client <- createClusterClient
+        testClusterConfig { clusterAuthentication = Just credentials }
+        connector
       executeKeyedClusterCommand client key ["GET", key]
         `shouldReturn` Right (RespBulkString "ask-value")
       records <- getRecords
@@ -1263,7 +1271,7 @@ clusterAuthenticationSpec =
       closeClusterClient client
 
     it "authenticates a direct MOVED target and its refresh connection" $ do
-      let credentials = ClusterPassword "moved-secret"
+      let credentials = Password "moved-secret"
           key = "moved-key"
           script addr index
             | addr == node1 && index == 0 =
@@ -1295,8 +1303,9 @@ clusterAuthenticationSpec =
                   , replyWith $ singleMasterClusterSlots node2 "node-2"
                   ]
       (connector, getRecords) <- createAuthMockConnector script
-      client <- createClusterClientWithAuthentication
-        testClusterConfig credentials connector
+      client <- createClusterClient
+        testClusterConfig { clusterAuthentication = Just credentials }
+        connector
       executeKeyedClusterCommand client key ["GET", key]
         `shouldReturn` Right (RespBulkString "moved-value")
       records <- getRecords
@@ -1313,7 +1322,7 @@ clusterAuthenticationSpec =
       closeClusterClient client
 
     it "reapplies authentication after a failed multiplexer is replaced" $ do
-      let credentials = ClusterPassword "replacement-secret"
+      let credentials = Password "replacement-secret"
           key = "replacement-key"
           script _addr index
             | index == 0 =
@@ -1339,8 +1348,9 @@ clusterAuthenticationSpec =
                   , replyWith $ RespBulkString "replacement-value"
                   ]
       (connector, getRecords) <- createAuthMockConnector script
-      client <- createClusterClientWithAuthentication
-        testClusterConfig credentials connector
+      client <- createClusterClient
+        testClusterConfig { clusterAuthentication = Just credentials }
+        connector
       executeKeyedClusterCommand client key ["GET", key]
         `shouldReturn` Right (RespBulkString "replacement-value")
       records <- getRecords
@@ -1353,7 +1363,7 @@ clusterAuthenticationSpec =
       closeClusterClient client
 
     it "reapplies authentication after a pooled connection is discarded" $ do
-      let credentials = ClusterPassword "pool-reconnect-secret"
+      let credentials = Password "pool-reconnect-secret"
           script _ index
             | index == 0 =
                 return
@@ -1370,8 +1380,9 @@ clusterAuthenticationSpec =
                   , replyWith $ RespSimpleString "PONG"
                   ]
       (connector, getRecords) <- createAuthMockConnector script
-      client <- createClusterClientWithAuthentication
-        testClusterConfig credentials connector
+      client <- createClusterClient
+        testClusterConfig { clusterAuthentication = Just credentials }
+        connector
       _ <- executeKeylessClusterCommand client $
         liftIO $ throwIO $ userError "discard pooled connection"
       executeKeylessClusterCommand client rawPing
@@ -1386,7 +1397,7 @@ clusterAuthenticationSpec =
       closeClusterClient client
 
     it "retains the initialized connector for pinned library-owned paths" $ do
-      let credentials = ClusterPassword "pinned-secret"
+      let credentials = Password "pinned-secret"
           script addr _
             | addr == node1 =
                 return
@@ -1398,8 +1409,9 @@ clusterAuthenticationSpec =
             | otherwise =
                 return $ authenticatedReplies $ RespSimpleString "OK"
       (connector, getRecords) <- createAuthMockConnector script
-      client <- createClusterClientWithAuthentication
-        testClusterConfig credentials connector
+      client <- createClusterClient
+        testClusterConfig { clusterAuthentication = Just credentials }
+        connector
       pinned <- clusterConnector client node2
       records <- getRecords
       let pinnedRecord = findAuthRecord records node2 0
@@ -1411,21 +1423,22 @@ clusterAuthenticationSpec =
 
     it "returns a typed redacted failure and aborts rejected AUTH once" $ do
       let secret = "rejected-auth-secret"
-          credentials = ClusterPassword secret
+          credentials = Password secret
       (connector, getRecords) <- createAuthMockConnector $ \_ _ ->
         return [replyWith $ RespError $ "WRONGPASS " <> secret]
-      result <- try $ createClusterClientWithAuthentication
-        testClusterConfig credentials connector
+      result <- try $ createClusterClient
+        testClusterConfig { clusterAuthentication = Just credentials }
+        connector
         :: IO (Either SomeException (ClusterClient AuthMockClient))
       case result of
         Left err ->
           case fromException err of
-            Just (ClusterAuthenticationFailed endpoint) ->
+            Just (AuthenticationFailed endpoint) ->
               do
                 endpoint `shouldBe` node1
                 show err `shouldNotContain` BS8.unpack secret
             Nothing -> expectationFailure $
-              "Expected ClusterAuthenticationFailed, got: " ++ show err
+              "Expected AuthenticationFailed, got: " ++ show err
         Right _ ->
           expectationFailure "Rejected AUTH unexpectedly created a client"
       records <- getRecords
@@ -1435,7 +1448,7 @@ clusterAuthenticationSpec =
 
     it "returns a typed redacted error when a new keyed connection rejects AUTH" $ do
       let secret = "keyed-auth-secret"
-          credentials = ClusterPassword secret
+          credentials = Password secret
           key = "keyed-auth-key"
           script _ index
             | index == 0 =
@@ -1448,16 +1461,17 @@ clusterAuthenticationSpec =
             | otherwise =
                 return [replyWith $ RespError $ "WRONGPASS " <> secret]
       (connector, getRecords) <- createAuthMockConnector script
-      client <- createClusterClientWithAuthentication
-        testClusterConfig credentials connector
+      client <- createClusterClient
+        testClusterConfig { clusterAuthentication = Just credentials }
+        connector
       result <- executeKeyedClusterCommand client key ["GET", key]
       case result of
         Left (RedisTransportError
-              (fromException -> Just (ClusterAuthenticationFailed endpoint))) -> do
+              (fromException -> Just (AuthenticationFailed endpoint))) -> do
           endpoint `shouldBe` node1
           show result `shouldNotContain` BS8.unpack secret
         other -> expectationFailure $
-          "Expected a ClusterAuthenticationFailed transport error, got: " ++ show other
+          "Expected a AuthenticationFailed transport error, got: " ++ show other
       records <- getRecords
       let record = findAuthRecord records node1 1
       readIORef (authRecordCloses record) `shouldReturn` 0
@@ -1469,7 +1483,7 @@ clusterAuthenticationSpec =
       stalled <- newEmptyMVar
       workerFinished <- newEmptyMVar
       let secret = "timeout-auth-secret"
-          credentials = ClusterPassword secret
+          credentials = Password secret
           timeoutConfig = testClusterConfig
             { clusterPoolConfig = testPoolConfig
                 { connectionTimeout = 1 }
@@ -1479,8 +1493,9 @@ clusterAuthenticationSpec =
               `finally` putMVar workerFinished ()
       (connector, getRecords) <- createAuthMockConnector $ \_ _ ->
         return [stalledReply]
-      result <- try $ createClusterClientWithAuthentication
-        timeoutConfig credentials connector
+      result <- try $ createClusterClient
+        timeoutConfig { clusterAuthentication = Just credentials }
+        connector
         :: IO (Either SomeException (ClusterClient AuthMockClient))
       case result of
         Left err ->
@@ -1504,7 +1519,7 @@ clusterAuthenticationSpec =
       readIORef (authRecordAborts record) `shouldReturn` 1
 
     it "rejects runtime cluster auth without touching a connection" $ do
-      let credentials = ClusterPassword "construction-secret"
+      let credentials = Password "construction-secret"
       (connector, getRecords) <- createAuthMockConnector $ \_ _ ->
         return
           [ replyWith $ RespSimpleString "OK"
@@ -1512,8 +1527,9 @@ clusterAuthenticationSpec =
           , replyWith $ RespSimpleString "OK"
           , replyWith validClusterSlots
           ]
-      client <- createClusterClientWithAuthentication
-        testClusterConfig credentials connector
+      client <- createClusterClient
+        testClusterConfig { clusterAuthentication = Just credentials }
+        connector
       recordsBefore <- getRecords
       sentBefore <- recordSentBytes $ findAuthRecord recordsBefore node1 0
       result <- runClusterCommandClient client
@@ -1521,7 +1537,7 @@ clusterAuthenticationSpec =
       case result of
         Left (RedisLifecycleError (RedisUnsupportedOperation cause)) ->
           fromException cause
-            `shouldBe` Just ClusterRuntimeAuthenticationUnsupported
+            `shouldBe` Just RuntimeAuthenticationUnsupported
         _ -> expectationFailure "runtime AUTH was not a typed lifecycle error"
       recordsAfter <- getRecords
       sentAfter <- recordSentBytes $ findAuthRecord recordsAfter node1 0
@@ -2682,7 +2698,7 @@ rawDispatchReliabilitySpec =
       closeClusterClient client
 
     it "rejects an authenticated transport before dispatching or retrying a raw frame" $ do
-      let credentials = ClusterPassword "test-only-password"
+      let credentials = Password "test-only-password"
           key = "authenticated-raw-key"
           expectedSlot = 5865
           frame = rawFrame
@@ -2706,14 +2722,13 @@ rawDispatchReliabilitySpec =
                 _ -> []
       calculateSlot key `shouldBe` expectedSlot
       (connector, getRecords) <- createAuthMockConnectorWithSendCount script
-      client <- createClusterClientWithAuthentication
-        (retryTestConfig 3 1)
-        credentials
+      client <- createClusterClient
+        (retryTestConfig 3 1) { clusterAuthentication = Just credentials }
         connector
       executeRawClusterCommand client (RawRouteByKey key) frame
         `shouldReturn`
           Left
-            (RedisTransportError $ toException $ ClusterAuthenticationFailed node1)
+            (RedisTransportError $ toException $ AuthenticationFailed node1)
       records <- getRecords
       map (\record -> (authRecordAddress record, authRecordIndex record)) records
         `shouldBe` [(node1, 0), (node1, 1)]

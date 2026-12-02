@@ -21,7 +21,7 @@ import           Database.Redis.Client           (Client (..),
                                                   ConnectionStatus (..),
                                                   PlainTextClient, TLSClient)
 import           Database.Redis.Cluster          (NodeAddress (..))
-import           Database.Redis.Cluster.Client   (ClusterAuthentication (..))
+import           Database.Redis.Cluster.Client   (Authentication (..))
 import           Database.Redis.Command          (RedisClientError (..),
                                                   RedisCommandClient,
                                                   runRedisCommandClient)
@@ -116,13 +116,13 @@ warnIfInsecurePlaintextAuthentication state =
 -- | The library authentication for the configured credentials: none without
 -- a password, @AUTH password@ for the @default@ user, and
 -- @HELLO 2 AUTH user password@ for a named ACL user.
-runStateAuthentication :: RunState -> Maybe ClusterAuthentication
+runStateAuthentication :: RunState -> Maybe Authentication
 runStateAuthentication state
   | null (password state) = Nothing
   | username state == "default" =
-      Just $ ClusterPassword $ BS8.pack (password state)
+      Just $ Password $ BS8.pack (password state)
   | otherwise =
-      Just $ ClusterACL
+      Just $ ACL
         (BS8.pack $ username state)
         (BS8.pack $ password state)
 
