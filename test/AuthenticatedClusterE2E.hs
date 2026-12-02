@@ -107,11 +107,22 @@ main = hspec $ describe "authenticated Redis Cluster interoperability" $ do
         killed `shouldSatisfy` (> 0)
         threadDelay 250000
 
-        runCluster client (get replacementKey)
-          `shouldReturn`
-            if replacementKey == firstKey
-              then Just "password-first"
-              else Just "password-second"
+        let expected =
+              if replacementKey == firstKey
+                then Just "password-first"
+                else Just "password-second"
+        -- The command that meets the killed connection may already have
+        -- been written, so its failure is returned rather than resubmitted
+        -- (ADR-0012). The command after it must run on a replacement that
+        -- authenticates again.
+        firstAttempt <- runClusterCommandClient client (get replacementKey)
+        case firstAttempt of
+          Right value -> value `shouldBe` expected
+          Left (RedisProtocolError RedisConnectionClosed) -> return ()
+          Left (RedisTransportError _) -> return ()
+          Left other -> expectationFailure $
+            "unexpected failure on the killed connection: " ++ show other
+        runCluster client (get replacementKey) `shouldReturn` expected
         connectionsAfter <- connectionCount counts replacementAddress
         connectionsAfter `shouldSatisfy` (> connectionsBefore)
 
