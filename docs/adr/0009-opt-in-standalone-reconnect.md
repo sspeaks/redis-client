@@ -7,3 +7,5 @@ The opt-in client reconnects only between commands. The command that saw the fai
 The first attempt is immediate. Later attempts back off exponentially from `reconnectBaseDelay`, doubling up to `reconnectMaxDelay`, for at most `reconnectMaxAttempts` attempts per outage. `defaultStandaloneReconnect` uses a 100 ms base delay, a 5 s maximum delay and 10 attempts, about 21 seconds of retrying: enough to ride out a Redis restart or failover without retrying forever. Once the attempts run out, the reconnecting command returns the last connection failure and the client stays dead, as a non-reconnecting client does, until it is closed.
 
 We chose a config option over a separate client type so the opt-in client keeps the standalone API, and reconnecting lazily on the next command over a background reconnect thread so the client owns no extra thread and an idle client makes no connection attempts.
+
+Amended by ADR-0011: a reconnect authenticates the new connection with the configured credentials.
