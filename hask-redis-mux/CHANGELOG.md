@@ -2,6 +2,30 @@
 
 ## 0.3.0.0 -- Unreleased
 
+*   **Commands in an application's own monad stack**
+    *   New module `Database.Redis.Env`: every Redis command as a plain
+        function constrained by `(MonadReader env m, HasRedis env, MonadIO m)`,
+        so commands run directly in `ReaderT`/`StateT` application stacks.
+        Import it qualified. There is no `auth`; clients authenticate when they
+        are created.
+    *   New `HasRedis` class says where an environment holds its client;
+        switching between standalone and cluster changes only its
+        `RedisClientOf` instance. New `RedisBackend` class, with instances for
+        `StandaloneClient` and `ClusterClient`, is the single way commands
+        reach a client, including the `RedisCommands` instances of
+        `StandaloneCommandClient` and `ClusterCommandClient`.
+    *   Environment commands throw `RedisClientError`. New `tryRedis` (over
+        `MonadCatch`) returns it as `Left` and never catches asynchronous
+        exceptions. The runners still return `Either RedisClientError a`
+        (ADR-0008).
+    *   `StandaloneClient` and `ClusterClient` are their own `HasRedis`
+        environments, and `StandaloneCommandClient` and `ClusterCommandClient`
+        gain `MonadReader` and `MonadCatch` instances, so the new commands and
+        `tryRedis` also work inside `runStandaloneClient` and
+        `runClusterCommandClient`. The existing API is unchanged; no migration
+        is needed.
+    *   `Database.Redis` re-exports `HasRedis`, `RedisBackend` and `tryRedis`.
+    *   New dependency: `exceptions`.
 *   **Breaking: clients own their connection deadline and authentication**
     *   Each client applies its setup deadline exactly once, with
         authentication inside it. Pass cluster and standalone constructors an

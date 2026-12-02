@@ -364,6 +364,14 @@ replaces the previous throwing/`MonadFail` runner behavior and the separate
 `Either ClusterError` contract; `ClusterError` remains only as a deprecated
 migration alias.
 
+### Using it in an application
+
+To call commands directly inside an application stack such as
+`ReaderT Env (StateT AppState IO)`, against a standalone or a cluster client,
+use `Database.Redis.Env` with a `HasRedis` instance for your environment and
+`tryRedis` for typed errors. See
+[Using it in an application](hask-redis-mux/README.md#using-it-in-an-application).
+
 ## Using as a Nix Overlay
 
 You can add `redis-client` to your local nixpkgs Haskell package set via the exported overlay. This lets you use it as a library dependency in other Haskell packages built with nixpkgs.

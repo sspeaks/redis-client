@@ -118,8 +118,12 @@ Add to your `.cabal` file:
 ```cabal
 build-depends:
   hask-redis-mux >= 0.3 && < 0.4,
+  mtl >= 2.3 && < 2.4,
   text >= 2.1 && < 2.2
 ```
+
+`text` and `mtl` are needed only by the examples below that use `Text` and
+the `ReaderT`/`StateT` application stack.
 
 ## Versioning and releases
 
@@ -283,6 +287,74 @@ the library permanently closes every plaintext or TLS transport acquired by
 that client. Teardown is idempotent and each transport finalizer runs exactly
 once. A client or pool must not be reused after bracket exit or explicit close:
 later submissions return a typed closed-client/pool failure and never reconnect.
+
+## Using it in an application
+
+Inside an application stack, such as `ReaderT Env (StateT AppState IO)`, use
+the commands from `Database.Redis.Env`. They run in any monad that can read
+an environment holding a client, so a Redis call sits next to reads and
+updates of the application's own state. Give the environment a `HasRedis`
+instance that says where the client lives:
+
+```haskell
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE TypeFamilies #-}
+
+import Control.Monad.Reader (ReaderT, asks, runReaderT)
+import Control.Monad.State (StateT, evalStateT, modify)
+import Database.Redis ( ByteString
+                      , HasRedis (..)
+                      , RedisClientError
+                      , StandaloneClient
+                      , defaultStandaloneConfig
+                      , tryRedis
+                      , withStandaloneClient )
+import qualified Database.Redis.Env as Redis
+
+data Env = Env
+  { envPrefix :: ByteString
+  , envRedis  :: StandaloneClient
+  }
+
+instance HasRedis Env where
+  type RedisClientOf Env = StandaloneClient
+  redisClient = envRedis
+
+newtype AppState = AppState { lastVisits :: Integer }
+
+type App = ReaderT Env (StateT AppState IO)
+
+recordVisit :: ByteString -> App (Either RedisClientError Integer)
+recordVisit page = do
+  prefix <- asks envPrefix
+  result <- tryRedis (Redis.incr (prefix <> page))
+  case result of
+    Right visits -> modify (\state -> state { lastVisits = visits })
+    Left _       -> pure ()
+  pure result
+
+main :: IO ()
+main =
+  withStandaloneClient defaultStandaloneConfig $ \client -> do
+    result <- evalStateT
+      (runReaderT (recordVisit "home") (Env "visits:" client))
+      (AppState 0)
+    print result
+```
+
+- **Standalone or cluster.** To use a cluster, hold a `ClusterClient` in the
+  environment and change only the instance:
+  `type RedisClientOf Env = ClusterClient PlainTextClient`. Code written
+  against `(MonadReader env m, HasRedis env, MonadIO m)` runs on either.
+- **Errors.** A failed command throws `RedisClientError` in your monad.
+  `tryRedis` returns it as `Left` and catches nothing else; asynchronous
+  exceptions such as cancellation are always rethrown. In a `StateT` stack,
+  state changes made inside the failed `tryRedis` block are discarded. See
+  [ADR-0008](../docs/adr/0008-throw-from-environment-commands.md).
+- **Existing runners.** Each client is its own environment, so these commands
+  also work inside `runStandaloneClient` and `runClusterCommandClient`, which
+  still return `Either RedisClientError a`.
+- There is no `auth` here: clients authenticate when they are created.
 
 ## Unified Error Contract
 

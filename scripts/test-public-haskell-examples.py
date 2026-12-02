@@ -23,12 +23,13 @@ COMPONENTS = {
     "library-docs": {
         "dependency_document": Path("hask-redis-mux/README.md"),
         "markdown": {
-            Path("hask-redis-mux/README.md"): 8,
+            Path("hask-redis-mux/README.md"): 9,
         },
         "haddock": {
             Path("hask-redis-mux/lib/redis/Database/Redis.hs"): 3,
             Path("hask-redis-mux/lib/cluster/Database/Redis/Standalone.hs"): 4,
             Path("hask-redis-mux/lib/cluster/Database/Redis/Connector.hs"): 5,
+            Path("hask-redis-mux/lib/cluster/Database/Redis/Env.hs"): 1,
         },
     },
 }
