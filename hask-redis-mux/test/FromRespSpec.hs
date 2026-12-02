@@ -155,3 +155,73 @@ main = hspec $ do
     it "returns Left UnexpectedResp for wrong constructor" $ do
       let result = fromResp (RespInteger 1) :: Either RedisClientError (Maybe Text)
       result `shouldSatisfy` isLeft
+
+  describe "FromResp (Maybe Integer)" $ do
+    it "returns Nothing for RespNullBulkString" $
+      fromResp RespNullBulkString `shouldBe` (Right Nothing :: Either RedisClientError (Maybe Integer))
+
+    it "returns Just the integer for RespInteger" $
+      fromResp (RespInteger 3) `shouldBe` (Right (Just 3) :: Either RedisClientError (Maybe Integer))
+
+    it "rejects a bulk string" $
+      (fromResp (RespBulkString "3") :: Either RedisClientError (Maybe Integer))
+        `shouldBe` Left (RedisConversionError (RespBulkString "3"))
+
+  describe "FromResp Double" $ do
+    it "parses the decimal forms Redis replies with" $ do
+      fromResp (RespBulkString "10.5") `shouldBe` (Right 10.5 :: Either RedisClientError Double)
+      fromResp (RespBulkString "3") `shouldBe` (Right 3 :: Either RedisClientError Double)
+      fromResp (RespBulkString "-0.25") `shouldBe` (Right (-0.25) :: Either RedisClientError Double)
+      fromResp (RespBulkString "1.5e+20") `shouldBe` (Right 1.5e20 :: Either RedisClientError Double)
+
+    it "parses infinite scores" $ do
+      fromResp (RespBulkString "inf") `shouldBe` (Right (1 / 0) :: Either RedisClientError Double)
+      fromResp (RespBulkString "-inf") `shouldBe` (Right (-1 / 0) :: Either RedisClientError Double)
+
+    it "rejects a bulk string that is not a number" $
+      (fromResp (RespBulkString "abc") :: Either RedisClientError Double)
+        `shouldBe` Left (RedisConversionError (RespBulkString "abc"))
+
+    it "rejects trailing garbage" $
+      (fromResp (RespBulkString "1.5x") :: Either RedisClientError Double)
+        `shouldBe` Left (RedisConversionError (RespBulkString "1.5x"))
+
+    it "keeps server errors" $
+      (fromResp (RespError "ERR not a float") :: Either RedisClientError Double)
+        `shouldBe` Left (RedisServerError "ERR not a float")
+
+  describe "FromResp (Maybe Double)" $ do
+    it "returns Nothing for RespNullBulkString" $
+      fromResp RespNullBulkString `shouldBe` (Right Nothing :: Either RedisClientError (Maybe Double))
+
+    it "returns Just the parsed number" $
+      fromResp (RespBulkString "2.5") `shouldBe` (Right (Just 2.5) :: Either RedisClientError (Maybe Double))
+
+  describe "FromResp [Maybe ByteString]" $ do
+    it "keeps missing values as Nothing" $
+      fromResp (RespArray [RespBulkString "a", RespNullBulkString])
+        `shouldBe` (Right [Just "a", Nothing] :: Either RedisClientError [Maybe ByteString])
+
+    it "rejects a non-array reply" $
+      (fromResp (RespInteger 1) :: Either RedisClientError [Maybe ByteString])
+        `shouldBe` Left (RedisConversionError (RespInteger 1))
+
+  describe "FromResp [(ByteString, ByteString)]" $ do
+    it "pairs a flat field-value array" $
+      fromResp (RespArray (RespBulkString <$> ["f1", "v1", "f2", "v2"]))
+        `shouldBe` (Right [("f1", "v1"), ("f2", "v2")] :: Either RedisClientError [(ByteString, ByteString)])
+
+    it "rejects an array with an odd number of elements" $ do
+      let reply = RespArray (RespBulkString <$> ["f1", "v1", "f2"])
+      (fromResp reply :: Either RedisClientError [(ByteString, ByteString)])
+        `shouldBe` Left (RedisConversionError reply)
+
+  describe "FromResp [Maybe (Double, Double)]" $ do
+    it "decodes positions and keeps missing members as Nothing" $
+      fromResp (RespArray [RespArray [RespBulkString "13.5", RespBulkString "38.1"], RespNullBulkString])
+        `shouldBe` (Right [Just (13.5, 38.1), Nothing] :: Either RedisClientError [Maybe (Double, Double)])
+
+    it "rejects a position that is not a pair" $ do
+      let reply = RespArray [RespArray [RespBulkString "13.5"]]
+      (fromResp reply :: Either RedisClientError [Maybe (Double, Double)])
+        `shouldBe` Left (RedisConversionError reply)

@@ -81,7 +81,7 @@ fillCacheWithDataMB baseSeed threadIdx mb pipelineBatchSize keySize valueSize = 
   val <- clientReply ON
   case val of
     Just _ -> do
-      (_ :: RespData) <- dbsize -- Consume the response
+      _ <- dbsize -- Consume the response
       return ()
     Nothing -> error "clientReply returned an unexpected value"
 

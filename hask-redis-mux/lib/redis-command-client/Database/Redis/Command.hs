@@ -142,7 +142,14 @@ instance (Client client) => MonadFail (RedisCommandClient client) where
 -- | The standard set of Redis commands. Implemented for both single-node
 -- ('RedisCommandClient') and cluster ('ClusterCommandClient') monads.
 -- Keys and values use strict 'ByteString' to avoid O(n) String conversions.
--- Command return types are polymorphic via 'FromResp', allowing typed results.
+--
+-- Each command returns the type its reply naturally has: @set@ returns @()@,
+-- @get@ returns @Maybe ByteString@, @incr@ returns 'Integer', and so on, so a
+-- result can be discarded or passed on without a type annotation. Commands
+-- whose reply is a stored value also have an @…As@ variant, such as 'getAs'
+-- or 'hgetallAs', that decodes the reply to any 'FromResp' type instead. A
+-- reply that does not match the requested type fails with
+-- 'RedisConversionError'.
 class (MonadIO m) => RedisCommands m where
   {-# MINIMAL interpretCommandDescriptor #-}
   -- | Send one shared 'CommandDescriptor' and return its raw reply. This is
@@ -152,207 +159,261 @@ class (MonadIO m) => RedisCommands m where
 
   -- | Authenticate the current standalone physical connection. Cluster
   -- clients reject this operation; use construction-time cluster credentials.
-  auth :: (FromResp a) => ByteString -> ByteString -> m a
+  auth :: ByteString -> ByteString -> m ()
   auth username password =
     interpretCommandDescriptorAs $
       if BS8.null username || username == "default"
         then keylessCommand ["AUTH", password]
         else keylessCommand ["HELLO", "2", "AUTH", username, password]
-  ping :: (FromResp a) => m a
+  ping :: m ByteString
   ping =
     interpretCommandDescriptorAs (keylessCommand ["PING"])
-  set :: (FromResp a) => ByteString -> ByteString -> m a
+  set :: ByteString -> ByteString -> m ()
   set key value =
     interpretCommandDescriptorAs (keyedCommand key ["SET", key, value])
-  get :: (FromResp a) => ByteString -> m a
-  get key =
+  get :: ByteString -> m (Maybe ByteString)
+  get = getAs
+  -- | 'get' with its reply decoded to a 'FromResp' type of the caller's choice.
+  getAs :: (FromResp a) => ByteString -> m a
+  getAs key =
     interpretCommandDescriptorAs (keyedCommand key ["GET", key])
-  mget :: (FromResp a) => [ByteString] -> m a
-  mget keys =
+  mget :: [ByteString] -> m [Maybe ByteString]
+  mget = mgetAs
+  -- | 'mget' with its reply decoded to a 'FromResp' type of the caller's choice.
+  mgetAs :: (FromResp a) => [ByteString] -> m a
+  mgetAs keys =
     interpretCommandDescriptorAs (keysCommand keys ("MGET" : keys))
-  setnx :: (FromResp a) => ByteString -> ByteString -> m a
+  setnx :: ByteString -> ByteString -> m Bool
   setnx key value =
     interpretCommandDescriptorAs (keyedCommand key ["SETNX", key, value])
-  decr :: (FromResp a) => ByteString -> m a
+  decr :: ByteString -> m Integer
   decr key =
     interpretCommandDescriptorAs (keyedCommand key ["DECR", key])
-  psetex :: (FromResp a) => ByteString -> Int -> ByteString -> m a
+  psetex :: ByteString -> Int -> ByteString -> m ()
   psetex key milliseconds value =
     interpretCommandDescriptorAs (keyedCommand key ["PSETEX", key, showBS milliseconds, value])
-  bulkSet :: (FromResp a) => [(ByteString, ByteString)] -> m a
+  bulkSet :: [(ByteString, ByteString)] -> m ()
   bulkSet pairs =
     interpretCommandDescriptorAs $
       let frame = ["MSET"] <> concatMap (\(key, value) -> [key, value]) pairs
       in keysCommand (fst <$> pairs) frame
-  flushAll :: (FromResp a) => m a
+  flushAll :: m ()
   flushAll =
     interpretCommandDescriptorAs (keylessCommand ["FLUSHALL"])
-  dbsize :: (FromResp a) => m a
+  dbsize :: m Integer
   dbsize =
     interpretCommandDescriptorAs (keylessCommand ["DBSIZE"])
-  del :: (FromResp a) => [ByteString] -> m a
+  del :: [ByteString] -> m Integer
   del keys =
     interpretCommandDescriptorAs (keysCommand keys ("DEL" : keys))
-  exists :: (FromResp a) => [ByteString] -> m a
+  exists :: [ByteString] -> m Integer
   exists keys =
     interpretCommandDescriptorAs (keysCommand keys ("EXISTS" : keys))
-  incr :: (FromResp a) => ByteString -> m a
+  incr :: ByteString -> m Integer
   incr key =
     interpretCommandDescriptorAs (keyedCommand key ["INCR", key])
-  append :: (FromResp a) => ByteString -> ByteString -> m a
+  append :: ByteString -> ByteString -> m Integer
   append key value =
     interpretCommandDescriptorAs (metadataCommand ["APPEND", key, value])
-  strlen :: (FromResp a) => ByteString -> m a
+  strlen :: ByteString -> m Integer
   strlen key =
     interpretCommandDescriptorAs (metadataCommand ["STRLEN", key])
-  setex :: (FromResp a) => ByteString -> Int -> ByteString -> m a
+  setex :: ByteString -> Int -> ByteString -> m ()
   setex key seconds value =
     interpretCommandDescriptorAs (metadataCommand ["SETEX", key, showBS seconds, value])
-  incrby :: (FromResp a) => ByteString -> Int -> m a
+  incrby :: ByteString -> Int -> m Integer
   incrby key amount =
     interpretCommandDescriptorAs (metadataCommand ["INCRBY", key, showBS amount])
-  decrby :: (FromResp a) => ByteString -> Int -> m a
+  decrby :: ByteString -> Int -> m Integer
   decrby key amount =
     interpretCommandDescriptorAs (metadataCommand ["DECRBY", key, showBS amount])
-  incrbyfloat :: (FromResp a) => ByteString -> Double -> m a
+  incrbyfloat :: ByteString -> Double -> m Double
   incrbyfloat key amount =
     interpretCommandDescriptorAs (metadataCommand ["INCRBYFLOAT", key, showBS amount])
-  getdel :: (FromResp a) => ByteString -> m a
-  getdel key =
+  getdel :: ByteString -> m (Maybe ByteString)
+  getdel = getdelAs
+  -- | 'getdel' with its reply decoded to a 'FromResp' type of the caller's choice.
+  getdelAs :: (FromResp a) => ByteString -> m a
+  getdelAs key =
     interpretCommandDescriptorAs (metadataCommand ["GETDEL", key])
-  getex :: (FromResp a) => ByteString -> [ByteString] -> m a
-  getex key opts =
+  getex :: ByteString -> [ByteString] -> m (Maybe ByteString)
+  getex = getexAs
+  -- | 'getex' with its reply decoded to a 'FromResp' type of the caller's choice.
+  getexAs :: (FromResp a) => ByteString -> [ByteString] -> m a
+  getexAs key opts =
     interpretCommandDescriptorAs (metadataCommand (["GETEX", key] ++ opts))
-  hset :: (FromResp a) => ByteString -> ByteString -> ByteString -> m a
+  hset :: ByteString -> ByteString -> ByteString -> m Integer
   hset key field value =
     interpretCommandDescriptorAs (keyedCommand key ["HSET", key, field, value])
-  hget :: (FromResp a) => ByteString -> ByteString -> m a
-  hget key field =
+  hget :: ByteString -> ByteString -> m (Maybe ByteString)
+  hget = hgetAs
+  -- | 'hget' with its reply decoded to a 'FromResp' type of the caller's choice.
+  hgetAs :: (FromResp a) => ByteString -> ByteString -> m a
+  hgetAs key field =
     interpretCommandDescriptorAs (keyedCommand key ["HGET", key, field])
-  hmget :: (FromResp a) => ByteString -> [ByteString] -> m a
-  hmget key fields =
+  hmget :: ByteString -> [ByteString] -> m [Maybe ByteString]
+  hmget = hmgetAs
+  -- | 'hmget' with its reply decoded to a 'FromResp' type of the caller's choice.
+  hmgetAs :: (FromResp a) => ByteString -> [ByteString] -> m a
+  hmgetAs key fields =
     interpretCommandDescriptorAs (keyedCommand key ("HMGET" : key : fields))
-  hexists :: (FromResp a) => ByteString -> ByteString -> m a
+  hexists :: ByteString -> ByteString -> m Bool
   hexists key field =
     interpretCommandDescriptorAs (keyedCommand key ["HEXISTS", key, field])
-  lpush :: (FromResp a) => ByteString -> [ByteString] -> m a
+  lpush :: ByteString -> [ByteString] -> m Integer
   lpush key values =
     interpretCommandDescriptorAs (keyedCommand key ("LPUSH" : key : values))
-  lrange :: (FromResp a) => ByteString -> Int -> Int -> m a
-  lrange key start stop =
+  lrange :: ByteString -> Int -> Int -> m [ByteString]
+  lrange = lrangeAs
+  -- | 'lrange' with its reply decoded to a 'FromResp' type of the caller's choice.
+  lrangeAs :: (FromResp a) => ByteString -> Int -> Int -> m a
+  lrangeAs key start stop =
     interpretCommandDescriptorAs (keyedCommand key ["LRANGE", key, showBS start, showBS stop])
-  expire :: (FromResp a) => ByteString -> Int -> m a
+  expire :: ByteString -> Int -> m Bool
   expire key seconds =
     interpretCommandDescriptorAs (keyedCommand key ["EXPIRE", key, showBS seconds])
-  ttl :: (FromResp a) => ByteString -> m a
+  ttl :: ByteString -> m Integer
   ttl key =
     interpretCommandDescriptorAs (keyedCommand key ["TTL", key])
-  persist :: (FromResp a) => ByteString -> m a
+  persist :: ByteString -> m Bool
   persist key =
     interpretCommandDescriptorAs (metadataCommand ["PERSIST", key])
-  keyType :: (FromResp a) => ByteString -> m a
+  keyType :: ByteString -> m ByteString
   keyType key =
     interpretCommandDescriptorAs (metadataCommand ["TYPE", key])
-  rename :: (FromResp a) => ByteString -> ByteString -> m a
+  rename :: ByteString -> ByteString -> m ()
   rename key newkey =
     interpretCommandDescriptorAs (keysCommand [key, newkey] ["RENAME", key, newkey])
-  renamenx :: (FromResp a) => ByteString -> ByteString -> m a
+  renamenx :: ByteString -> ByteString -> m Bool
   renamenx key newkey =
     interpretCommandDescriptorAs (keysCommand [key, newkey] ["RENAMENX", key, newkey])
-  unlink :: (FromResp a) => [ByteString] -> m a
+  unlink :: [ByteString] -> m Integer
   unlink keys =
     interpretCommandDescriptorAs (requiredKeysCommand keys ("UNLINK" : keys))
-  pfadd :: (FromResp a) => ByteString -> [ByteString] -> m a
+  pfadd :: ByteString -> [ByteString] -> m Bool
   pfadd key elements =
     interpretCommandDescriptorAs (metadataCommand ("PFADD" : key : elements))
-  pfcount :: (FromResp a) => [ByteString] -> m a
+  pfcount :: [ByteString] -> m Integer
   pfcount keys =
     interpretCommandDescriptorAs (requiredKeysCommand keys ("PFCOUNT" : keys))
-  pfmerge :: (FromResp a) => ByteString -> [ByteString] -> m a
+  pfmerge :: ByteString -> [ByteString] -> m ()
   pfmerge destkey sourcekeys =
     interpretCommandDescriptorAs (keysCommand (destkey : sourcekeys) ("PFMERGE" : destkey : sourcekeys))
-  rpush :: (FromResp a) => ByteString -> [ByteString] -> m a
+  rpush :: ByteString -> [ByteString] -> m Integer
   rpush key values =
     interpretCommandDescriptorAs (keyedCommand key ("RPUSH" : key : values))
-  lpop :: (FromResp a) => ByteString -> m a
-  lpop key =
+  lpop :: ByteString -> m (Maybe ByteString)
+  lpop = lpopAs
+  -- | 'lpop' with its reply decoded to a 'FromResp' type of the caller's choice.
+  lpopAs :: (FromResp a) => ByteString -> m a
+  lpopAs key =
     interpretCommandDescriptorAs (keyedCommand key ["LPOP", key])
-  rpop :: (FromResp a) => ByteString -> m a
-  rpop key =
+  rpop :: ByteString -> m (Maybe ByteString)
+  rpop = rpopAs
+  -- | 'rpop' with its reply decoded to a 'FromResp' type of the caller's choice.
+  rpopAs :: (FromResp a) => ByteString -> m a
+  rpopAs key =
     interpretCommandDescriptorAs (keyedCommand key ["RPOP", key])
-  sadd :: (FromResp a) => ByteString -> [ByteString] -> m a
+  sadd :: ByteString -> [ByteString] -> m Integer
   sadd key members =
     interpretCommandDescriptorAs (keyedCommand key ("SADD" : key : members))
-  smembers :: (FromResp a) => ByteString -> m a
-  smembers key =
+  smembers :: ByteString -> m [ByteString]
+  smembers = smembersAs
+  -- | 'smembers' with its reply decoded to a 'FromResp' type of the caller's choice.
+  smembersAs :: (FromResp a) => ByteString -> m a
+  smembersAs key =
     interpretCommandDescriptorAs (keyedCommand key ["SMEMBERS", key])
-  scard :: (FromResp a) => ByteString -> m a
+  scard :: ByteString -> m Integer
   scard key =
     interpretCommandDescriptorAs (keyedCommand key ["SCARD", key])
-  sismember :: (FromResp a) => ByteString -> ByteString -> m a
+  sismember :: ByteString -> ByteString -> m Bool
   sismember key member =
     interpretCommandDescriptorAs (keyedCommand key ["SISMEMBER", key, member])
-  srem :: (FromResp a) => ByteString -> [ByteString] -> m a
+  srem :: ByteString -> [ByteString] -> m Integer
   srem key members =
     interpretCommandDescriptorAs (metadataCommand ("SREM" : key : members))
-  sdiff :: (FromResp a) => [ByteString] -> m a
-  sdiff keys =
+  sdiff :: [ByteString] -> m [ByteString]
+  sdiff = sdiffAs
+  -- | 'sdiff' with its reply decoded to a 'FromResp' type of the caller's choice.
+  sdiffAs :: (FromResp a) => [ByteString] -> m a
+  sdiffAs keys =
     interpretCommandDescriptorAs (requiredKeysCommand keys ("SDIFF" : keys))
-  sinter :: (FromResp a) => [ByteString] -> m a
-  sinter keys =
+  sinter :: [ByteString] -> m [ByteString]
+  sinter = sinterAs
+  -- | 'sinter' with its reply decoded to a 'FromResp' type of the caller's choice.
+  sinterAs :: (FromResp a) => [ByteString] -> m a
+  sinterAs keys =
     interpretCommandDescriptorAs (requiredKeysCommand keys ("SINTER" : keys))
-  sunion :: (FromResp a) => [ByteString] -> m a
-  sunion keys =
+  sunion :: [ByteString] -> m [ByteString]
+  sunion = sunionAs
+  -- | 'sunion' with its reply decoded to a 'FromResp' type of the caller's choice.
+  sunionAs :: (FromResp a) => [ByteString] -> m a
+  sunionAs keys =
     interpretCommandDescriptorAs (requiredKeysCommand keys ("SUNION" : keys))
-  spop :: (FromResp a) => ByteString -> m a
-  spop key =
+  spop :: ByteString -> m (Maybe ByteString)
+  spop = spopAs
+  -- | 'spop' with its reply decoded to a 'FromResp' type of the caller's choice.
+  spopAs :: (FromResp a) => ByteString -> m a
+  spopAs key =
     interpretCommandDescriptorAs (metadataCommand ["SPOP", key])
-  srandmember :: (FromResp a) => ByteString -> m a
-  srandmember key =
+  srandmember :: ByteString -> m (Maybe ByteString)
+  srandmember = srandmemberAs
+  -- | 'srandmember' with its reply decoded to a 'FromResp' type of the caller's choice.
+  srandmemberAs :: (FromResp a) => ByteString -> m a
+  srandmemberAs key =
     interpretCommandDescriptorAs (metadataCommand ["SRANDMEMBER", key])
-  hdel :: (FromResp a) => ByteString -> [ByteString] -> m a
+  hdel :: ByteString -> [ByteString] -> m Integer
   hdel key fields =
     interpretCommandDescriptorAs (keyedCommand key ("HDEL" : key : fields))
-  hkeys :: (FromResp a) => ByteString -> m a
+  hkeys :: ByteString -> m [ByteString]
   hkeys key =
     interpretCommandDescriptorAs (keyedCommand key ["HKEYS", key])
-  hvals :: (FromResp a) => ByteString -> m a
-  hvals key =
+  hvals :: ByteString -> m [ByteString]
+  hvals = hvalsAs
+  -- | 'hvals' with its reply decoded to a 'FromResp' type of the caller's choice.
+  hvalsAs :: (FromResp a) => ByteString -> m a
+  hvalsAs key =
     interpretCommandDescriptorAs (keyedCommand key ["HVALS", key])
-  hgetall :: (FromResp a) => ByteString -> m a
-  hgetall key =
+  hgetall :: ByteString -> m [(ByteString, ByteString)]
+  hgetall = hgetallAs
+  -- | 'hgetall' with its reply decoded to a 'FromResp' type of the caller's choice.
+  hgetallAs :: (FromResp a) => ByteString -> m a
+  hgetallAs key =
     interpretCommandDescriptorAs (metadataCommand ["HGETALL", key])
-  hlen :: (FromResp a) => ByteString -> m a
+  hlen :: ByteString -> m Integer
   hlen key =
     interpretCommandDescriptorAs (metadataCommand ["HLEN", key])
-  hsetnx :: (FromResp a) => ByteString -> ByteString -> ByteString -> m a
+  hsetnx :: ByteString -> ByteString -> ByteString -> m Bool
   hsetnx key field value =
     interpretCommandDescriptorAs (metadataCommand ["HSETNX", key, field, value])
-  hincrby :: (FromResp a) => ByteString -> ByteString -> Int -> m a
+  hincrby :: ByteString -> ByteString -> Int -> m Integer
   hincrby key field amount =
     interpretCommandDescriptorAs (metadataCommand ["HINCRBY", key, field, showBS amount])
-  hincrbyfloat :: (FromResp a) => ByteString -> ByteString -> Double -> m a
+  hincrbyfloat :: ByteString -> ByteString -> Double -> m Double
   hincrbyfloat key field amount =
     interpretCommandDescriptorAs (metadataCommand ["HINCRBYFLOAT", key, field, showBS amount])
-  llen :: (FromResp a) => ByteString -> m a
+  llen :: ByteString -> m Integer
   llen key =
     interpretCommandDescriptorAs (keyedCommand key ["LLEN", key])
-  lindex :: (FromResp a) => ByteString -> Int -> m a
-  lindex key index =
+  lindex :: ByteString -> Int -> m (Maybe ByteString)
+  lindex = lindexAs
+  -- | 'lindex' with its reply decoded to a 'FromResp' type of the caller's choice.
+  lindexAs :: (FromResp a) => ByteString -> Int -> m a
+  lindexAs key index =
     interpretCommandDescriptorAs (keyedCommand key ["LINDEX", key, showBS index])
-  linsert :: (FromResp a) => ByteString -> ByteString -> ByteString -> ByteString -> m a
+  linsert :: ByteString -> ByteString -> ByteString -> ByteString -> m Integer
   linsert key pos pivot element =
     interpretCommandDescriptorAs (metadataCommand ["LINSERT", key, pos, pivot, element])
-  lset :: (FromResp a) => ByteString -> Int -> ByteString -> m a
+  lset :: ByteString -> Int -> ByteString -> m ()
   lset key index element =
     interpretCommandDescriptorAs (metadataCommand ["LSET", key, showBS index, element])
-  ltrim :: (FromResp a) => ByteString -> Int -> Int -> m a
+  ltrim :: ByteString -> Int -> Int -> m ()
   ltrim key start stop =
     interpretCommandDescriptorAs (metadataCommand ["LTRIM", key, showBS start, showBS stop])
-  lrem :: (FromResp a) => ByteString -> Int -> ByteString -> m a
+  lrem :: ByteString -> Int -> ByteString -> m Integer
   lrem key count element =
     interpretCommandDescriptorAs (metadataCommand ["LREM", key, showBS count, element])
-  clientSetInfo :: (FromResp a) => [ByteString] -> m a
+  clientSetInfo :: [ByteString] -> m ()
   clientSetInfo args =
     interpretCommandDescriptorAs (keylessCommand (["CLIENT", "SETINFO"] ++ args))
   -- | Change Redis reply behavior for the current physical connection.
@@ -377,77 +438,80 @@ class (MonadIO m) => RedisCommands m where
   clientReply ON =
     Just <$> interpretCommandDescriptor clientReplyOnCommand
   clientReply mode = liftIO $ throwIO $ ClientReplyModeUnsupported mode
-  zadd :: (FromResp a) => ByteString -> [(Int, ByteString)] -> m a
+  zadd :: ByteString -> [(Int, ByteString)] -> m Integer
   zadd key members =
     interpretCommandDescriptorAs $
       let payload = concatMap (\(score, member) -> [showBS score, member]) members
       in keyedCommand key ("ZADD" : key : payload)
-  zrange :: (FromResp a) => ByteString -> Int -> Int -> Bool -> m a
-  zrange key start stop withScores =
+  zrange :: ByteString -> Int -> Int -> Bool -> m [ByteString]
+  zrange = zrangeAs
+  -- | 'zrange' with its reply decoded to a 'FromResp' type of the caller's choice.
+  zrangeAs :: (FromResp a) => ByteString -> Int -> Int -> Bool -> m a
+  zrangeAs key start stop withScores =
     interpretCommandDescriptorAs $
       let base = ["ZRANGE", key, showBS start, showBS stop]
       in keyedCommand key (if withScores then base ++ ["WITHSCORES"] else base)
-  zrem :: (FromResp a) => ByteString -> [ByteString] -> m a
+  zrem :: ByteString -> [ByteString] -> m Integer
   zrem key members =
     interpretCommandDescriptorAs (metadataCommand ("ZREM" : key : members))
-  zcard :: (FromResp a) => ByteString -> m a
+  zcard :: ByteString -> m Integer
   zcard key =
     interpretCommandDescriptorAs (metadataCommand ["ZCARD", key])
-  zscore :: (FromResp a) => ByteString -> ByteString -> m a
+  zscore :: ByteString -> ByteString -> m (Maybe Double)
   zscore key member =
     interpretCommandDescriptorAs (metadataCommand ["ZSCORE", key, member])
-  zrank :: (FromResp a) => ByteString -> ByteString -> m a
+  zrank :: ByteString -> ByteString -> m (Maybe Integer)
   zrank key member =
     interpretCommandDescriptorAs (metadataCommand ["ZRANK", key, member])
-  zrevrank :: (FromResp a) => ByteString -> ByteString -> m a
+  zrevrank :: ByteString -> ByteString -> m (Maybe Integer)
   zrevrank key member =
     interpretCommandDescriptorAs (metadataCommand ["ZREVRANK", key, member])
-  zcount :: (FromResp a) => ByteString -> ByteString -> ByteString -> m a
+  zcount :: ByteString -> ByteString -> ByteString -> m Integer
   zcount key minScore maxScore =
     interpretCommandDescriptorAs (metadataCommand ["ZCOUNT", key, minScore, maxScore])
-  zincrby :: (FromResp a) => ByteString -> Double -> ByteString -> m a
+  zincrby :: ByteString -> Double -> ByteString -> m Double
   zincrby key increment member =
     interpretCommandDescriptorAs (metadataCommand ["ZINCRBY", key, showBS increment, member])
-  zrangestore :: (FromResp a) => ByteString -> ByteString -> ByteString -> ByteString -> [ByteString] -> m a
+  zrangestore :: ByteString -> ByteString -> ByteString -> ByteString -> [ByteString] -> m Integer
   zrangestore dest source minVal maxVal options =
     interpretCommandDescriptorAs (metadataCommand (["ZRANGESTORE", dest, source, minVal, maxVal] ++ options))
-  geoadd :: (FromResp a) => ByteString -> [(Double, Double, ByteString)] -> m a
+  geoadd :: ByteString -> [(Double, Double, ByteString)] -> m Integer
   geoadd key entries =
     interpretCommandDescriptorAs $
       let payload = concatMap (\(lon, lat, member) -> [showBS lon, showBS lat, member]) entries
       in keyedCommand key ("GEOADD" : key : payload)
-  geodist :: (FromResp a) => ByteString -> ByteString -> ByteString -> Maybe GeoUnit -> m a
+  geodist :: ByteString -> ByteString -> ByteString -> Maybe GeoUnit -> m (Maybe Double)
   geodist key member1 member2 unit =
     interpretCommandDescriptorAs $
       let unitPart = maybe [] (\u -> [geoUnitKeyword u]) unit
       in keyedCommand key (["GEODIST", key, member1, member2] ++ unitPart)
-  geohash :: (FromResp a) => ByteString -> [ByteString] -> m a
+  geohash :: ByteString -> [ByteString] -> m [Maybe ByteString]
   geohash key members =
     interpretCommandDescriptorAs (keyedCommand key ("GEOHASH" : key : members))
-  geopos :: (FromResp a) => ByteString -> [ByteString] -> m a
+  geopos :: ByteString -> [ByteString] -> m [Maybe (Double, Double)]
   geopos key members =
     interpretCommandDescriptorAs (keyedCommand key ("GEOPOS" : key : members))
-  georadius :: (FromResp a) => ByteString -> Double -> Double -> Double -> GeoUnit -> [GeoRadiusFlag] -> m a
+  georadius :: ByteString -> Double -> Double -> Double -> GeoUnit -> [GeoRadiusFlag] -> m RespData
   georadius key lon lat radius unit flags =
     interpretCommandDescriptorAs $
       let base = ["GEORADIUS", key, showBS lon, showBS lat, showBS radius, geoUnitKeyword unit]
       in metadataCommand (base ++ concatMap geoRadiusFlagToList flags)
-  georadiusRo :: (FromResp a) => ByteString -> Double -> Double -> Double -> GeoUnit -> [GeoRadiusFlag] -> m a
+  georadiusRo :: ByteString -> Double -> Double -> Double -> GeoUnit -> [GeoRadiusFlag] -> m RespData
   georadiusRo key lon lat radius unit flags =
     interpretCommandDescriptorAs $
       let base = ["GEORADIUS_RO", key, showBS lon, showBS lat, showBS radius, geoUnitKeyword unit]
       in metadataCommand (base ++ concatMap geoRadiusFlagToList flags)
-  georadiusByMember :: (FromResp a) => ByteString -> ByteString -> Double -> GeoUnit -> [GeoRadiusFlag] -> m a
+  georadiusByMember :: ByteString -> ByteString -> Double -> GeoUnit -> [GeoRadiusFlag] -> m RespData
   georadiusByMember key member radius unit flags =
     interpretCommandDescriptorAs $
       let base = ["GEORADIUSBYMEMBER", key, member, showBS radius, geoUnitKeyword unit]
       in metadataCommand (base ++ concatMap geoRadiusFlagToList flags)
-  georadiusByMemberRo :: (FromResp a) => ByteString -> ByteString -> Double -> GeoUnit -> [GeoRadiusFlag] -> m a
+  georadiusByMemberRo :: ByteString -> ByteString -> Double -> GeoUnit -> [GeoRadiusFlag] -> m RespData
   georadiusByMemberRo key member radius unit flags =
     interpretCommandDescriptorAs $
       let base = ["GEORADIUSBYMEMBER_RO", key, member, showBS radius, geoUnitKeyword unit]
       in metadataCommand (base ++ concatMap geoRadiusFlagToList flags)
-  geosearch :: (FromResp a) => ByteString -> GeoSearchFrom -> GeoSearchBy -> [GeoSearchOption] -> m a
+  geosearch :: ByteString -> GeoSearchFrom -> GeoSearchBy -> [GeoSearchOption] -> m RespData
   geosearch key fromSpec bySpec options =
     interpretCommandDescriptorAs $
       metadataCommand
@@ -456,7 +520,7 @@ class (MonadIO m) => RedisCommands m where
           ++ geoSearchByToList bySpec
           ++ concatMap geoSearchOptionToList options
         )
-  geosearchstore :: (FromResp a) => ByteString -> ByteString -> GeoSearchFrom -> GeoSearchBy -> [GeoSearchOption] -> Bool -> m a
+  geosearchstore :: ByteString -> ByteString -> GeoSearchFrom -> GeoSearchBy -> [GeoSearchOption] -> Bool -> m Integer
   geosearchstore dest source fromSpec bySpec options storeDist =
     interpretCommandDescriptorAs $
       let base = ["GEOSEARCHSTORE", dest, source]
@@ -466,7 +530,7 @@ class (MonadIO m) => RedisCommands m where
       in keysCommand
            [dest, source]
            (if storeDist then base ++ ["STOREDIST"] else base)
-  clusterSlots :: (FromResp a) => m a
+  clusterSlots :: m RespData
   clusterSlots =
     interpretCommandDescriptorAs (keylessCommand ["CLUSTER", "SLOTS"])
 

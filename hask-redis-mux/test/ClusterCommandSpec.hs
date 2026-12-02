@@ -33,6 +33,7 @@ import           Control.Exception                                    (SomeAsync
 import qualified Control.Exception                                    as Exception
 import           Control.Monad                                        (forM_,
                                                                        replicateM_,
+                                                                       void,
                                                                        when)
 import           Control.Monad.IO.Class                               (liftIO)
 import           Data.ByteString                                      (ByteString)
@@ -74,6 +75,7 @@ import           Database.Redis.Cluster.Internal.Topology             (applyMove
                                                                        findNodeForSlot,
                                                                        fromSlotRanges)
 import           Database.Redis.Command                               (ClientReplyValues (..),
+                                                                       CommandDescriptor (..),
                                                                        GeoRadiusFlag (..),
                                                                        GeoUnit (..))
 import           Database.Redis.Connector                             (ConnectionPhase (..),
@@ -194,7 +196,7 @@ spec = do
         [onNode node1 ["GET", "k"] [thrownFailure $ MultiplexerDead "boom"]] $
         \_ client -> do
           result <- runClusterCommandClientUsingDelay noDelay client
-            (get "k" :: ClusterCommandClient FakeConnection RespData)
+            (get "k")
           result `shouldBe`
             Left (RedisClusterError $ RedisRetryExhausted 1 deadMultiplexerError)
 
@@ -203,7 +205,7 @@ spec = do
         [onNode node1 ["GET", "k"] [thrownFailure $ MultiplexerParseError "bad frame"]] $
         \_ client -> do
           result <- runClusterCommandClientUsingDelay noDelay client
-            (get "k" :: ClusterCommandClient FakeConnection RespData)
+            (get "k")
           result `shouldBe`
             Left (RedisProtocolError $ RedisParseFailure "bad frame")
 
@@ -530,48 +532,58 @@ publicValidatedDispatchSpec =
         , (["UNLINK"] ++ twoKeys, unlink twoKeys)
         , (["PFCOUNT", oneKey], pfcount [oneKey])
         , (["PFCOUNT"] ++ twoKeys, pfcount twoKeys)
-        , (["SDIFF", oneKey], sdiff [oneKey])
+        ] $ \(frame, command) ->
+          assertPublicValidatedCommand frame (RespInteger 1) command
+      forM_
+        [ (["SDIFF", oneKey], sdiff [oneKey])
         , (["SDIFF"] ++ twoKeys, sdiff twoKeys)
         , (["SINTER", oneKey], sinter [oneKey])
         , (["SINTER"] ++ twoKeys, sinter twoKeys)
         , (["SUNION", oneKey], sunion [oneKey])
         , (["SUNION"] ++ twoKeys, sunion twoKeys)
         ] $ \(frame, command) ->
-          assertPublicValidatedCommand frame command
+          assertPublicValidatedCommand frame (RespArray []) command
       assertPublicValidatedCommand
         ["MGET", "{public}:one", "{public}:two"]
+        (RespArray [RespNullBulkString, RespNullBulkString])
         (mget ["{public}:one", "{public}:two"])
       assertPublicValidatedCommand
         ["MSET", "{public}:one", "one", "{public}:two", "two"]
+        (RespSimpleString "OK")
         (bulkSet [("{public}:one", "one"), ("{public}:two", "two")])
       assertPublicValidatedCommand
         ["GETEX", "{public}:key", "PXAT", "123"]
+        RespNullBulkString
         (getex "{public}:key" ["PXAT", "123"])
       assertPublicValidatedCommand
         ["ZINCRBY", "{public}:scores", "1.5", "member"]
+        (RespBulkString "1.5")
         (zincrby "{public}:scores" 1.5 "member")
       assertPublicValidatedCommand
         ["ZCOUNT", "{public}:scores", "(+inf", "(Infinity"]
+        (RespInteger 0)
         (zcount "{public}:scores" "(+inf" "(Infinity")
       assertPublicValidatedCommand
         [ "ZRANGESTORE", "{public}:destination", "{public}:source", "-inf"
         , "+inf", "LIMIT", "0", "1", "REV", "BYSCORE"
         ]
+        (RespInteger 0)
         (zrangestore "{public}:destination" "{public}:source" "-inf" "+inf"
           ["LIMIT", "0", "1", "REV", "BYSCORE"])
       assertPublicValidatedCommand
         [ "GEORADIUS", "{public}:source", "0.0", "0.0", "1.0", "KM"
         , "STORE", "{public}:destination"
         ]
+        (RespInteger 0)
         (georadius "{public}:source" 0 0 1 Kilometers [GeoRadiusStore "{public}:destination"])
 
     it "rejects malformed options and cross-slot typed multi-key commands before sending" $ do
       forM_
-        [ unlink ["{one}:first", "{two}:second"]
-        , pfcount ["{one}:first", "{two}:second"]
-        , sdiff ["{one}:first", "{two}:second"]
-        , sinter ["{one}:first", "{two}:second"]
-        , sunion ["{one}:first", "{two}:second"]
+        [ void (unlink ["{one}:first", "{two}:second"])
+        , void (pfcount ["{one}:first", "{two}:second"])
+        , void (sdiff ["{one}:first", "{two}:second"])
+        , void (sinter ["{one}:first", "{two}:second"])
+        , void (sunion ["{one}:first", "{two}:second"])
         ] $ assertPublicRejectedCommand
           "CROSSSLOT Keys in request don't hash to the same slot"
       assertPublicRejectedCommand "CROSSSLOT Keys in request don't hash to the same slot"
@@ -594,11 +606,11 @@ publicValidatedDispatchSpec =
 
     it "rejects empty required-key commands before selecting a master" $ do
       forM_
-        [ ("UNLINK", unlink [])
-        , ("PFCOUNT", pfcount [])
-        , ("SDIFF", sdiff [])
-        , ("SINTER", sinter [])
-        , ("SUNION", sunion [])
+        [ ("UNLINK", void (unlink []))
+        , ("PFCOUNT", void (pfcount []))
+        , ("SDIFF", void (sdiff []))
+        , ("SINTER", void (sinter []))
+        , ("SUNION", void (sunion []))
         ] $ \(commandName, command) ->
           assertPublicRejectedCommand
             (commandName ++ " has invalid arity: expected 2 argument(s), got 1")
@@ -606,9 +618,10 @@ publicValidatedDispatchSpec =
 
 assertPublicValidatedCommand
   :: [ByteString]
-  -> ClusterCommandClient MockClient RespData
+  -> RespData
+  -> ClusterCommandClient MockClient a
   -> IO ()
-assertPublicValidatedCommand frame command = do
+assertPublicValidatedCommand frame reply command = do
   (connector, records) <- createPublicCommandConnector
   topology <- mkTopology node2
   client <- mkClusterClient connector topology
@@ -621,18 +634,19 @@ assertPublicValidatedCommand frame command = do
     Just (address, sent, addRecv) -> do
       address `shouldBe` node2
       awaitPublicWire sent (commandBytes frame) `shouldReturn` Just (commandBytes frame)
-      addRecv (encodeResp $ RespSimpleString "OK")
+      addRecv (encodeResp reply)
   result <- timeout 1000000 (takeMVar completed)
   case result of
-    Just (Right response) -> response `shouldBe` RespSimpleString "OK"
+    Just (Right _) -> pure ()
     Just (Left failure) ->
       expectationFailure $ "typed command failed: " ++ show failure
     Nothing -> expectationFailure "typed command did not receive its response"
   closeMultiplexPool $ clusterMultiplexPool client
 
 assertPublicRejectedCommand
-  :: String
-  -> ClusterCommandClient MockClient RespData
+  :: (Show a)
+  => String
+  -> ClusterCommandClient MockClient a
   -> IO ()
 assertPublicRejectedCommand expectedFailure command = do
   (connector, records) <- createPublicCommandConnector
@@ -721,7 +735,7 @@ clusterLifecycleSpec = describe "Cluster client lifecycle" $ do
     readIORef closeCount `shouldReturn` 1
 
     keyless <- executeKeylessClusterCommand client
-      (ping :: RedisCommandClient MockClient RespData)
+      rawPing
     keyless `shouldBe` Left ClusterClientClosed
     keyed <- executeKeyedClusterCommand client "key" ["GET", "key"]
     keyed `shouldBe` Left ClusterClientClosed
@@ -1230,7 +1244,7 @@ clusterAuthenticationSpec =
         `shouldReturn` Right (RespBulkString "node-one")
       executeKeyedClusterCommand client key2 ["GET", key2]
         `shouldReturn` Right (RespBulkString "node-two")
-      executeKeylessClusterCommand client ping
+      executeKeylessClusterCommand client rawPing
         `shouldReturn` Right (RespSimpleString "PONG")
       records <- getRecords
       length records `shouldBe` 3
@@ -1399,7 +1413,7 @@ clusterAuthenticationSpec =
         testClusterConfig credentials connector
       _ <- executeKeylessClusterCommand client $
         liftIO $ throwIO $ userError "discard pooled connection"
-      executeKeylessClusterCommand client ping
+      executeKeylessClusterCommand client rawPing
         `shouldReturn` Right (RespSimpleString "PONG")
       records <- getRecords
       length records `shouldBe` 2
@@ -1542,7 +1556,7 @@ clusterAuthenticationSpec =
       recordsBefore <- getRecords
       sentBefore <- recordSentBytes $ findAuthRecord recordsBefore node1 0
       result <- runClusterCommandClient client
-        (auth "ignored-user" "ignored-secret" :: ClusterCommandClient AuthMockClient RespData)
+        (auth "ignored-user" "ignored-secret")
       case result of
         Left (RedisLifecycleError (RedisUnsupportedOperation cause)) ->
           fromException cause
@@ -2073,7 +2087,7 @@ clusterErrorClassificationSpec =
             , respond $ RespSimpleString "PONG"
             ]
         ] $ \fake client -> do
-          executeKeylessClusterCommandUsingDelay recordDelay client ping
+          executeKeylessClusterCommandUsingDelay recordDelay client rawPing
             `shouldReturn` Right (RespSimpleString "PONG")
           readIORef delays `shouldReturn` [4, 8]
           fakeCalls fake `shouldReturn`
@@ -2105,7 +2119,7 @@ clusterErrorClassificationSpec =
             ]
         , onAnyNode ["CLUSTER", "SLOTS"] [respond validClusterSlots]
         ] $ \fake client -> do
-          executeKeylessClusterCommandUsingDelay recordDelay client ping
+          executeKeylessClusterCommandUsingDelay recordDelay client rawPing
             `shouldReturn` Right (RespSimpleString "PONG")
           readIORef delays `shouldReturn` [5, 10]
           fakeCalls fake `shouldReturn`
@@ -2125,7 +2139,7 @@ clusterErrorClassificationSpec =
             ]
         , onAnyNode ["CLUSTER", "SLOTS"] [respond validClusterSlots]
         ] $ \_ client -> do
-          result <- executeKeylessClusterCommandUsingDelay recordDelay client ping
+          result <- executeKeylessClusterCommandUsingDelay recordDelay client rawPing
           case result of
             Left (MaxRetriesExceeded message) ->
               message `shouldContain` "CLUSTERDOWN final cause"
@@ -2170,7 +2184,7 @@ clusterErrorClassificationSpec =
             , respond $ RespSimpleString "still invalid topology"
             ]
         ] $ \_ client -> do
-          result <- executeKeylessClusterCommandUsingDelay recordDelay client ping
+          result <- executeKeylessClusterCommandUsingDelay recordDelay client rawPing
           case result of
             Left (MaxRetriesExceeded message) ->
               message `shouldContain` "CLUSTERDOWN final cause"
@@ -2215,7 +2229,7 @@ clusterErrorClassificationSpec =
             , transportFailure "refresh IO failure two"
             ]
         ] $ \_ client -> do
-          result <- executeKeylessClusterCommandUsingDelay recordDelay client ping
+          result <- executeKeylessClusterCommandUsingDelay recordDelay client rawPing
           case result of
             Left (MaxRetriesExceeded message) ->
               message `shouldContain` "CLUSTERDOWN final cause"
@@ -2234,7 +2248,7 @@ clusterErrorClassificationSpec =
             (executeKeylessClusterCommandUsingDelay
               (\_ -> putMVar delayStarted () >> takeMVar blockDelay)
               client
-              ping)
+              rawPing)
             (putMVar finished)
           timeout 1000000 (takeMVar delayStarted) `shouldReturn` Just ()
           killThread owner
@@ -2255,7 +2269,7 @@ clusterErrorClassificationSpec =
       topology <- mkTopology node1
       client <- fakeClusterClient (retryTestConfig 3 1) topology fake
       owner <- forkFinally
-        (executeKeylessClusterCommandUsingDelay noDelay client ping)
+        (executeKeylessClusterCommandUsingDelay noDelay client rawPing)
         (putMVar finished)
       timeout 1000000 (takeMVar refreshStarted) `shouldReturn` Just ()
       killThread owner
@@ -2280,7 +2294,7 @@ clusterErrorClassificationSpec =
           (delays, recordDelay) <- delayRecorder
           withFakeCluster (retryTestConfig 3 11) (mkTopology node1)
             [onNode node1 ["PING"] [respond response]] $ \fake client -> do
-              executeKeylessClusterCommandUsingDelay recordDelay client ping
+              executeKeylessClusterCommandUsingDelay recordDelay client rawPing
                 `shouldReturn` Left expected
               readIORef delays `shouldReturn` []
               fakeCalls fake `shouldReturn`
@@ -2291,7 +2305,7 @@ clusterErrorClassificationSpec =
       withFakeCluster (retryTestConfig 3 12) (mkTopology node1)
         [onNode node1 ["PING"] [respond $ RespError "CROSSSLOT keyless permanent"]]
         $ \fake client -> do
-          executeKeylessClusterCommandUsingDelay recordDelay client ping
+          executeKeylessClusterCommandUsingDelay recordDelay client rawPing
             `shouldReturn` Left (CrossSlotError "CROSSSLOT keyless permanent")
           readIORef delays `shouldReturn` []
           fakeCalls fake `shouldReturn`
@@ -2314,7 +2328,7 @@ clusterErrorClassificationSpec =
         $ \_ client -> do
           result <- runClusterCommandClient client
             (get "typed-error-key"
-              :: ClusterCommandClient FakeConnection ByteString)
+              :: ClusterCommandClient FakeConnection (Maybe ByteString))
           case result of
             Left (RedisServerError message) -> message `shouldBe` serverError
             Left err -> expectationFailure $ "Unexpected typed error: " ++ show err
@@ -2326,8 +2340,12 @@ clusterErrorClassificationSpec =
         [onNode node1 ["PING"] [respond $ RespError serverError]]
         $ \_ client ->
           executeKeylessClusterCommand client
-            (ping :: RedisCommandClient FakeConnection RespData)
+            rawPing
             `shouldReturn` Left (RedisCommandError serverError)
+
+-- | PING as a raw reply, for the low-level keyless API.
+rawPing :: (Client client) => RedisCommandClient client RespData
+rawPing = interpretCommandDescriptor (CommandDescriptor ["PING"] CommandKeyless) >>= convertResp
 
 awaitCommandCount
   :: AuthConnectionRecord

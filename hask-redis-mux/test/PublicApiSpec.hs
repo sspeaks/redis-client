@@ -8,98 +8,104 @@ import           Control.Exception             (AsyncException (ThreadKilled),
                                                 IOException, displayException,
                                                 fromException, throwIO,
                                                 toException, try)
-import           Control.Monad                 (filterM, forM_)
+import           Control.Monad                 (filterM, forM_, void)
+import           Control.Monad.IO.Class        (MonadIO (..))
 import           Database.Redis
 import qualified Database.Redis.Cluster.Client as ClusterClient
 import           System.Directory              (doesFileExist)
 import           Test.Hspec
 
 main :: IO ()
-main = hspec $ describe "Database.Redis timeout-aware public API" $ do
+main = hspec $ do
+  naturalResultTypesSpec
+  publicApiSpec
+
+publicApiSpec :: Spec
+publicApiSpec = describe "Database.Redis timeout-aware public API" $ do
   it "exports all reconciled commands for direct and cluster clients" $ do
-    let directCommands :: [RedisCommandClient PlainTextClient RespData]
+    let directCommands :: [RedisCommandClient PlainTextClient ()]
         directCommands =
-          [ append "key" "value"
-          , strlen "key"
-          , setex "key" 1 "value"
-          , incrby "key" 1
-          , decrby "key" 1
-          , incrbyfloat "key" 1.5
-          , getdel "key"
-          , getex "key" ["EX", "1"]
-          , persist "key"
-          , keyType "key"
-          , rename "source" "destination"
-          , renamenx "source" "destination"
-          , unlink ["key"]
-          , pfadd "key" ["element"]
-          , pfcount ["key"]
-          , pfmerge "destination" ["source"]
-          , srem "key" ["member"]
-          , sdiff ["key"]
-          , sinter ["key"]
-          , sunion ["key"]
-          , spop "key"
-          , srandmember "key"
-          , hgetall "key"
-          , hlen "key"
-          , hsetnx "key" "field" "value"
-          , hincrby "key" "field" 1
-          , hincrbyfloat "key" "field" 1.5
-          , linsert "key" "BEFORE" "pivot" "element"
-          , lset "key" 0 "element"
-          , ltrim "key" 0 1
-          , lrem "key" 1 "element"
-          , zrem "key" ["member"]
-          , zcard "key"
-          , zscore "key" "member"
-          , zrank "key" "member"
-          , zrevrank "key" "member"
-          , zcount "key" "-inf" "+inf"
-          , zincrby "key" 1.5 "member"
-          , zrangestore "destination" "source" "-inf" "+inf" ["BYSCORE"]
+          [ void (append "key" "value")
+          , void (strlen "key")
+          , void (setex "key" 1 "value")
+          , void (incrby "key" 1)
+          , void (decrby "key" 1)
+          , void (incrbyfloat "key" 1.5)
+          , void (getdel "key")
+          , void (getex "key" ["EX", "1"])
+          , void (persist "key")
+          , void (keyType "key")
+          , void (rename "source" "destination")
+          , void (renamenx "source" "destination")
+          , void (unlink ["key"])
+          , void (pfadd "key" ["element"])
+          , void (pfcount ["key"])
+          , void (pfmerge "destination" ["source"])
+          , void (srem "key" ["member"])
+          , void (sdiff ["key"])
+          , void (sinter ["key"])
+          , void (sunion ["key"])
+          , void (spop "key")
+          , void (srandmember "key")
+          , void (hgetall "key")
+          , void (hlen "key")
+          , void (hsetnx "key" "field" "value")
+          , void (hincrby "key" "field" 1)
+          , void (hincrbyfloat "key" "field" 1.5)
+          , void (linsert "key" "BEFORE" "pivot" "element")
+          , void (lset "key" 0 "element")
+          , void (ltrim "key" 0 1)
+          , void (lrem "key" 1 "element")
+          , void (zrem "key" ["member"])
+          , void (zcard "key")
+          , void (zscore "key" "member")
+          , void (zrank "key" "member")
+          , void (zrevrank "key" "member")
+          , void (zcount "key" "-inf" "+inf")
+          , void (zincrby "key" 1.5 "member")
+          , void (zrangestore "destination" "source" "-inf" "+inf" ["BYSCORE"])
           ]
-        clusterCommands :: [ClusterCommandClient PlainTextClient RespData]
+        clusterCommands :: [ClusterCommandClient PlainTextClient ()]
         clusterCommands =
-          [ append "key" "value"
-          , strlen "key"
-          , setex "key" 1 "value"
-          , incrby "key" 1
-          , decrby "key" 1
-          , incrbyfloat "key" 1.5
-          , getdel "key"
-          , getex "key" ["EX", "1"]
-          , persist "key"
-          , keyType "key"
-          , rename "source" "destination"
-          , renamenx "source" "destination"
-          , unlink ["key"]
-          , pfadd "key" ["element"]
-          , pfcount ["key"]
-          , pfmerge "destination" ["source"]
-          , srem "key" ["member"]
-          , sdiff ["key"]
-          , sinter ["key"]
-          , sunion ["key"]
-          , spop "key"
-          , srandmember "key"
-          , hgetall "key"
-          , hlen "key"
-          , hsetnx "key" "field" "value"
-          , hincrby "key" "field" 1
-          , hincrbyfloat "key" "field" 1.5
-          , linsert "key" "BEFORE" "pivot" "element"
-          , lset "key" 0 "element"
-          , ltrim "key" 0 1
-          , lrem "key" 1 "element"
-          , zrem "key" ["member"]
-          , zcard "key"
-          , zscore "key" "member"
-          , zrank "key" "member"
-          , zrevrank "key" "member"
-          , zcount "key" "-inf" "+inf"
-          , zincrby "key" 1.5 "member"
-          , zrangestore "destination" "source" "-inf" "+inf" ["BYSCORE"]
+          [ void (append "key" "value")
+          , void (strlen "key")
+          , void (setex "key" 1 "value")
+          , void (incrby "key" 1)
+          , void (decrby "key" 1)
+          , void (incrbyfloat "key" 1.5)
+          , void (getdel "key")
+          , void (getex "key" ["EX", "1"])
+          , void (persist "key")
+          , void (keyType "key")
+          , void (rename "source" "destination")
+          , void (renamenx "source" "destination")
+          , void (unlink ["key"])
+          , void (pfadd "key" ["element"])
+          , void (pfcount ["key"])
+          , void (pfmerge "destination" ["source"])
+          , void (srem "key" ["member"])
+          , void (sdiff ["key"])
+          , void (sinter ["key"])
+          , void (sunion ["key"])
+          , void (spop "key")
+          , void (srandmember "key")
+          , void (hgetall "key")
+          , void (hlen "key")
+          , void (hsetnx "key" "field" "value")
+          , void (hincrby "key" "field" 1)
+          , void (hincrbyfloat "key" "field" 1.5)
+          , void (linsert "key" "BEFORE" "pivot" "element")
+          , void (lset "key" 0 "element")
+          , void (ltrim "key" 0 1)
+          , void (lrem "key" 1 "element")
+          , void (zrem "key" ["member"])
+          , void (zcard "key")
+          , void (zscore "key" "member")
+          , void (zrank "key" "member")
+          , void (zrevrank "key" "member")
+          , void (zcount "key" "-inf" "+inf")
+          , void (zincrby "key" 1.5 "member")
+          , void (zrangestore "destination" "source" "-inf" "+inf" ["BYSCORE"])
           ]
     directCommands `seq` clusterCommands `seq` (pure () :: IO ())
 
@@ -410,3 +416,84 @@ findSource candidates = do
   case matches of
     path : _ -> return path
     [] -> expectationFailure "Could not locate public API source" >> fail "unreachable"
+
+-- | A backend that answers every command with one canned reply.
+newtype Canned a = Canned {runCanned :: RespData -> IO a}
+
+instance Functor Canned where
+  fmap f (Canned run) = Canned (fmap f . run)
+
+instance Applicative Canned where
+  pure value = Canned (const (pure value))
+  Canned runF <*> Canned runA = Canned (\reply -> runF reply <*> runA reply)
+
+instance Monad Canned where
+  Canned run >>= next = Canned (\reply -> run reply >>= \a -> runCanned (next a) reply)
+
+instance MonadIO Canned where
+  liftIO = Canned . const
+
+instance RedisCommands Canned where
+  interpretCommandDescriptor _ = Canned pure
+
+-- | A caller's own result type, decoded through an @…As@ variant.
+newtype Stored = Stored ByteString
+  deriving (Eq, Show)
+
+instance FromResp Stored where
+  fromResp (RespBulkString value) = Right (Stored value)
+  fromResp reply                  = Left (RedisConversionError reply)
+
+-- | The calls from the issue: a discarded result, a voided result and a
+-- result that is only printed all compile with no annotation, for any
+-- backend.
+unannotatedCalls :: (RedisCommands m) => m ()
+unannotatedCalls = do
+  _ <- set "k" "v"
+  void (del ["k"])
+  n <- incr "k"
+  liftIO (print n)
+
+naturalResultTypesSpec :: Spec
+naturalResultTypesSpec = describe "natural command result types" $ do
+  it "needs no annotation on any backend" $ do
+    let direct :: RedisCommandClient PlainTextClient ()
+        direct = unannotatedCalls
+        standalone :: StandaloneCommandClient ()
+        standalone = unannotatedCalls
+        cluster :: ClusterCommandClient PlainTextClient ()
+        cluster = unannotatedCalls
+    direct `seq` standalone `seq` cluster `seq` (pure () :: IO ())
+
+  it "decodes each reply to its natural type" $ do
+    runCanned (set "k" "v") (RespSimpleString "OK") `shouldReturn` ()
+    runCanned (get "k") (RespBulkString "v") `shouldReturn` Just "v"
+    runCanned (get "k") RespNullBulkString `shouldReturn` Nothing
+    runCanned (incr "k") (RespInteger 3) `shouldReturn` 3
+    runCanned (del ["k"]) (RespInteger 1) `shouldReturn` 1
+    runCanned (expire "k" 1) (RespInteger 0) `shouldReturn` False
+    runCanned (mget ["a", "b"]) (RespArray [RespBulkString "x", RespNullBulkString])
+      `shouldReturn` [Just "x", Nothing]
+    runCanned (hgetall "h") (RespArray (RespBulkString <$> ["f", "v"]))
+      `shouldReturn` [("f", "v")]
+    runCanned (zscore "z" "m") (RespBulkString "1.5") `shouldReturn` Just 1.5
+    runCanned (zrank "z" "m") RespNullBulkString `shouldReturn` Nothing
+    runCanned (incrbyfloat "k" 0.5) (RespBulkString "10.5") `shouldReturn` 10.5
+    runCanned ping (RespSimpleString "PONG") `shouldReturn` "PONG"
+
+  it "reports a reply of the wrong shape as a conversion error" $
+    runCanned (incr "k") (RespBulkString "nope")
+      `shouldThrow` (== RedisConversionError (RespBulkString "nope"))
+
+  it "keeps server errors for commands that return ()" $
+    runCanned (set "k" "v") (RespError "ERR denied")
+      `shouldThrow` (== RedisServerError "ERR denied")
+
+  it "decodes stored values to a caller's type through the As variants" $ do
+    runCanned (getAs "k") (RespBulkString "v") `shouldReturn` Stored "v"
+    runCanned (getAs "k") (RespBulkString "v") `shouldReturn` RespBulkString "v"
+    runCanned (hgetAs "h" "f") (RespBulkString "v") `shouldReturn` Stored "v"
+    runCanned (lrangeAs "l" 0 (-1)) (RespArray [RespBulkString "a"])
+      `shouldReturn` [RespBulkString "a"]
+    runCanned (zrangeAs "z" 0 (-1) False) (RespArray [RespBulkString "a"])
+      `shouldReturn` ["a" :: ByteString]

@@ -21,7 +21,6 @@ import           Control.Exception                     (bracket)
 
 import           Database.Redis.Command                (RedisCommands (..),
                                                         showBS)
-import           Database.Redis.Resp                   (RespData (..))
 import           Test.Hspec
 
 spec :: Spec
@@ -51,9 +50,7 @@ spec = describe "Topology refresh" $ do
 
         -- Execute a command immediately - should not trigger refresh yet
         result1 <- runCmd client $ set "refresh:test:key1" "value1"
-        case result1 of
-          RespSimpleString "OK" -> return ()
-          other -> expectationFailure $ "Unexpected SET response: " ++ show other
+        result1 `shouldBe` ()
 
         -- Check topology wasn't refreshed
         topology2 <- clusterTopologySnapshot client
@@ -65,9 +62,7 @@ spec = describe "Topology refresh" $ do
 
         -- Execute another command - should trigger periodic refresh
         result2 <- runCmd client $ set "refresh:test:key2" "value2"
-        case result2 of
-          RespSimpleString "OK" -> return ()
-          other -> expectationFailure $ "Unexpected SET response: " ++ show other
+        result2 `shouldBe` ()
 
         -- Check topology was refreshed
         topology3 <- clusterTopologySnapshot client
@@ -100,9 +95,7 @@ spec = describe "Topology refresh" $ do
         -- Execute multiple commands quickly
         mapM_ (\n -> do
             result <- runCmd client $ set ("refresh:multi:" <> showBS n) ("value" <> showBS n)
-            case result of
-              RespSimpleString "OK" -> return ()
-              other -> expectationFailure $ "Unexpected SET response: " ++ show other
+            result `shouldBe` ()
           ) [1..10 :: Int]
 
         -- Topology should still be the same (no refresh triggered)
@@ -141,11 +134,7 @@ spec = describe "Topology refresh" $ do
           ) [1..10 :: Int]
 
         -- All commands should succeed despite topology refresh happening concurrently
-        let allOk = all (\r -> case r of
-                          RespSimpleString "OK" -> True
-                          _                     -> False
-                        ) results
-        allOk `shouldBe` True
+        results `shouldSatisfy` all (== ())
 
     it "refreshTopology can be called multiple times safely" $ do
       bracket createTestClusterClient closeClusterClient $ \client -> do
@@ -158,9 +147,7 @@ spec = describe "Topology refresh" $ do
 
         -- Verify we can still execute commands
         result <- runCmd client $ set "refresh:after:multi" "value"
-        case result of
-          RespSimpleString "OK" -> return ()
-          other -> expectationFailure $ "Unexpected SET response: " ++ show other
+        result `shouldBe` ()
 
     it "topology timestamp is preserved when refresh fails gracefully" $ do
       bracket createTestClusterClient closeClusterClient $ \client -> do
@@ -170,7 +157,7 @@ spec = describe "Topology refresh" $ do
 
         -- We can't easily force a refresh failure without breaking the cluster,
         -- so we'll just verify that normal operations work and topology is valid
-        _result <- runCmd_ client $ get "refresh:test:verification"
+        _result <- runCmd client $ get "refresh:test:verification"
 
         -- Topology should still be valid
         topology2 <- clusterTopologySnapshot client

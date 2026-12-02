@@ -112,18 +112,14 @@ spec = describe "Cluster Fill Mode" $ do
                 key = getKeyForNode node ("testkey:" ++ show slot)
 
             result <- runCmd client $ set key ("value" <> showBS slot)
-            case result of
-              RespSimpleString "OK" -> return ()
-              other -> expectationFailure $ "Failed to set key " ++ BS8.unpack key ++ ": " ++ show other
+            result `shouldBe` ()
 
             -- Verify the key was set on the correct node by connecting directly
             let addr = nodeAddress node
             conn <- connect (NotConnectedPlainTextClient (nodeHost addr) (Just (nodePort addr)))
             getResult <- runRedisCommand conn (get key)
             close conn
-            case getResult of
-              RespBulkString val -> val `shouldBe` ("value" <> showBS slot)
-              other -> expectationFailure $ "Key not found on expected node: " ++ show other
+            getResult `shouldBe` Just ("value" <> showBS slot)
           [] -> return ()  -- Skip nodes with no slots
         ) masterNodes
 
@@ -196,9 +192,7 @@ spec = describe "Cluster Fill Mode" $ do
         conn <- connect (NotConnectedPlainTextClient (nodeHost addr) (Just (nodePort addr)))
         result <- runRedisCommand conn dbsize
         close conn
-        case result of
-          RespInteger n -> return n
-          _             -> return 0
+        return result
         ) masterNodes
 
       -- Each master should have some keys (verifying distribution)

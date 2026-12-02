@@ -485,7 +485,6 @@ main = hspec $ do
         "password-secret"
         (commandBytes ["AUTH", "password-secret"])
         "+OK\r\n"
-        (RespSimpleString "OK")
 
     it "uses HELLO 2 AUTH for a named ACL user" $
       expectAuthenticationExchange
@@ -493,7 +492,6 @@ main = hspec $ do
         "acl-secret"
         (commandBytes ["HELLO", "2", "AUTH", "acl-user", "acl-secret"])
         "*2\r\n$5\r\nproto\r\n:2\r\n"
-        (RespArray [RespBulkString "proto", RespInteger 2])
 
   describe "Standalone CLIENT REPLY protocol" $ do
     it "rejects OFF and SKIP before sending, leaving later commands reply-safe" $ do
@@ -510,11 +508,11 @@ main = hspec $ do
 
       pinged <- newEmptyMVar
       _ <- forkResult pinged $
-        runStandaloneClient client (ping :: StandaloneCommandClient RespData)
+        runStandaloneClient client ping
       awaitSent sentEvent `shouldReturn` Just (commandBytes ["PING"])
       putMVar replies "+PONG\r\n"
       takeMVar pinged >>= \pingResult -> case pingResult of
-        Right (Right (RespSimpleString "PONG")) -> return ()
+        Right (Right "PONG") -> return ()
         _                               -> expectationFailure "PING did not remain reply-safe after OFF rejection"
       closeStandaloneClient client
 
@@ -549,8 +547,8 @@ main = hspec $ do
           <> commandBytes ["SET", "filler-key", "filler-value"]
           <> commandBytes ["CLIENT", "REPLY", "ON"]
       putMVar replies "+PONG\r\n"
-      pinged <- runSequential connection (ping :: RedisCommandClient MockClient RespData)
-      pinged `shouldBe` RespSimpleString "PONG"
+      pinged <- runSequential connection ping
+      pinged `shouldBe` "PONG"
       readIORef sent `shouldReturn`
         commandBytes ["CLIENT", "REPLY", "OFF"]
           <> commandBytes ["SET", "filler-key", "filler-value"]
@@ -568,7 +566,7 @@ main = hspec $ do
       response <- runSequential connection $ do
         sendClientReplySkipAndCommand ["PING"]
         ping
-      response `shouldBe` (RespSimpleString "PONG" :: RespData)
+      response `shouldBe` "PONG"
       readIORef sent `shouldReturn`
         commandBytes ["CLIENT", "REPLY", "SKIP"]
           <> commandBytes ["PING"]
@@ -587,7 +585,7 @@ main = hspec $ do
         ping
       response `shouldBe`
         (Left (RedisServerError "ERR following command failed")
-          :: Either RedisClientError RespData)
+          :: Either RedisClientError ByteString)
       readIORef sent `shouldReturn`
         commandBytes ["CLIENT", "REPLY", "SKIP"]
           <> commandBytes ["NOT-A-REDIS-COMMAND"]
@@ -624,7 +622,7 @@ main = hspec $ do
       bytesBeforeReuse <- readIORef sent
 
       oldIdentity <- try $ runSequential failedConnection
-        (ping :: RedisCommandClient PhaseClient RespData)
+        ping
       oldIdentity `shouldSatisfy` isFailure
       readIORef sent `shouldReturn` bytesBeforeReuse
       readIORef closeCount `shouldReturn` 1
@@ -632,8 +630,8 @@ main = hspec $ do
       (replacement, replacementSent, replacementCloseCount, replacementReplies) <-
         createPhaseClient CompleteTransfer Nothing False
       putMVar replacementReplies "+PONG\r\n"
-      runSequential replacement (ping :: RedisCommandClient PhaseClient RespData)
-        `shouldReturn` RespSimpleString "PONG"
+      runSequential replacement ping
+        `shouldReturn` "PONG"
       readIORef replacementSent `shouldReturn` commandBytes ["PING"]
       readIORef replacementCloseCount `shouldReturn` 0
 
@@ -691,16 +689,15 @@ expectAuthenticationExchange
   -> ByteString
   -> ByteString
   -> ByteString
-  -> RespData
   -> IO ()
-expectAuthenticationExchange username password expectedBytes reply expectedResponse =
+expectAuthenticationExchange username password expectedBytes reply =
   bracket createCommandClient closeCommandClient $
     \(client, replies, sent, sentEvent) -> do
       completed <- newEmptyMVar
       bracket
         (forkFinally
           (runStandaloneClient client
-            (auth username password :: StandaloneCommandClient RespData))
+            (auth username password))
           (putMVar completed))
         killThread $
         \_ -> do
@@ -709,7 +706,7 @@ expectAuthenticationExchange username password expectedBytes reply expectedRespo
           putMVar replies reply
           result <- timeout 1000000 (takeMVar completed)
           case result of
-            Just (Right (Right response)) -> response `shouldBe` expectedResponse
+            Just (Right (Right response)) -> response `shouldBe` ()
             Just (Right (Left failure)) ->
               expectationFailure $
                 "authentication returned typed failure: " <> show failure

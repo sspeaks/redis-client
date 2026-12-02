@@ -43,8 +43,8 @@ createTestStandaloneClient :: IO StandaloneClient
 createTestStandaloneClient =
   createStandaloneClient clusterPlaintextConnector standaloneNode
 
--- | Run a command that returns RespData (resolves ambiguous FromResp)
-run :: StandaloneClient -> StandaloneCommandClient RespData -> IO RespData
+-- | Run a command, throwing its failure
+run :: StandaloneClient -> StandaloneCommandClient a -> IO a
 run client command =
   runStandaloneClient client command >>= either throwIO pure
 
@@ -66,8 +66,8 @@ runStormWorker client progress opsPerThread tid = do
     recordProgress progress tid "GET" key
     getResult <- trySynchronous $ run client (get key)
     pure $
-      commandFailure tid "SET" key (RespSimpleString "OK") setResult
-        ++ commandFailure tid "GET" key (RespBulkString value) getResult
+      commandFailure tid "SET" key () setResult
+        ++ commandFailure tid "GET" key (Just value) getResult
   pure (concat failures)
 
 spec :: Spec
@@ -172,14 +172,14 @@ spec = describe "Concurrency and Stress Tests" $ do
       client <- createTestStandaloneClient
       -- Verify it works before close
       r <- run client ping
-      r `shouldBe` RespSimpleString "PONG"
+      r `shouldBe` "PONG"
 
       -- Close the client
       closeStandaloneClient client
 
       -- Submit after destroy should throw MultiplexerDead, not hang
       result <- try (run client (set "dead-key" "val"))
-                  :: IO (Either SomeException RespData)
+                  :: IO (Either SomeException ())
       result `shouldSatisfy` isLeft'
 
     it "MultiplexPool throws after close, does not hang" $ do
@@ -212,7 +212,7 @@ spec = describe "Concurrency and Stress Tests" $ do
       -- Rapidly attempt multiple submits after destroy
       results <- mapConcurrently (\_ -> do
         try (run client (set "dead" "val"))
-          :: IO (Either SomeException RespData)
+          :: IO (Either SomeException ())
         ) [1..20 :: Int]
 
       -- All should be Left (threw exception), none should hang

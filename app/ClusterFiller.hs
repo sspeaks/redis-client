@@ -221,7 +221,7 @@ fillNodeWithDataWithTimeout timeoutSeconds conn slots mbToFill baseSeed threadId
           _ <- clientReply OFF
           sendChunkedFill genChunk mbToFill pipelineBatchSize (keySize + valueSize) threadSeed
           _ <- clientReply ON
-          (_ :: RespData) <- dbsize
+          _ <- dbsize
           return ()
 
     result <- timeout (timeoutSeconds * 1000000) $
