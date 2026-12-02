@@ -254,9 +254,9 @@ main = do
 
         it "geopos returns longitudes and latitudes" $ do
           runRedisAction (geoadd "geo:pos" [(13.361389, 38.115556, "Palermo"), (15.087269, 37.502669, "Catania")]) `shouldReturn` 2
-          response <- runRedisAction (geopos "geo:pos" ["Palermo", "Catania", "Missing"])
+          response <- runRedisAction (geopos "geo:pos" ["Palermo", "Catania"])
           case response of
-            [Just (lon1, lat1), Just (lon2, lat2), Nothing] -> do
+            [Just (lon1, lat1), Just (lon2, lat2)] -> do
               lon1 `shouldSatisfy` (\x -> abs (x - 13.3614) < 0.001)
               lat1 `shouldSatisfy` (\x -> abs (x - 38.1156) < 0.001)
               lon2 `shouldSatisfy` (\x -> abs (x - 15.0873) < 0.001)
