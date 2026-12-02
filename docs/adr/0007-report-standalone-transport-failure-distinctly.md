@@ -7,3 +7,5 @@ We chose a distinct error over reconnecting because a standalone client owns exa
 The failure classification itself is shared: every runner maps a dead multiplexer to `RedisTransportError`. Only the closed flag, which is client state rather than a property of the exception, turns it into `RedisClientClosed`.
 
 Amended by ADR-0009: a client may opt in to reconnecting between commands. This ADR still describes the default.
+
+Amended by ADR-0012: the cluster client no longer resubmits a command whose outcome is unknown either. It replaces dead multiplexers but retries only commands that were never sent.
