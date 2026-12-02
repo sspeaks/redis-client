@@ -94,7 +94,7 @@ spec = describe "ConnectionPool Thread Safety" $ do
       pool <- createPool defaultPoolConfig testConnector
 
       -- Warm the pool with a normal checkout
-      ping pool `shouldReturn` RespSimpleString "PONG"
+      ping pool `shouldReturn` "PONG"
 
       -- Force an error inside withConnection by throwing in user action
       _ <- try (withConnection pool seedNode $ \_ -> do
@@ -102,7 +102,7 @@ spec = describe "ConnectionPool Thread Safety" $ do
         ) :: IO (Either SomeException ())
 
       -- Subsequent checkouts should still work (pool creates fresh connection)
-      ping pool `shouldReturn` RespSimpleString "PONG"
+      ping pool `shouldReturn` "PONG"
 
       closePool pool
 
@@ -111,7 +111,7 @@ spec = describe "ConnectionPool Thread Safety" $ do
       pool <- createPool defaultPoolConfig testConnector
 
       -- Warm pool
-      ping pool `shouldReturn` RespSimpleString "PONG"
+      ping pool `shouldReturn` "PONG"
 
       -- Close the pool
       closePool pool
@@ -126,7 +126,7 @@ spec = describe "ConnectionPool Thread Safety" $ do
         Right () -> False
 
 -- | Run PING on a connection checked out from the pool.
-ping :: ConnectionPool PlainTextClient -> IO RespData
+ping :: ConnectionPool PlainTextClient -> IO BS.ByteString
 ping pool =
   withConnection pool seedNode $ \conn ->
     State.evalStateT

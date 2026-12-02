@@ -110,21 +110,21 @@ spec = describe "Cluster Tunnel Mode" $ do
         conn <- connect (NotConnectedPlainTextClient "localhost" (Just 6379))
 
         result1 <- runRedisCommand conn (set "smart:key1" "value1")
-        result1 `shouldBe` RespSimpleString "OK"
+        result1 `shouldBe` ()
 
         result2 <- runRedisCommand conn (get "smart:key1")
-        result2 `shouldBe` RespBulkString "value1"
+        result2 `shouldBe` Just "value1"
 
         result3 <- runRedisCommand conn ping
-        result3 `shouldBe` RespSimpleString "PONG"
+        result3 `shouldBe` "PONG"
 
         close conn
 
         -- Verify that commands routed transparently by checking with cluster client
         bracket createTestClusterClient closeClusterClient $ \client -> do
           verifyResult <- runCmd client (get "smart:key1")
-          verifyResult `shouldBe` RespBulkString "value1"
-          _ <- runCmd_ client (del ["smart:key1"])
+          verifyResult `shouldBe` Just "value1"
+          _ <- runCmd client (del ["smart:key1"])
           pure ()
 
     it "smart mode handles commands that route to different nodes" $
@@ -142,19 +142,19 @@ spec = describe "Cluster Tunnel Mode" $ do
 
           conn <- connect (NotConnectedPlainTextClient "localhost" (Just 6379))
 
-          _ <- runRedisCommand_ conn (set key1 "value-node1")
-          _ <- runRedisCommand_ conn (set key2 "value-node2")
+          _ <- runRedisCommand conn (set key1 "value-node1")
+          _ <- runRedisCommand conn (set key2 "value-node2")
 
           result1 <- runRedisCommand conn (get key1)
-          result1 `shouldBe` RespBulkString "value-node1"
+          result1 `shouldBe` Just "value-node1"
 
           result2 <- runRedisCommand conn (get key2)
-          result2 `shouldBe` RespBulkString "value-node2"
+          result2 `shouldBe` Just "value-node2"
 
           close conn
 
-          _ <- runCmd_ client (del [key1])
-          _ <- runCmd_ client (del [key2])
+          _ <- runCmd client (del [key1])
+          _ <- runCmd client (del [key2])
           pure ()
 
     it "smart mode works with various keys" $
@@ -162,15 +162,15 @@ spec = describe "Cluster Tunnel Mode" $ do
         conn <- connect (NotConnectedPlainTextClient "localhost" (Just 6379))
 
         result1 <- runRedisCommand conn (set "various:test" "value")
-        result1 `shouldBe` RespSimpleString "OK"
+        result1 `shouldBe` ()
 
         result2 <- runRedisCommand conn (get "various:test")
-        result2 `shouldBe` RespBulkString "value"
+        result2 `shouldBe` Just "value"
 
         close conn
 
         bracket createTestClusterClient closeClusterClient $ \client -> do
-          _ <- runCmd_ client (del ["various:test"])
+          _ <- runCmd client (del ["various:test"])
           pure ()
 
     it "smart mode accepts fragmented, pipelined binary requests in order" $
@@ -212,8 +212,8 @@ spec = describe "Cluster Tunnel Mode" $ do
               secondResponse `shouldSatisfy` isFramingError
               trailing `shouldBe` BS.empty
               expectProxyEof sock
-              value <- runCmd_ client (get key)
-              value `shouldBe` RespNullBulkString
+              value <- runCmd client (get key)
+              value `shouldBe` Nothing
 
     it "smart mode closes after a partial request write shutdown without executing it" $
       withSmartProxy $
@@ -226,8 +226,8 @@ spec = describe "Cluster Tunnel Mode" $ do
               sendAll sock partial
               S.shutdown sock ShutdownSend
               expectProxyEof sock
-              value <- runCmd_ client (get key)
-              value `shouldBe` RespNullBulkString
+              value <- runCmd client (get key)
+              value `shouldBe` Nothing
 
     it "smart mode accepts a 1048576-byte encoded request and rejects limit plus one" $
       withSmartProxy $
@@ -254,30 +254,30 @@ spec = describe "Cluster Tunnel Mode" $ do
         conn2 <- connect (NotConnectedPlainTextClient "localhost" (Just 6379))
 
         result1 <- runRedisCommand conn1 (set "multi:key1" "client1-value")
-        result1 `shouldBe` RespSimpleString "OK"
+        result1 `shouldBe` ()
 
         result2 <- runRedisCommand conn2 (set "multi:key2" "client2-value")
-        result2 `shouldBe` RespSimpleString "OK"
+        result2 `shouldBe` ()
 
         result3 <- runRedisCommand conn1 (get "multi:key1")
-        result3 `shouldBe` RespBulkString "client1-value"
+        result3 `shouldBe` Just "client1-value"
 
         result4 <- runRedisCommand conn2 (get "multi:key2")
-        result4 `shouldBe` RespBulkString "client2-value"
+        result4 `shouldBe` Just "client2-value"
 
         -- Cross-client reads work
         result5 <- runRedisCommand conn1 (get "multi:key2")
-        result5 `shouldBe` RespBulkString "client2-value"
+        result5 `shouldBe` Just "client2-value"
 
         result6 <- runRedisCommand conn2 (get "multi:key1")
-        result6 `shouldBe` RespBulkString "client1-value"
+        result6 `shouldBe` Just "client1-value"
 
         close conn1
         close conn2
 
         bracket createTestClusterClient closeClusterClient $ \client -> do
-          _ <- runCmd_ client (del ["multi:key1"])
-          _ <- runCmd_ client (del ["multi:key2"])
+          _ <- runCmd client (del ["multi:key1"])
+          _ <- runCmd client (del ["multi:key2"])
           pure ()
 
     it "smart mode routes raw grammar shapes to the topology-selected owner and preserves bytes" $
@@ -451,14 +451,14 @@ spec = describe "Cluster Tunnel Mode" $ do
             conn <- connect (NotConnectedPlainTextClient "localhost" (Just localPort))
 
             result1 <- runRedisCommand conn (set testKey "value")
-            result1 `shouldBe` RespSimpleString "OK"
+            result1 `shouldBe` ()
 
             result2 <- runRedisCommand conn (get testKey)
-            result2 `shouldBe` RespBulkString "value"
+            result2 `shouldBe` Just "value"
 
             close conn
 
-            _ <- runCmd_ client (del [testKey])
+            _ <- runCmd client (del [testKey])
             pure ()
 
     it "pinned mode drains a large reply and pipelined replies while the client is idle" $
@@ -472,7 +472,7 @@ spec = describe "Cluster Tunnel Mode" $ do
               pingFrame = rawFrame ["PING"]
           (`finally` deleteFromNode master [key]) $
             bracket (connect (NotConnectedPlainTextClient "localhost" (Just (nodePort addr)))) close $ \conn -> do
-              runRedisCommand conn (set key value) `shouldReturn` RespSimpleString "OK"
+              runRedisCommand conn (set key value) `shouldReturn` ()
               send conn (Builder.toLazyByteString (encode getFrame <> encode pingFrame))
               responses <- runRedisCommand conn $ RedisCommandClient $ do
                 firstResponse <- parseWith $ receive conn
@@ -531,20 +531,20 @@ spec = describe "Cluster Tunnel Mode" $ do
               conn1 <- connect (NotConnectedPlainTextClient "localhost" (Just port1))
               conn2 <- connect (NotConnectedPlainTextClient "localhost" (Just port2))
 
-              _ <- runRedisCommand_ conn1 (set testKey1 "from-node1")
-              _ <- runRedisCommand_ conn2 (set testKey2 "from-node2")
+              _ <- runRedisCommand conn1 (set testKey1 "from-node1")
+              _ <- runRedisCommand conn2 (set testKey2 "from-node2")
 
               result1 <- runRedisCommand conn1 (get testKey1)
-              result1 `shouldBe` RespBulkString "from-node1"
+              result1 `shouldBe` Just "from-node1"
 
               result2 <- runRedisCommand conn2 (get testKey2)
-              result2 `shouldBe` RespBulkString "from-node2"
+              result2 `shouldBe` Just "from-node2"
 
               close conn1
               close conn2
 
-              _ <- runCmd_ client (del [testKey1])
-              _ <- runCmd_ client (del [testKey2])
+              _ <- runCmd client (del [testKey1])
+              _ <- runCmd client (del [testKey2])
               pure ()
             _ -> expectationFailure "Expected at least 2 master nodes"
 
@@ -566,7 +566,7 @@ spec = describe "Cluster Tunnel Mode" $ do
               conn1 <- connect (NotConnectedPlainTextClient "localhost" (Just port1))
 
               result <- try (runRedisCommand conn1 (get wrongKey))
-                :: IO (Either RedisClientError RespData)
+                :: IO (Either RedisClientError (Maybe BS.ByteString))
               case result of
                 Left (RedisServerError err) ->
                   BS8.isInfixOf "MOVED" err `shouldBe` True

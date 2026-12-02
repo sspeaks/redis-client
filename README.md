@@ -286,7 +286,6 @@ The standalone multiplexed client gives you pipelined throughput for a single (n
 
 ```haskell
 {-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE ScopedTypeVariables #-}
 
 import Database.Redis ( ByteString
                       , RedisClientError (..)
@@ -300,9 +299,9 @@ main = do
   result <-
     withStandaloneClient defaultStandaloneConfig $ \client ->
       runStandaloneClient client $ do
-        (_ :: Bool) <- Redis.set "mykey" "myvalue"
+        Redis.set "mykey" "myvalue"
         Redis.get "mykey"
-  print (result :: Either RedisClientError ByteString)
+  print (result :: Either RedisClientError (Maybe ByteString))
 ```
 
 Set `standaloneMultiplexerCount` to control how many multiplexed connections
@@ -319,7 +318,6 @@ Cluster mode uses multiplexing for command routing and pipelining.
 
 ```haskell
 {-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE ScopedTypeVariables #-}
 
 import Database.Redis ( ByteString
                       , ClusterConfig (..)
@@ -336,9 +334,9 @@ main = do
   result <-
     withClusterClient config clusterPlaintextConnector $ \client ->
       runClusterCommandClient client $ do
-        (_ :: Bool) <- Redis.set "{example}:key" "myvalue"
+        Redis.set "{example}:key" "myvalue"
         Redis.get "{example}:key"
-  print (result :: Either RedisClientError ByteString)
+  print (result :: Either RedisClientError (Maybe ByteString))
   where
     config = ClusterConfig
       { clusterSeedNode = NodeAddress "localhost" 7000

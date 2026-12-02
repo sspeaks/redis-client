@@ -74,9 +74,7 @@ spec = describe "Cluster CLI Mode" $ do
             conn <- connect (NotConnectedPlainTextClient (nodeHost addr) (Just (nodePort addr)))
             result <- runRedisCommand conn (get keyBS)
             close conn
-            case result of
-              RespBulkString val -> val `shouldBe` BS8.pack expectedValue
-              other -> expectationFailure $ "Expected value on node " ++ show (nodeHost addr) ++ ", got: " ++ show other
+            result `shouldBe` Just (BS8.pack expectedValue)
           _ -> return ()
         ) masterNodes
 
@@ -134,9 +132,7 @@ spec = describe "Cluster CLI Mode" $ do
                 conn <- connect (NotConnectedPlainTextClient (nodeHost addr) (Just (nodePort addr)))
                 result <- runRedisCommand conn (get (BS8.pack key))
                 close conn
-                case result of
-                  RespBulkString val -> val `shouldSatisfy` (not . BS.null)
-                  other -> expectationFailure $ "Key " ++ key ++ " not found on expected node " ++ show (nodeHost addr) ++ ": " ++ show other
+                result `shouldSatisfy` maybe False (not . BS.null)
 
           verifyKeyOnNode key1 node1
           verifyKeyOnNode key2 node2

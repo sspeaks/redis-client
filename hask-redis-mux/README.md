@@ -144,10 +144,8 @@ The repository-wide release checklist lives in
 
 ```haskell
 {-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE ScopedTypeVariables #-}
 
-import Database.Redis ( ByteString
-                      , defaultStandaloneConfig
+import Database.Redis ( defaultStandaloneConfig
                       , runRedis )
 import qualified Database.Redis as Redis
 
@@ -155,10 +153,9 @@ main :: IO ()
 main = do
   -- Connect to localhost:6379, run commands, auto-close
   result <- runRedis defaultStandaloneConfig $ do
-    (_ :: Bool) <- Redis.set "greeting" "hello"
-    (val :: ByteString) <- Redis.get "greeting"
-    return val
-  print result  -- Right "hello"
+    Redis.set "greeting" "hello"
+    Redis.get "greeting"
+  print result  -- Right (Just "hello")
 ```
 
 ## Importing the library
@@ -177,17 +174,25 @@ import keeps the Redis names without the clash, the same way `Data.Map` is
 used as `Map.lookup` and `Map.filter`. Every example in this README follows
 this convention.
 
-## Typed Returns with FromResp
+## Result types
 
-Commands return polymorphic types via the `FromResp` typeclass. Just add a
-type annotation and the response is parsed automatically:
+Each command returns the type its reply naturally has, so results need no
+annotation: `set` returns `()`, `get` returns `Maybe ByteString`, `incr` and
+`del` return `Integer`, `expire` returns `Bool`, and `mget` returns
+`[Maybe ByteString]`. The type is in each command's signature.
+
+Commands that return stored values also have an `…As` variant that decodes
+the reply to any `FromResp` type, such as `Text` or your own type: `getAs`,
+`mgetAs`, `getdelAs`, `getexAs`, `hgetAs`, `hmgetAs`, `hvalsAs`, `hgetallAs`,
+`lrangeAs`, `lindexAs`, `lpopAs`, `rpopAs`, `smembersAs`, `spopAs`,
+`srandmemberAs`, `sdiffAs`, `sinterAs`, `sunionAs` and `zrangeAs`. A reply
+that does not decode to the requested type fails with `RedisConversionError`.
 
 ```haskell
 {-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE ScopedTypeVariables #-}
 
 import Data.Text (Text)
-import Database.Redis ( ByteString
+import Database.Redis ( StandaloneCommandClient
                       , defaultStandaloneConfig
                       , runRedis )
 import qualified Database.Redis as Redis
@@ -195,13 +200,12 @@ import qualified Database.Redis as Redis
 main :: IO ()
 main = do
   result <- runRedis defaultStandaloneConfig $ do
-    (_ :: Bool) <- Redis.set "counter" "42"
-    (n :: Integer) <- Redis.get "counter"
-    (bs :: ByteString) <- Redis.get "counter"
-    (mt :: Maybe Text) <- Redis.get "missing"
-    (ok :: Bool) <- Redis.set "k" "v"
-    return (n, bs, mt, ok)
-  print result
+    Redis.set "counter" "42"
+    n <- Redis.incr "counter"
+    value <- Redis.get "counter"
+    text <- Redis.getAs "missing" :: StandaloneCommandClient (Maybe Text)
+    return (n, value, text)
+  print result  -- Right (43,Just "43",Nothing)
 ```
 
 ## Additional Core Commands (Unreleased 0.3.0.0)
@@ -218,8 +222,7 @@ The unreleased 0.3.0.0 API adds typed wrappers for:
   `zcount`, `zincrby`, `zrangestore`, `persist`, `keyType`, `rename`,
   `renamenx`, and `unlink`.
 
-These wrappers use the same polymorphic `FromResp` conversion as existing
-commands. In a cluster, every key of a multi-key wrapper must share a hash
+Like every other command, they return their reply's natural type. In a cluster, every key of a multi-key wrapper must share a hash
 slot; mismatched keys fail locally with `CROSSSLOT` before a command is sent.
 `getex` and `zrangestore` accept their Redis option tokens as `ByteString`
 lists and validate them against the bundled Redis 7.2 command metadata.
@@ -237,7 +240,6 @@ Use bracket-style functions for exception-safe resource management:
 
 ```haskell
 {-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE ScopedTypeVariables #-}
 
 import Database.Redis ( ByteString
                       , ClusterConfig (..)
@@ -252,18 +254,18 @@ import Database.Redis ( ByteString
                       , withStandaloneClient )
 import qualified Database.Redis as Redis
 
-standaloneExample :: IO (Either RedisClientError ByteString)
+standaloneExample :: IO (Either RedisClientError (Maybe ByteString))
 standaloneExample =
   withStandaloneClient defaultStandaloneConfig $ \client ->
     runStandaloneClient client $ do
-      (_ :: Bool) <- Redis.set "key" "value"
+      Redis.set "key" "value"
       Redis.get "key"
 
-clusterExample :: IO (Either RedisClientError ByteString)
+clusterExample :: IO (Either RedisClientError (Maybe ByteString))
 clusterExample =
   withClusterClient exampleClusterConfig clusterPlaintextConnector $ \client ->
     runClusterCommandClient client $ do
-      (_ :: Bool) <- Redis.set "{example}:key" "value"
+      Redis.set "{example}:key" "value"
       Redis.get "{example}:key"
 
 exampleClusterConfig :: ClusterConfig
@@ -360,21 +362,20 @@ main =
 
 All public sequential, standalone, cluster, low-level command, and topology
 refresh runners return `Either RedisClientError`. Redis error replies are
-always `Left`, including commands decoded as `()` or raw `RespData`.
+always `Left`, including commands that return `()` and replies decoded as raw
+`RespData`.
 
 ```haskell
 {-# LANGUAGE OverloadedStrings #-}
 
 import Database.Redis ( RedisClientError (..)
-                      , StandaloneCommandClient
                       , defaultStandaloneConfig
                       , runRedis )
 import qualified Database.Redis as Redis
 
 setExample :: IO ()
 setExample = do
-  result <- runRedis defaultStandaloneConfig
-    (Redis.set "key" "value" :: StandaloneCommandClient Bool)
+  result <- runRedis defaultStandaloneConfig (Redis.set "key" "value")
   putStrLn $ classify result
 
 classify :: Either RedisClientError value -> String
@@ -485,7 +486,6 @@ cancellation is rethrown rather than converted into a cluster error.
 {-# LANGUAGE OverloadedStrings #-}
 
 import Database.Redis ( NodeAddress (..)
-                      , StandaloneCommandClient
                       , StandaloneConfig (..)
                       , clusterPlaintextConnector
                       , runStandaloneClient
@@ -502,8 +502,7 @@ main = do
         , standaloneReconnect       = Nothing  -- see "Opt-in standalone reconnect"
         }
   result <- withStandaloneClient config $ \client ->
-    runStandaloneClient client
-      (Redis.set "key" "value" :: StandaloneCommandClient Bool)
+    runStandaloneClient client (Redis.set "key" "value")
   print result
 ```
 
@@ -527,7 +526,7 @@ import Database.Redis ( ByteString
                       , withClusterClientAuthentication )
 import qualified Database.Redis as Redis
 
-authenticatedExample :: IO (Either RedisClientError ByteString)
+authenticatedExample :: IO (Either RedisClientError (Maybe ByteString))
 authenticatedExample =
   withClusterClientAuthentication
       exampleClusterConfig
