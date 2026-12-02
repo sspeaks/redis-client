@@ -3,24 +3,26 @@
 module ClusterE2E.Fill (spec) where
 
 import           ClusterE2E.Utils
-import           Control.Concurrent            (threadDelay)
-import           Control.Exception             (bracket)
-import qualified Data.ByteString.Char8         as BS8
-import           Data.List                     (isInfixOf)
-import qualified Data.Map.Strict               as Map
-import           Database.Redis.Client         (PlainTextClient (NotConnectedPlainTextClient),
-                                                close, connect)
-import           Database.Redis.Cluster        (ClusterNode (..),
-                                                NodeAddress (..), NodeRole (..),
-                                                SlotRange (..), topologyNodes)
-import           Database.Redis.Cluster.Client (closeClusterClient,
-                                                clusterTopologySnapshot)
-import           Database.Redis.Command        (RedisCommands (..), showBS)
-import           Database.Redis.Resp           (RespData (..))
-import           SlotMappingHelpers            (getKeyForNode)
-import           System.Exit                   (ExitCode (..))
-import           System.Process                (proc,
-                                                readCreateProcessWithExitCode)
+import           Control.Concurrent              (threadDelay)
+import           Control.Exception               (bracket)
+import qualified Data.ByteString.Char8           as BS8
+import           Data.List                       (isInfixOf)
+import qualified Data.Map.Strict                 as Map
+import           Database.Redis.Client           (PlainTextClient (NotConnectedPlainTextClient),
+                                                  close, connect)
+import           Database.Redis.Cluster          (ClusterNode (..),
+                                                  NodeAddress (..),
+                                                  NodeRole (..), SlotRange (..),
+                                                  topologyNodes)
+import           Database.Redis.Cluster.Client   (closeClusterClient,
+                                                  clusterTopologySnapshot)
+import           Database.Redis.Command          (RedisCommands (..))
+import           Database.Redis.Command.Internal (showBS)
+import           Database.Redis.Resp             (RespData (..))
+import           SlotMappingHelpers              (getKeyForNode)
+import           System.Exit                     (ExitCode (..))
+import           System.Process                  (proc,
+                                                  readCreateProcessWithExitCode)
 import           Test.Hspec
 
 spec :: Spec

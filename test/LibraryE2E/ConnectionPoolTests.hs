@@ -20,10 +20,10 @@ import           Database.Redis.Cluster.ConnectionPool (ConnectionPool,
                                                         PoolConfig (..),
                                                         closePool, createPool,
                                                         withConnection)
-import           Database.Redis.Command                (ClientState (..),
+import qualified Database.Redis.Command                as Redis
+import           Database.Redis.Command.Internal       (ClientState (..),
                                                         RedisCommandClient (..),
                                                         showBS)
-import qualified Database.Redis.Command                as Redis
 import           Database.Redis.Resp                   (RespData (..))
 
 import           LibraryE2E.Utils

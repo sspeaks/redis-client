@@ -484,8 +484,6 @@ testPoolConfig :: PoolConfig
 testPoolConfig = PoolConfig
   { maxConnectionsPerNode = 4
   , connectionTimeout = 1
-  , maxRetries = 1
-  , useTLS = False
   }
 
 testClusterConfig :: ClusterConfig

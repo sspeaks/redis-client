@@ -60,7 +60,7 @@ import           Database.Redis.Cluster.Internal.ClientImplementation (Asking (.
                                                                        ClusterConfig,
                                                                        NodeTransport (..),
                                                                        newClusterClientWithTransport)
-import           Database.Redis.Command                               (ClientState (..),
+import           Database.Redis.Command.Internal                      (ClientState (..),
                                                                        RedisCommandClient (..))
 import           Database.Redis.RedisError                            (RedisClientError (..),
                                                                        tryRedisClient)

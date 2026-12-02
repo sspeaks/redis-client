@@ -51,8 +51,9 @@ common test-defaults
 
 library
     import:           defaults
-    -- Keep these legacy package-level re-exports for source compatibility.
-    -- Database.Redis intentionally omits them from its convenience facade.
+    -- The supported interface (ADR-0010). These modules follow the PVP.
+    -- Modules with Internal in their name are re-exported only by the
+    -- hask-redis-mux:internal sub-library below.
     reexported-modules:
         Database.Redis.Resp
       , Database.Redis.FromResp
@@ -65,8 +66,6 @@ library
       , Database.Redis.Cluster.SlotMapping
       , Database.Redis.Cluster.ConnectionPool
       , Database.Redis.Connector
-      , Database.Redis.Internal.MultiplexPool
-      , Database.Redis.Internal.Multiplexer
       , Database.Redis.Standalone
       , Database.Redis.Env
       , Database.Redis
@@ -111,6 +110,7 @@ library redis-command-client
     import:           defaults
     hs-source-dirs:   lib/redis-command-client
     exposed-modules:  Database.Redis.Command
+                    , Database.Redis.Command.Internal
                     , Database.Redis.FromResp
                     , Database.Redis.RedisError
     build-depends:    attoparsec >=0.14 && <0.15
@@ -120,9 +120,11 @@ library redis-command-client
                     , resp
                     , text >=2.1 && <2.2
 
+-- Private: the implementation of the cluster, standalone and connector
+-- modules. Supported modules reach users through the main library; internal
+-- ones through hask-redis-mux:internal.
 library cluster
     import:           defaults
-    visibility:       public
     hs-source-dirs:   lib/cluster
     exposed-modules:  Database.Redis.Cluster
                     , Database.Redis.Cluster.Client
@@ -217,6 +219,26 @@ benchmark SmartProxyRoutingBench
     ghc-options:      -threaded -rtsopts
     build-depends:    bytestring >=0.12 && <0.13
                     , cluster
+
+-- ---------------------------------------------------------------------------
+-- Unstable internals (ADR-0010)
+-- ---------------------------------------------------------------------------
+
+-- No stability promise: these modules can change in any release. They exist
+-- for the redis-client app, its benchmark and the test suites.
+library internal
+    import:           defaults
+    visibility:       public
+    reexported-modules:
+        Database.Redis.Command.Internal
+      , Database.Redis.Internal.Multiplexer
+      , Database.Redis.Internal.MultiplexPool
+      , Database.Redis.Internal.Connector
+      , Database.Redis.Cluster.Internal.ClientImplementation
+      , Database.Redis.Cluster.Internal.CommandGrammar
+      , Database.Redis.Cluster.Internal.Topology
+    build-depends:    cluster
+                    , redis-command-client
 
 -- ---------------------------------------------------------------------------
 -- Test suites

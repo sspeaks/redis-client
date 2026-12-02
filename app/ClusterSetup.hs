@@ -57,8 +57,6 @@ clusterConfigFromState state =
       poolConfig = PoolConfig
         { CP.maxConnectionsPerNode = 10
         , CP.connectionTimeout = 300
-        , CP.maxRetries = 3
-        , CP.useTLS = useTLS state
         }
   in ClusterConfig
       { clusterSeedNode = seedNode

@@ -37,35 +37,40 @@ module Database.Redis.Internal.Connector
   , withConnectionTimeoutSupervised
   ) where
 
-import           Control.Concurrent        (ThreadId, forkIOWithUnmask, throwTo)
-import           Control.Concurrent.STM    (TVar, atomically, check, newTVarIO,
-                                            orElse, readTVar, registerDelay,
-                                            retry, writeTVar)
-import           Control.Exception         (Exception (..), SomeAsyncException,
-                                            SomeException, mask, onException,
-                                            throwIO, try)
-import           Control.Monad             (void)
-import qualified Control.Monad.State       as State
-import           Data.ByteString           (ByteString)
-import qualified Data.ByteString.Char8     as BS8
-import           Data.IORef                (atomicModifyIORef', newIORef)
-import           Data.Maybe                (isNothing)
-import           Data.Typeable             (Typeable)
-import           Database.Redis.Client     (CleanupRegistrar, Client (abort),
-                                            ConnectionPhase (..),
-                                            ConnectionStatus (..), PhaseSetter)
-import           Database.Redis.Cluster    (NodeAddress (..))
-import           Database.Redis.Command    (ClientState (..),
-                                            CommandDescriptor (..),
-                                            CommandRoute (..),
-                                            RedisCommandClient (..),
-                                            executeCommandDescriptor)
-import qualified Database.Redis.Command    as RedisCommand
-import           Database.Redis.RedisError (RedisClientError (..),
-                                            RedisFailure (..),
-                                            redisFailureFromException,
-                                            redisFailureToException)
-import           Database.Redis.Resp       (RespData (..))
+import           Control.Concurrent              (ThreadId, forkIOWithUnmask,
+                                                  throwTo)
+import           Control.Concurrent.STM          (TVar, atomically, check,
+                                                  newTVarIO, orElse, readTVar,
+                                                  registerDelay, retry,
+                                                  writeTVar)
+import           Control.Exception               (Exception (..),
+                                                  SomeAsyncException,
+                                                  SomeException, mask,
+                                                  onException, throwIO, try)
+import           Control.Monad                   (void)
+import qualified Control.Monad.State             as State
+import           Data.ByteString                 (ByteString)
+import qualified Data.ByteString.Char8           as BS8
+import           Data.IORef                      (atomicModifyIORef', newIORef)
+import           Data.Maybe                      (isNothing)
+import           Data.Typeable                   (Typeable)
+import           Database.Redis.Client           (CleanupRegistrar,
+                                                  Client (abort),
+                                                  ConnectionPhase (..),
+                                                  ConnectionStatus (..),
+                                                  PhaseSetter)
+import           Database.Redis.Cluster          (NodeAddress (..))
+import           Database.Redis.Command          (CommandDescriptor (..),
+                                                  CommandRoute (..),
+                                                  executeCommandDescriptor)
+import qualified Database.Redis.Command          as RedisCommand
+import           Database.Redis.Command.Internal (ClientState (..),
+                                                  RedisCommandClient (..))
+import           Database.Redis.RedisError       (RedisClientError (..),
+                                                  RedisFailure (..),
+                                                  redisFailureFromException,
+                                                  redisFailureToException)
+import           Database.Redis.Resp             (RespData (..))
 
 -- | A function that creates a connected client for a given node address.
 -- Used throughout the cluster layer to establish connections on demand.

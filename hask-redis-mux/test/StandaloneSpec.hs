@@ -33,13 +33,13 @@ import           Database.Redis.Cluster.ConnectionPool (ConnectionPoolException 
 import           Database.Redis.Command                (ClientReplyModeUnsupported (..),
                                                         ClientReplyUncertainWrite (..),
                                                         ClientReplyValues (..),
-                                                        ClientState (..),
-                                                        RedisCommandClient (..),
                                                         RedisCommands (..),
                                                         encodeCommandBuilder,
                                                         runRedisCommandClient,
                                                         sendClientReplySkipAndCommand,
                                                         sendCommandWithoutReply)
+import           Database.Redis.Command.Internal       (ClientState (..),
+                                                        RedisCommandClient (..))
 import           Database.Redis.Internal.Multiplexer   (MultiplexerException (..))
 import           Database.Redis.Internal.MultiplexPool (MultiplexPoolException (..))
 import           Database.Redis.RedisError             (RedisClientError (..),
@@ -206,6 +206,31 @@ main = hspec $ do
       displayException (toException deadMultiplexer)
         `shouldBe` displayException deadMultiplexer
 
+  describe "isConnectionLost" $ do
+    it "is True for a transport failure from a lost connection" $
+      isConnectionLost deadMultiplexerError `shouldBe` True
+
+    it "is False for a client the caller closed" $
+      isConnectionLost (RedisLifecycleError RedisClientClosed) `shouldBe` False
+
+    it "is False for other failures" $ do
+      isConnectionLost (RedisTransportError $ toException $ userError "dns")
+        `shouldBe` False
+      isConnectionLost parseFailureError `shouldBe` False
+      isConnectionLost (RedisServerError "ERR boom") `shouldBe` False
+
+    it "tells a lost connection from a closed client" $ do
+      client <- createStandaloneClient
+        (const $ ResetConnected <$> newIORef 0)
+        (NodeAddress "127.0.0.1" 6379)
+      _ <- runStandaloneClient client (ping :: StandaloneCommandClient ByteString)
+      lost <- runStandaloneClient client (ping :: StandaloneCommandClient ByteString)
+      lost `shouldSatisfy` lostConnection
+      closeStandaloneClient client
+      closed <- runStandaloneClient client (ping :: StandaloneCommandClient ByteString)
+      closed `shouldBe` Left (RedisLifecycleError RedisClientClosed)
+      closed `shouldNotSatisfy` lostConnection
+
   describe "Failure classification across standalone runners" $ do
     it "runStandaloneClient reports a dead multiplexer as a transport failure" $ do
       (client, _, _, _) <- createCommandClient
@@ -267,7 +292,6 @@ main = hspec $ do
           config = StandaloneConfig
             { standaloneNodeAddress = NodeAddress "127.0.0.1" 6379
             , standaloneConnector = \_ -> throwIO failure :: IO (MockClient 'Connected)
-            , standaloneMultiplexerCount = 1
             , standaloneConnectionTimeout = 5
             , standaloneReconnect = Nothing
             }
@@ -284,7 +308,7 @@ main = hspec $ do
       first <- runStandaloneClient client (ping :: StandaloneCommandClient ByteString)
       first `shouldSatisfy` isTransportError
       later <- runStandaloneClient client (ping :: StandaloneCommandClient ByteString)
-      later `shouldBe` Left deadMultiplexerAfterFailure
+      later `shouldSatisfy` lostConnection
 
       closeStandaloneClient client
       closed <- runStandaloneClient client (ping :: StandaloneCommandClient ByteString)
@@ -315,7 +339,7 @@ main = hspec $ do
       failInFlight client conn0 >>= (`shouldSatisfy` isTransportError)
 
       later <- runStandaloneClient client (ping :: StandaloneCommandClient ByteString)
-      later `shouldBe` Left deadMultiplexerAfterFailure
+      later `shouldSatisfy` lostConnection
       readIORef (flakyAttempts server) `shouldReturn` 1
       closeStandaloneClient client
       readIORef (flakyCloseCount conn0) `shouldReturn` 1
@@ -449,7 +473,7 @@ main = hspec $ do
       readIORef (flakyAttempts server) `shouldReturn` 3
 
       later <- runStandaloneClient client (ping :: StandaloneCommandClient ByteString)
-      later `shouldBe` Left deadMultiplexerAfterFailure
+      later `shouldSatisfy` lostConnection
       readIORef (flakyAttempts server) `shouldReturn` 3
 
       closeStandaloneClient client
@@ -768,10 +792,9 @@ deadMultiplexer = MultiplexerDead "boom"
 deadMultiplexerError :: RedisClientError
 deadMultiplexerError = RedisTransportError $ toException deadMultiplexer
 
--- | What every call after a transport failure observes from the multiplexer.
-deadMultiplexerAfterFailure :: RedisClientError
-deadMultiplexerAfterFailure =
-  RedisTransportError $ toException $ MultiplexerDead "Multiplexer destroyed"
+-- | Whether a call failed because the client lost its connection.
+lostConnection :: Either RedisClientError a -> Bool
+lostConnection = either isConnectionLost (const False)
 
 parseFailure :: MultiplexerException
 parseFailure = MultiplexerParseError "bad frame"
@@ -793,7 +816,6 @@ flakyConfig
 flakyConfig connector policy = StandaloneConfig
   { standaloneNodeAddress = NodeAddress "127.0.0.1" 6379
   , standaloneConnector = connector
-  , standaloneMultiplexerCount = 1
   , standaloneConnectionTimeout = 5
   , standaloneReconnect = policy
   }
@@ -839,7 +861,6 @@ mockConfig = do
         { standaloneNodeAddress = NodeAddress "127.0.0.1" 6379
         , standaloneConnector =
             const $ return $ MockConnected closeCount replies sent sentEvent
-        , standaloneMultiplexerCount = 1
         , standaloneConnectionTimeout = 5
         , standaloneReconnect = Nothing
         }

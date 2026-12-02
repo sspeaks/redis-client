@@ -12,7 +12,6 @@ module ClusterFiller
 import           Control.Concurrent                 (threadDelay)
 import           Control.Exception                  (bracket, throwIO)
 import           Control.Monad                      (unless, when)
-import qualified Control.Monad.State                as State
 import qualified Data.ByteString                    as BS
 import qualified Data.ByteString.Builder            as Builder
 import           Data.ByteString.Char8              (ByteString)
@@ -37,9 +36,10 @@ import           Database.Redis.Cluster.Client      (ClusterClient,
                                                      connectClusterNode)
 import           Database.Redis.Cluster.SlotMapping (slotMappings)
 import           Database.Redis.Command             (ClientReplyValues (..),
-                                                     ClientState (..),
-                                                     RedisCommandClient (unRedisCommandClient),
-                                                     RedisCommands (..))
+                                                     RedisClientError (..),
+                                                     RedisCommands (..),
+                                                     runRedisCommandClient)
+import           Database.Redis.Command.Internal    (ClientState (..))
 import           Database.Redis.Connector           (Connector)
 import           Database.Redis.Resp                (RespData)
 import           Filler                             (sendChunkedFill)
@@ -225,9 +225,11 @@ fillNodeWithDataWithTimeout timeoutSeconds conn slots mbToFill baseSeed threadId
           return ()
 
     result <- timeout (timeoutSeconds * 1000000) $
-      State.evalStateT (unRedisCommandClient fillAction) clientState
+      runRedisCommandClient clientState fillAction
     case result of
-      Just _  -> pure ()
+      Just (Right ()) -> pure ()
+      Just (Left (RedisTransportError cause)) -> throwIO cause
+      Just (Left failure) -> throwIO failure
       Nothing -> throwIO $ userError $
         "Cluster fill worker timed out after " ++ show timeoutSeconds
           ++ " seconds (thread " ++ show threadIdx ++ ")"

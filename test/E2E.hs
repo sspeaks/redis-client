@@ -2,49 +2,52 @@
 
 module Main where
 
-import           AppConfig                  (RunState (..),
-                                             runCommandsAgainstPlaintextHost)
-import           Control.Concurrent         (threadDelay)
-import           Control.Exception          (IOException, evaluate, finally,
-                                             try)
-import           Control.Monad              (void)
-import qualified Control.Monad.State        as State
-import           Data.Attoparsec.ByteString (parseOnly)
-import qualified Data.ByteString            as BS
-import qualified Data.ByteString.Builder    as Builder
-import qualified Data.ByteString.Char8      as BS8
-import           Data.List                  (isInfixOf)
-import           Database.Redis.Client      (Client (..), PlainTextClient)
-import           Database.Redis.Command     (ClientReplyValues (..),
-                                             ClientState (..),
-                                             GeoRadiusFlag (..),
-                                             GeoSearchBy (..),
-                                             GeoSearchFrom (..),
-                                             GeoSearchOption (..), GeoUnit (..),
-                                             RedisClientError (..),
-                                             RedisCommandClient,
-                                             RedisCommands (..), parseManyWith,
-                                             sendClientReplySkipAndCommand,
-                                             sendCommandWithoutReply)
-import           Database.Redis.Resp        (Encodable (encode), RespData (..),
-                                             parseRespData)
-import           E2EHelpers                 (cleanupProcess, drainHandle,
-                                             getRedisClientPath,
-                                             waitForSubstring)
-import           System.Environment         (getEnvironment)
-import           System.Exit                (ExitCode (..))
-import           System.IO                  (BufferMode (LineBuffering), hClose,
-                                             hFlush, hGetContents, hPutStrLn,
-                                             hSetBuffering)
-import           System.Process             (CreateProcess (..),
-                                             StdStream (CreatePipe), proc,
-                                             readCreateProcessWithExitCode,
-                                             waitForProcess, withCreateProcess)
-import           System.Timeout             (timeout)
-import           Test.Hspec                 (beforeAll_, before_, describe,
-                                             expectationFailure, hspec, it,
-                                             shouldBe, shouldNotBe,
-                                             shouldReturn, shouldSatisfy)
+import           AppConfig                       (RunState (..),
+                                                  runCommandsAgainstPlaintextHost)
+import           Control.Concurrent              (threadDelay)
+import           Control.Exception               (IOException, evaluate,
+                                                  finally, try)
+import           Control.Monad                   (void)
+import qualified Control.Monad.State             as State
+import           Data.Attoparsec.ByteString      (parseOnly)
+import qualified Data.ByteString                 as BS
+import qualified Data.ByteString.Builder         as Builder
+import qualified Data.ByteString.Char8           as BS8
+import           Data.List                       (isInfixOf)
+import           Database.Redis.Client           (Client (..), PlainTextClient)
+import           Database.Redis.Command          (ClientReplyValues (..),
+                                                  GeoRadiusFlag (..),
+                                                  GeoSearchBy (..),
+                                                  GeoSearchFrom (..),
+                                                  GeoSearchOption (..),
+                                                  GeoUnit (..),
+                                                  RedisClientError (..),
+                                                  RedisCommandClient,
+                                                  RedisCommands (..),
+                                                  sendClientReplySkipAndCommand,
+                                                  sendCommandWithoutReply)
+import           Database.Redis.Command.Internal (ClientState (..),
+                                                  parseManyWith)
+import           Database.Redis.Resp             (Encodable (encode),
+                                                  RespData (..), parseRespData)
+import           E2EHelpers                      (cleanupProcess, drainHandle,
+                                                  getRedisClientPath,
+                                                  waitForSubstring)
+import           System.Environment              (getEnvironment)
+import           System.Exit                     (ExitCode (..))
+import           System.IO                       (BufferMode (LineBuffering),
+                                                  hClose, hFlush, hGetContents,
+                                                  hPutStrLn, hSetBuffering)
+import           System.Process                  (CreateProcess (..),
+                                                  StdStream (CreatePipe), proc,
+                                                  readCreateProcessWithExitCode,
+                                                  waitForProcess,
+                                                  withCreateProcess)
+import           System.Timeout                  (timeout)
+import           Test.Hspec                      (beforeAll_, before_, describe,
+                                                  expectationFailure, hspec, it,
+                                                  shouldBe, shouldNotBe,
+                                                  shouldReturn, shouldSatisfy)
 
 runRedisAction :: RedisCommandClient PlainTextClient a -> IO a
 runRedisAction = runCommandsAgainstPlaintextHost (RunState

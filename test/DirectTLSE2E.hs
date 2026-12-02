@@ -34,12 +34,12 @@ import           Database.Redis.Cluster.Client         (ClusterClient,
                                                         refreshTopology,
                                                         runClusterCommandClient)
 import           Database.Redis.Cluster.ConnectionPool (PoolConfig (..))
-import           Database.Redis.Command                (ClientState (..),
-                                                        RedisCommandClient (..),
+import           Database.Redis.Command                (RedisCommandClient,
                                                         RedisCommands (..),
-                                                        encodeCommand,
-                                                        parseWith, showBS,
-                                                        unRedisCommandClient)
+                                                        encodeCommand)
+import           Database.Redis.Command.Internal       (ClientState (..),
+                                                        RedisCommandClient (..),
+                                                        parseWith, showBS)
 import           Database.Redis.Connector              (clusterTLSConnector,
                                                         connectPlaintext,
                                                         connectTLS)
@@ -211,8 +211,6 @@ createTLSCluster =
       , clusterPoolConfig = PoolConfig
           { maxConnectionsPerNode = 2
           , connectionTimeout = 5
-          , maxRetries = 3
-          , useTLS = True
           }
       , clusterMaxRetries = 3
       , clusterRetryDelay = 100000

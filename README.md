@@ -304,9 +304,7 @@ main = do
   print (result :: Either RedisClientError (Maybe ByteString))
 ```
 
-Set `standaloneMultiplexerCount` to control how many multiplexed connections
-the client creates, and `standaloneConnectionTimeout` to change the 5-second
-connect deadline. For TLS connections, update `standaloneConnector` to
+Set `standaloneConnectionTimeout` to change the 5-second connect deadline. For TLS connections, update `standaloneConnector` to
 `clusterTLSConnector "redis.example.com"`.
 Library callers that issue `AUTH` directly are responsible for choosing a TLS
 connector; the CLI enforces the credentialed-plaintext policy because it owns
@@ -343,8 +341,6 @@ main = do
       , clusterPoolConfig = PoolConfig
           { maxConnectionsPerNode = 2
           , connectionTimeout = 5
-          , maxRetries = 3
-          , useTLS = False
           }
       , clusterMaxRetries = 3
       , clusterRetryDelay = 100000
@@ -359,8 +355,8 @@ cluster routing/retry failures, and lifecycle failures. Transport and nested
 retry causes remain structured rather than being converted to strings.
 Asynchronous cancellation is rethrown rather than returned as `Left`. This
 replaces the previous throwing/`MonadFail` runner behavior and the separate
-`Either ClusterError` contract; `ClusterError` remains only as a deprecated
-migration alias.
+`Either ClusterError` contract; `ClusterError` was removed in hask-redis-mux
+0.3.0.0.
 
 ### Using it in an application
 

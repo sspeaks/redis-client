@@ -4,18 +4,23 @@
 
 module Main where
 
-import           Control.Concurrent     (threadDelay)
-import           Control.Exception      (SomeException, bracket, throwIO, try)
-import           Control.Monad.IO.Class (liftIO)
-import qualified Control.Monad.State    as State
-import qualified Data.ByteString        as BS
-import qualified Data.ByteString.Char8  as BS8
-import qualified Data.ByteString.Lazy   as LBS
-import           Data.IORef             (IORef, atomicModifyIORef', newIORef,
-                                         readIORef)
-import qualified Data.Map.Strict        as Map
+import           Control.Concurrent              (threadDelay)
+import           Control.Exception               (SomeException, bracket,
+                                                  throwIO, try)
+import           Control.Monad.IO.Class          (liftIO)
+import qualified Control.Monad.State             as State
+import qualified Data.ByteString                 as BS
+import qualified Data.ByteString.Char8           as BS8
+import qualified Data.ByteString.Lazy            as LBS
+import           Data.IORef                      (IORef, atomicModifyIORef',
+                                                  newIORef, readIORef)
+import qualified Data.Map.Strict                 as Map
 import           Database.Redis
-import           Database.Redis.Cluster (calculateSlot, findNodeAddressForSlot)
+import           Database.Redis.Cluster          (calculateSlot,
+                                                  findNodeAddressForSlot)
+import           Database.Redis.Command.Internal (ClientState (..),
+                                                  RedisCommandClient (..),
+                                                  parseWith)
 import           Test.Hspec
 
 defaultPassword :: ByteString
@@ -36,8 +41,6 @@ testClusterConfig = ClusterConfig
   , clusterPoolConfig = PoolConfig
       { maxConnectionsPerNode = 2
       , connectionTimeout = 10
-      , maxRetries = 3
-      , useTLS = False
       }
   , clusterMaxRetries = 5
   , clusterRetryDelay = 100000

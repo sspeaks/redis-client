@@ -1,6 +1,5 @@
 {-# LANGUAGE DataKinds         #-}
 {-# LANGUAGE OverloadedStrings #-}
-{-# LANGUAGE PatternSynonyms   #-}
 
 module LibraryE2E.TopologyTests (spec) where
 
@@ -14,11 +13,12 @@ import           Database.Redis.Client         (PlainTextClient)
 import           Database.Redis.Cluster        (ClusterNode (..), NodeRole (..),
                                                 findNodeForSlot, topologyNodes,
                                                 topologyUpdateTime)
-import           Database.Redis.Cluster.Client (ClusterClient, ClusterError,
+import           Database.Redis.Cluster.Client (ClusterClient,
+                                                RedisClientError (..),
+                                                RedisClusterFailure (..),
                                                 closeClusterClient,
                                                 clusterTopologySnapshot,
                                                 executeKeyedClusterCommand,
-                                                pattern MaxRetriesExceeded,
                                                 refreshTopology)
 import           Database.Redis.Resp           (RespData (..))
 import           System.Timeout                (timeout)
@@ -128,8 +128,8 @@ assertBoundedOutage client key = do
   case result of
     Nothing ->
       expectationFailure "Stopped-node command exceeded the 10-second bound"
-    Just (Left (MaxRetriesExceeded _)) ->
+    Just (Left (RedisClusterError (RedisRetryExhausted _ _))) ->
       return ()
     Just other ->
-      expectationFailure $ "Expected MaxRetriesExceeded for stopped-node slot, got "
+      expectationFailure $ "Expected retry exhaustion for stopped-node slot, got "
         ++ show other

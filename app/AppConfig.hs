@@ -12,23 +12,24 @@ module AppConfig
   , runCommandsAgainstPlaintextHost
   ) where
 
-import           Control.Exception             (bracket)
-import qualified Control.Monad.State           as State
-import           CredentialConfig              (resolveRedisPassword)
-import qualified Data.ByteString               as BS
-import qualified Data.ByteString.Char8         as BS8
-import           Data.Maybe                    (fromMaybe)
-import           Database.Redis.Client         (Client (..),
-                                                ConnectionStatus (..),
-                                                PlainTextClient, TLSClient)
-import           Database.Redis.Cluster        (NodeAddress (..))
-import           Database.Redis.Cluster.Client (ClusterAuthentication (..))
-import           Database.Redis.Command        (ClientState (..),
-                                                RedisCommandClient (..))
-import           Database.Redis.Connector      (clusterPlaintextConnector,
-                                                clusterTLSConnector,
-                                                connectNode)
-import           System.IO                     (hPutStrLn, stderr)
+import           Control.Exception               (bracket, throwIO)
+import           CredentialConfig                (resolveRedisPassword)
+import qualified Data.ByteString                 as BS
+import qualified Data.ByteString.Char8           as BS8
+import           Data.Maybe                      (fromMaybe)
+import           Database.Redis.Client           (Client (..),
+                                                  ConnectionStatus (..),
+                                                  PlainTextClient, TLSClient)
+import           Database.Redis.Cluster          (NodeAddress (..))
+import           Database.Redis.Cluster.Client   (ClusterAuthentication (..))
+import           Database.Redis.Command          (RedisClientError (..),
+                                                  RedisCommandClient,
+                                                  runRedisCommandClient)
+import           Database.Redis.Command.Internal (ClientState (..))
+import           Database.Redis.Connector        (clusterPlaintextConnector,
+                                                  clusterTLSConnector,
+                                                  connectNode)
+import           System.IO                       (hPutStrLn, stderr)
 
 data RunState = RunState
   { host                       :: String,
@@ -131,18 +132,28 @@ connectionDeadlineSeconds = 300
 
 runCommandsAgainstTLSHost :: RunState -> RedisCommandClient TLSClient a -> IO a
 runCommandsAgainstTLSHost st action = do
-  bracket (connectTLSHost st) close $ \client -> do
-    State.evalStateT
-      (unRedisCommandClient action)
-      (ClientState client BS.empty)
+  bracket (connectTLSHost st) close $ \client ->
+    runCommandsOn client action
 
 runCommandsAgainstPlaintextHost :: RunState -> RedisCommandClient PlainTextClient a -> IO a
 runCommandsAgainstPlaintextHost st action = do
   enforcePlaintextAuthenticationPolicy st
   bracket (connectPlaintextHost st) close
-    $ \client -> State.evalStateT
-        (unRedisCommandClient action)
-        (ClientState client BS.empty)
+    $ \client -> runCommandsOn client action
+
+-- | Run a command program on one connection and rethrow its failure. A
+-- transport failure rethrows its original cause.
+runCommandsOn
+  :: (Client client)
+  => client 'Connected
+  -> RedisCommandClient client a
+  -> IO a
+runCommandsOn client action =
+  runRedisCommandClient (ClientState client BS.empty) action
+    >>= either rethrow pure
+  where
+    rethrow (RedisTransportError cause) = throwIO cause
+    rethrow failure                     = throwIO failure
 
 connectTLSHost :: RunState -> IO (TLSClient 'Connected)
 connectTLSHost st =

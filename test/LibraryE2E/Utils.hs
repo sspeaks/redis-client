@@ -41,12 +41,12 @@ import           Database.Redis.Cluster.Client         (ClusterClient,
                                                         forEachMaster,
                                                         runClusterCommandClient)
 import           Database.Redis.Cluster.ConnectionPool (PoolConfig (..))
-import           Database.Redis.Command                (ClientState (..),
-                                                        RedisCommandClient (..),
+import           Database.Redis.Command                (RedisCommandClient,
                                                         RedisCommands (..),
-                                                        encodeCommand,
-                                                        parseWith,
-                                                        unRedisCommandClient)
+                                                        encodeCommand)
+import           Database.Redis.Command.Internal       (ClientState (..),
+                                                        RedisCommandClient (..),
+                                                        parseWith)
 import           Database.Redis.Connector              (Connector,
                                                         clusterPlaintextConnector)
 import           Database.Redis.Resp                   (RespData (..))
@@ -65,8 +65,6 @@ defaultPoolConfig :: PoolConfig
 defaultPoolConfig = PoolConfig
   { maxConnectionsPerNode = 4
   , connectionTimeout     = 5000
-  , maxRetries            = 3
-  , useTLS = False
   }
 
 -- | Default cluster config for tests

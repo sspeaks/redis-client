@@ -2,6 +2,76 @@
 
 ## 0.3.0.0 -- Unreleased
 
+*   **Breaking: supported modules are separated from internal ones (ADR-0010)**
+    *   The main library re-exports only supported modules, which follow the
+        PVP. Modules with `Internal` in their name carry no stability promise
+        and are available only from the new public sub-library
+        `hask-redis-mux:internal`. Add `hask-redis-mux:internal` to
+        `build-depends` if you need them.
+    *   `Database.Redis.Internal.Multiplexer` and
+        `Database.Redis.Internal.MultiplexPool` are no longer re-exported by
+        the main library; depend on `hask-redis-mux:internal` instead.
+    *   The `hask-redis-mux:cluster` sub-library is now private. Replace a
+        dependency on it with `hask-redis-mux` for the supported modules and
+        `hask-redis-mux:internal` for the `Internal` ones.
+    *   `Database.Redis.Cluster.Client`:
+        *   Removed `ClusterError` and its pattern synonyms `MovedError`,
+            `AskError`, `ClusterDownError`, `TryAgainError`,
+            `CrossSlotError`, `RedisCommandError`, `MaxRetriesExceeded`,
+            `TopologyError`, `ConnectionError`, `ConnectionTimeoutError`,
+            `ClusterAuthenticationError` and `ClusterClientClosed`. Use
+            `RedisClientError` and match its constructors directly:
+            `RedisClusterError (RedisMoved slot host port)`,
+            `RedisClusterError (RedisAsk slot host port)`,
+            `RedisClusterError (RedisClusterDown message)`,
+            `RedisClusterError (RedisTryAgain message)`,
+            `RedisClusterError (RedisCrossSlot message)`,
+            `RedisServerError message`,
+            `RedisClusterError (RedisRetryExhausted attempts lastError)`,
+            `RedisClusterError (RedisTopologyFailure message)`,
+            `RedisTransportError cause` (for connection, setup-timeout and
+            cluster-authentication failures; recover the cause with
+            `fromException`) and
+            `RedisLifecycleError RedisClientClosed`.
+        *   Moved `executeKeyedClusterCommandUsingDelay` and
+            `executeKeylessClusterCommandUsingDelay` to
+            `Database.Redis.Cluster.Internal.ClientImplementation`. Use
+            `executeKeyedClusterCommand` and `executeKeylessClusterCommand`.
+        *   Moved `RedirectionInfo (..)` and `parseRedirectionError` to
+            `Database.Redis.Cluster.Internal.ClientImplementation`.
+            `forwardClusterFrame` stays supported and handles redirects for
+            protocol adapters.
+    *   `Database.Redis.Command`:
+        *   `RedisCommandClient` is abstract: its constructor and
+            `unRedisCommandClient` are no longer exported. Run a program with
+            `runRedisCommandClient`. `ClientState` is exported without its
+            constructor.
+        *   Moved the `ClientState` constructor, the `RedisCommandClient`
+            constructor and `unRedisCommandClient`, `wrapInRay`, `showBS`,
+            `parseWith`, `parseManyWith`, `encodeSetBuilder` and
+            `encodeGetBuilder` to the new module
+            `Database.Redis.Command.Internal`. Use `encodeCommand` or
+            `encodeCommandBuilder` to encode a command.
+        *   Removed `geoRadiusFlagToList`, `geoSearchFromToList`,
+            `geoSearchByToList` and `geoSearchOptionToList`. The geo commands
+            take the flag types directly.
+    *   Configuration:
+        *   Removed `standaloneMultiplexerCount` from `StandaloneConfig`. It
+            was never read; a standalone client has one multiplexer.
+        *   Removed `maxRetries` from `PoolConfig`. It was never read; set
+            `clusterMaxRetries` in `ClusterConfig`.
+        *   Removed `useTLS` from `PoolConfig`. It only chose the phase a
+            setup timeout reported. The new `Client` method
+            `connectionSetupPhase` supplies it per transport:
+            `TLSConnectionSetup` for `TLSClient`, `PlaintextConnectionSetup`
+            for `PlainTextClient`, and `ConnectorSetup` by default.
+    *   `Database.Redis` no longer re-exports `reconnectBackoffDelays`; import
+        it from `Database.Redis.Standalone`.
+    *   New `isConnectionLost :: RedisClientError -> Bool`, exported from
+        `Database.Redis.Standalone` and `Database.Redis`, tells a command that
+        failed because the connection was lost from one on a client the caller
+        closed (`RedisClientClosed`). Use it instead of matching the internal
+        `MultiplexerDead` cause.
 *   **Breaking: commands return their natural result types**
     *   Every `RedisCommands` method, and every command in
         `Database.Redis.Env`, now returns one fixed type that matches its

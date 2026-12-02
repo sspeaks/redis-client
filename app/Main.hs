@@ -53,9 +53,9 @@ import           Database.Redis.Cluster                (ClusterNode (..),
                                                         calculateSlot,
                                                         findNodeAddressForSlot,
                                                         topologyNodes)
-import           Database.Redis.Command                (ClientState (ClientState),
-                                                        RedisCommandClient,
-                                                        RedisCommands (..),
+import           Database.Redis.Command                (RedisCommandClient,
+                                                        RedisCommands (..))
+import           Database.Redis.Command.Internal       (ClientState (ClientState),
                                                         encodeGetBuilder,
                                                         encodeSetBuilder,
                                                         parseWith)

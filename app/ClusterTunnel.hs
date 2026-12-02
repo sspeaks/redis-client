@@ -26,55 +26,79 @@ module ClusterTunnel
   , parsePinnedResponses
   ) where
 
-import           Control.Concurrent            (MVar, forkIO, newEmptyMVar,
-                                                putMVar, takeMVar)
-import           Control.Concurrent.Async      (cancel, waitCatch,
-                                                waitEitherCatch, withAsync)
-import           Control.Exception             (SomeException, bracket, finally,
-                                                throwIO, try)
-import           Control.Monad                 (forever, void, when)
-import qualified Data.ByteString               as BS
-import qualified Data.ByteString.Builder       as Builder
-import qualified Data.ByteString.Char8         as BS8
-import qualified Data.ByteString.Lazy          as LBS
-import           Data.Char                     (toUpper)
-import           Data.Either                   (isRight)
-import           Data.Foldable                 (toList)
-import           Data.IORef                    (IORef, atomicModifyIORef',
-                                                newIORef, readIORef)
-import           Data.List                     (foldl')
-import qualified Data.Map.Strict               as Map
-import           Data.Sequence                 ((|>))
-import qualified Data.Sequence                 as Seq
-import           Database.Redis.Client         (Client (..),
-                                                ConnectionStatus (..))
-import           Database.Redis.Cluster        (NodeAddress (..))
-import           Database.Redis.Cluster.Client (ClusterClient,
-                                                RedirectionInfo (..),
-                                                clusterMasterAddresses,
-                                                connectClusterNode,
-                                                forwardClusterFrame,
-                                                parseRedirectionError)
-import           Database.Redis.Resp           (DecodeError (..),
-                                                DecodeLimit (..), Decoder,
-                                                Encodable (encode),
-                                                RespData (..), RespFrame (..),
-                                                feedDecoder, finishDecoder,
-                                                newDecoder, renderDecodeError,
-                                                respFrameGrammar,
-                                                respValueGrammar)
-import           Network.Socket                (Family (..), SockAddr (..),
-                                                Socket, SocketOption (..),
-                                                SocketType (..), bind,
-                                                defaultProtocol, listen,
-                                                setSocketOption, socket,
-                                                tupleToHostAddress)
-import qualified Network.Socket                as S
-import           Network.Socket.ByteString     (recv, sendAll)
-import           System.IO                     (BufferMode (LineBuffering),
-                                                hFlush, hSetBuffering, stdout)
-import           System.Timeout                (timeout)
-import           Text.Printf                   (printf)
+import           Control.Concurrent                                   (MVar,
+                                                                       forkIO,
+                                                                       newEmptyMVar,
+                                                                       putMVar,
+                                                                       takeMVar)
+import           Control.Concurrent.Async                             (cancel,
+                                                                       waitCatch,
+                                                                       waitEitherCatch,
+                                                                       withAsync)
+import           Control.Exception                                    (SomeException,
+                                                                       bracket,
+                                                                       finally,
+                                                                       throwIO,
+                                                                       try)
+import           Control.Monad                                        (forever,
+                                                                       void,
+                                                                       when)
+import qualified Data.ByteString                                      as BS
+import qualified Data.ByteString.Builder                              as Builder
+import qualified Data.ByteString.Char8                                as BS8
+import qualified Data.ByteString.Lazy                                 as LBS
+import           Data.Char                                            (toUpper)
+import           Data.Either                                          (isRight)
+import           Data.Foldable                                        (toList)
+import           Data.IORef                                           (IORef,
+                                                                       atomicModifyIORef',
+                                                                       newIORef,
+                                                                       readIORef)
+import           Data.List                                            (foldl')
+import qualified Data.Map.Strict                                      as Map
+import           Data.Sequence                                        ((|>))
+import qualified Data.Sequence                                        as Seq
+import           Database.Redis.Client                                (Client (..),
+                                                                       ConnectionStatus (..))
+import           Database.Redis.Cluster                               (NodeAddress (..))
+import           Database.Redis.Cluster.Client                        (ClusterClient,
+                                                                       clusterMasterAddresses,
+                                                                       connectClusterNode,
+                                                                       forwardClusterFrame)
+import           Database.Redis.Cluster.Internal.ClientImplementation (RedirectionInfo (..),
+                                                                       parseRedirectionError)
+import           Database.Redis.Resp                                  (DecodeError (..),
+                                                                       DecodeLimit (..),
+                                                                       Decoder,
+                                                                       Encodable (encode),
+                                                                       RespData (..),
+                                                                       RespFrame (..),
+                                                                       feedDecoder,
+                                                                       finishDecoder,
+                                                                       newDecoder,
+                                                                       renderDecodeError,
+                                                                       respFrameGrammar,
+                                                                       respValueGrammar)
+import           Network.Socket                                       (Family (..),
+                                                                       SockAddr (..),
+                                                                       Socket,
+                                                                       SocketOption (..),
+                                                                       SocketType (..),
+                                                                       bind,
+                                                                       defaultProtocol,
+                                                                       listen,
+                                                                       setSocketOption,
+                                                                       socket,
+                                                                       tupleToHostAddress)
+import qualified Network.Socket                                       as S
+import           Network.Socket.ByteString                            (recv,
+                                                                       sendAll)
+import           System.IO                                            (BufferMode (LineBuffering),
+                                                                       hFlush,
+                                                                       hSetBuffering,
+                                                                       stdout)
+import           System.Timeout                                       (timeout)
+import           Text.Printf                                          (printf)
 
 data PinnedProxyLogMode
   = PinnedProxyLifecycleOnly

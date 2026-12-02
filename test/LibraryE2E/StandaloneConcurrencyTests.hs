@@ -14,8 +14,8 @@ import qualified Data.Map.Strict                       as Map
 import           Database.Redis.Client                 (PlainTextClient)
 import           Database.Redis.Cluster                (NodeAddress (..))
 import           Database.Redis.Command                (RedisCommands (..),
-                                                        encodeCommandBuilder,
-                                                        showBS)
+                                                        encodeCommandBuilder)
+import           Database.Redis.Command.Internal       (showBS)
 import           Database.Redis.Connector              (clusterPlaintextConnector)
 import           Database.Redis.Internal.MultiplexPool (MultiplexPool,
                                                         closeMultiplexPool,

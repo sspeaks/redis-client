@@ -3,6 +3,7 @@
 {-# LANGUAGE GADTs             #-}
 {-# LANGUAGE LambdaCase        #-}
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE ViewPatterns      #-}
 
 module Main (main) where
 
@@ -64,11 +65,15 @@ import           Database.Redis.Cluster.ConnectionPool                (PoolConfi
                                                                        createPool)
 import           Database.Redis.Cluster.Internal.ClientImplementation (ClusterClient (..),
                                                                        RawClusterRoute (..),
+                                                                       RedirectionInfo (..),
                                                                        assembleClusterClient,
                                                                        createClusterClientWithFactories,
+                                                                       executeKeyedClusterCommandUsingDelay,
+                                                                       executeKeylessClusterCommandUsingDelay,
                                                                        executeRawClusterCommand,
                                                                        executeRawClusterCommandUsingDelay,
                                                                        forwardClusterFrameWith,
+                                                                       parseRedirectionError,
                                                                        runClusterCommandClientUsingDelay)
 import           Database.Redis.Cluster.Internal.Topology             (applyMoved,
                                                                        commitRefresh,
@@ -219,19 +224,19 @@ spec = do
             other                                                  -> other
         ordinary message =
           classify (RespError message)
-            `shouldReturn` Left (RedisCommandError message)
+            `shouldReturn` Left (RedisServerError message)
 
     it "classifies all supported Redis Cluster error tokens" $ do
       classify (RespError "MOVED 3999 127.0.0.1:6381")
-        `shouldReturn` Left (MovedError 3999 $ NodeAddress "127.0.0.1" 6381)
+        `shouldReturn` Left (RedisClusterError $ RedisMoved 3999 "127.0.0.1" 6381)
       classify (RespError "ASK 3999 127.0.0.1:6381")
-        `shouldReturn` Left (AskError 3999 $ NodeAddress "127.0.0.1" 6381)
+        `shouldReturn` Left (RedisClusterError $ RedisAsk 3999 "127.0.0.1" 6381)
       classify (RespError "TRYAGAIN Slot is migrating")
-        `shouldReturn` Left (TryAgainError "TRYAGAIN Slot is migrating")
+        `shouldReturn` Left (RedisClusterError $ RedisTryAgain "TRYAGAIN Slot is migrating")
       classify (RespError "CLUSTERDOWN The cluster is down")
-        `shouldReturn` Left (ClusterDownError "CLUSTERDOWN The cluster is down")
+        `shouldReturn` Left (RedisClusterError $ RedisClusterDown "CLUSTERDOWN The cluster is down")
       classify (RespError "CROSSSLOT Keys do not hash to one slot")
-        `shouldReturn` Left (CrossSlotError "CROSSSLOT Keys do not hash to one slot")
+        `shouldReturn` Left (RedisClusterError $ RedisCrossSlot "CROSSSLOT Keys do not hash to one slot")
 
     it "requires an exact case-sensitive token boundary" $
       mapM_ ordinary
@@ -265,60 +270,19 @@ spec = do
         ] $ \response ->
           classify response `shouldReturn` Right response
 
-  describe "ClusterError types" $ do
-    it "creates MovedError correctly" $ do
-      let err = MovedError 3999 (NodeAddress "127.0.0.1" 6381)
-      show err `shouldContain` "RedisMoved"
-      show err `shouldContain` "3999"
-
-    it "creates AskError correctly" $ do
-      let err = AskError 3999 (NodeAddress "127.0.0.1" 6381)
-      show err `shouldContain` "RedisAsk"
-      show err `shouldContain` "3999"
-
-    it "creates ClusterDownError correctly" $ do
-      let err = ClusterDownError "Cluster is down"
-      show err `shouldContain` "RedisClusterDown"
-      show err `shouldContain` "Cluster is down"
-
-    it "creates TryAgainError correctly" $ do
-      let err = TryAgainError "Try again later"
-      show err `shouldContain` "RedisTryAgain"
-
-    it "creates CrossSlotError correctly" $ do
-      let err = CrossSlotError "Keys in request don't hash to the same slot"
-      show err `shouldContain` "RedisCrossSlot"
-
-    it "creates MaxRetriesExceeded correctly" $ do
-      let err = MaxRetriesExceeded "Max retries (3) exceeded"
-      show err `shouldContain` "RedisRetryExhausted"
-      show err `shouldContain` "3"
-
-    it "creates TopologyError correctly" $ do
-      let err = TopologyError "No node found for slot 3999"
-      show err `shouldContain` "RedisTopologyFailure"
-
-    it "creates ConnectionError correctly" $ do
-      let err = ConnectionError "Connection timeout"
-      show err `shouldContain` "Redis transport failure"
-
-    it "creates ConnectionTimeoutError without credentials" $ do
+  describe "RedisClientError rendering" $
+    it "renders a connection setup timeout without credentials" $ do
       let timeoutError =
             ConnectionSetupTimeout PlaintextConnectionSetup node1 5
-          err = ConnectionTimeoutError timeoutError
+          err = RedisTransportError $ toException timeoutError
       show err `shouldContain` "PlaintextConnectionSetup"
       show err `shouldContain` "127.0.0.1"
-
-    it "creates ClusterClientClosed correctly" $ do
-      ClusterClientClosed `shouldBe` ClusterClientClosed
 
   describe "ClusterConfig" $ do
     it "creates valid cluster config" $ do
       let poolConfig = PoolConfig
             { maxConnectionsPerNode = 1,
-              connectionTimeout = 5000,
-              maxRetries = 3,
-              useTLS = False
+              connectionTimeout = 5000
             }
           config = ClusterConfig
             { clusterSeedNode = NodeAddress "127.0.0.1" 7000,
@@ -457,8 +421,6 @@ testPoolConfig :: PoolConfig
 testPoolConfig = PoolConfig
   { maxConnectionsPerNode = 1
   , connectionTimeout     = 5000
-  , maxRetries            = 3
-  , useTLS                = False
   }
 
 testClusterConfig :: ClusterConfig
@@ -689,7 +651,7 @@ clusterLifecycleSpec = describe "Cluster client lifecycle" $ do
           , FakeCall node1 SessionChannel ["CLUSTER", "SLOTS"]
           ]
 
-  it "returns a connection refresh validation failure as TopologyError without retrying" $
+  it "returns a connection refresh validation failure as RedisTopologyFailure without retrying" $
     withFakeCluster testClusterConfig (mkTopology node1)
       [ onNode node1 ["GET", "key"]
           [transportFailure "injected command connection failure"]
@@ -697,11 +659,11 @@ clusterLifecycleSpec = describe "Cluster client lifecycle" $ do
       ] $ \fake client -> do
         outcome <- executeKeyedClusterCommandUsingDelay noDelay client "key" ["GET", "key"]
         case outcome of
-          Left (TopologyError err) ->
+          Left (RedisClusterError (RedisTopologyFailure err)) ->
             err `shouldContain` "does not cover slot 101"
           other ->
             expectationFailure $
-              "Expected immediate TopologyError after connection refresh, got: "
+              "Expected immediate RedisTopologyFailure after connection refresh, got: "
                 ++ show other
         fakeCalls fake `shouldReturn`
           [ FakeCall node1 FrameChannel ["GET", "key"]
@@ -736,9 +698,9 @@ clusterLifecycleSpec = describe "Cluster client lifecycle" $ do
 
     keyless <- executeKeylessClusterCommand client
       rawPing
-    keyless `shouldBe` Left ClusterClientClosed
+    keyless `shouldBe` Left (RedisLifecycleError RedisClientClosed)
     keyed <- executeKeyedClusterCommand client "key" ["GET", "key"]
-    keyed `shouldBe` Left ClusterClientClosed
+    keyed `shouldBe` Left (RedisLifecycleError RedisClientClosed)
     readIORef connectionCount `shouldReturn` 1
     readIORef closeCount `shouldReturn` 1
 
@@ -755,7 +717,6 @@ clusterLifecycleSpec = describe "Cluster client lifecycle" $ do
           { clusterPoolConfig =
               testPoolConfig
                 { connectionTimeout = 1
-                , useTLS = True
                 }
           , clusterMaxRetries = 2
           , clusterRetryDelay = 1000
@@ -786,7 +747,7 @@ clusterLifecycleSpec = describe "Cluster client lifecycle" $ do
           fromIntegral (finished - started) / 1000000000 :: Double
 
     result `shouldSatisfy` \case
-      Left (MaxRetriesExceeded _) -> True
+      Left (RedisClusterError (RedisRetryExhausted _ _)) -> True
       _                           -> False
     elapsedSeconds `shouldSatisfy` \elapsed ->
       elapsed >= 1.5 && elapsed < 4
@@ -821,7 +782,7 @@ clusterLifecycleSpec = describe "Cluster client lifecycle" $ do
     result <- executeKeyedClusterCommand client "key" ["GET", "key"]
 
     result `shouldSatisfy` \case
-      Left (MaxRetriesExceeded _) -> True
+      Left (RedisClusterError (RedisRetryExhausted _ _)) -> True
       _                           -> False
     readIORef attempts `shouldReturn` 4
     closeClusterClient client
@@ -1491,12 +1452,12 @@ clusterAuthenticationSpec =
         testClusterConfig credentials connector
       result <- executeKeyedClusterCommand client key ["GET", key]
       case result of
-        Left (ClusterAuthenticationError
-              (ClusterAuthenticationFailed endpoint)) -> do
+        Left (RedisTransportError
+              (fromException -> Just (ClusterAuthenticationFailed endpoint))) -> do
           endpoint `shouldBe` node1
           show result `shouldNotContain` BS8.unpack secret
         other -> expectationFailure $
-          "Expected ClusterAuthenticationError, got: " ++ show other
+          "Expected a ClusterAuthenticationFailed transport error, got: " ++ show other
       records <- getRecords
       let record = findAuthRecord records node1 1
       readIORef (authRecordCloses record) `shouldReturn` 0
@@ -1656,7 +1617,7 @@ movedRedirectSpec =
         ] $ \fake client -> do
           outcome <- executeKeyedClusterCommandUsingDelay noDelay client key ["GET", key]
           outcome `shouldSatisfy` \case
-            Left (MaxRetriesExceeded _) -> True
+            Left (RedisClusterError (RedisRetryExhausted _ _)) -> True
             _                           -> False
           calls <- fakeCalls fake
           length [() | call <- calls, callArgs call == ["GET", key]]
@@ -1681,9 +1642,9 @@ movedRedirectSpec =
         ] $ \fake client -> do
           result <- executeKeyedClusterCommand client key ["GET", key]
           case result of
-            Left (MaxRetriesExceeded message) -> do
-              message `shouldContain` "Max retries (3) exceeded"
-              message `shouldContain` "MovedError"
+            Left (RedisClusterError (RedisRetryExhausted attempts lastError)) -> do
+              attempts `shouldBe` 3
+              show lastError `shouldContain` "RedisMoved"
             other -> expectationFailure $
               "Expected MOVED retry exhaustion, got: " ++ show other
           fakeCalls fake `shouldReturn`
@@ -1762,7 +1723,7 @@ askRedirectAdditionalSpec = describe "additional ASK redirect behaviour" $ do
 -- ---------------------------------------------------------------------------
 
 data ExpectedPathError
-  = ImmediateError ClusterError
+  = ImmediateError RedisClientError
   | ExhaustedWith String
 
 data ProtocolFailure
@@ -1781,39 +1742,39 @@ clusterErrorReplies :: [(String, RespData, ExpectedPathError)]
 clusterErrorReplies =
   [ ( "MOVED"
     , RespError "MOVED 3999 127.0.0.2:6380"
-    , ExhaustedWith "MovedError"
+    , ExhaustedWith "RedisMoved"
     )
   , ( "ASK"
     , RespError "ASK 3999 127.0.0.2:6380"
-    , ExhaustedWith "AskError"
+    , ExhaustedWith "RedisAsk"
     )
   , ( "TRYAGAIN"
     , RespError "TRYAGAIN migration still converging"
-    , ExhaustedWith "TryAgainError"
+    , ExhaustedWith "RedisTryAgain"
     )
   , ( "CLUSTERDOWN"
     , RespError "CLUSTERDOWN cluster state is not ok"
-    , ExhaustedWith "ClusterDownError"
+    , ExhaustedWith "RedisClusterDown"
     )
   , ( "CROSSSLOT"
     , RespError "CROSSSLOT keys span slots"
-    , ImmediateError $ CrossSlotError "CROSSSLOT keys span slots"
+    , ImmediateError $ RedisClusterError $ RedisCrossSlot "CROSSSLOT keys span slots"
     )
   , ( "ordinary Redis error"
     , RespError "WRONGTYPE full server cause"
-    , ImmediateError $ RedisCommandError "WRONGTYPE full server cause"
+    , ImmediateError $ RedisServerError "WRONGTYPE full server cause"
     )
   ]
 
 assertPathError
   :: ExpectedPathError
-  -> Either ClusterError RespData
+  -> Either RedisClientError RespData
   -> Expectation
 assertPathError (ImmediateError expected) actual =
   actual `shouldBe` Left expected
 assertPathError (ExhaustedWith expectedCause) actual =
   case actual of
-    Left (MaxRetriesExceeded message) ->
+    Left (RedisClusterError (RedisRetryExhausted _ (show -> message))) ->
       message `shouldContain` expectedCause
     other -> expectationFailure $
       "Expected retry exhaustion containing "
@@ -1828,7 +1789,7 @@ retryTestConfig attempts delay =
 
 runNormalErrorPath
   :: RespData
-  -> IO (Either ClusterError RespData)
+  -> IO (Either RedisClientError RespData)
 runNormalErrorPath response =
   withFakeCluster (retryTestConfig 1 1) (mkTopology node1)
     [onNode node1 ["GET", "classification-key"] [respond response]] $ \_ client ->
@@ -1841,7 +1802,7 @@ runNormalErrorPath response =
 runRedirectTargetErrorPath
   :: Bool
   -> RespData
-  -> IO (Either ClusterError RespData)
+  -> IO (Either RedisClientError RespData)
 runRedirectTargetErrorPath useAsking response = do
   let initialRedirect
         | useAsking = RespError "ASK 3999 127.0.0.2:6380"
@@ -1972,7 +1933,7 @@ clusterErrorClassificationSpec =
             "tryagain-exhaust-key"
             ["GET", "tryagain-exhaust-key"]
           case result of
-            Left (MaxRetriesExceeded message) ->
+            Left (RedisClusterError (RedisRetryExhausted _ (show -> message))) ->
               message `shouldContain` "TRYAGAIN final cause"
             other -> expectationFailure $
               "Expected TRYAGAIN exhaustion, got: " ++ show other
@@ -2033,7 +1994,7 @@ clusterErrorClassificationSpec =
             "clusterdown-exhaust-key"
             ["GET", "clusterdown-exhaust-key"]
           case result of
-            Left (MaxRetriesExceeded message) ->
+            Left (RedisClusterError (RedisRetryExhausted _ (show -> message))) ->
               message `shouldContain` "CLUSTERDOWN final cause"
             other -> expectationFailure $
               "Expected CLUSTERDOWN exhaustion, got: " ++ show other
@@ -2054,7 +2015,7 @@ clusterErrorClassificationSpec =
         ] $ \fake client -> do
           executeKeyedClusterCommandUsingDelay
             recordDelay client "crossslot-key" ["GET", "crossslot-key"]
-            `shouldReturn` Left (CrossSlotError "CROSSSLOT permanent")
+            `shouldReturn` Left (RedisClusterError $ RedisCrossSlot "CROSSSLOT permanent")
           readIORef delays `shouldReturn` []
           fakeCalls fake `shouldReturn`
             [FakeCall node1 FrameChannel ["GET", "crossslot-key"]]
@@ -2141,7 +2102,7 @@ clusterErrorClassificationSpec =
         ] $ \_ client -> do
           result <- executeKeylessClusterCommandUsingDelay recordDelay client rawPing
           case result of
-            Left (MaxRetriesExceeded message) ->
+            Left (RedisClusterError (RedisRetryExhausted _ (show -> message))) ->
               message `shouldContain` "CLUSTERDOWN final cause"
             other -> expectationFailure $
               "Expected keyless CLUSTERDOWN exhaustion, got: " ++ show other
@@ -2165,7 +2126,7 @@ clusterErrorClassificationSpec =
             "invalid-refresh-key"
             ["GET", "invalid-refresh-key"]
           case result of
-            Left (MaxRetriesExceeded message) ->
+            Left (RedisClusterError (RedisRetryExhausted _ (show -> message))) ->
               message `shouldContain` "CLUSTERDOWN final cause"
             other -> expectationFailure $
               "Expected keyed CLUSTERDOWN exhaustion, got: " ++ show other
@@ -2186,7 +2147,7 @@ clusterErrorClassificationSpec =
         ] $ \_ client -> do
           result <- executeKeylessClusterCommandUsingDelay recordDelay client rawPing
           case result of
-            Left (MaxRetriesExceeded message) ->
+            Left (RedisClusterError (RedisRetryExhausted _ (show -> message))) ->
               message `shouldContain` "CLUSTERDOWN final cause"
             other -> expectationFailure $
               "Expected keyless CLUSTERDOWN exhaustion, got: " ++ show other
@@ -2210,7 +2171,7 @@ clusterErrorClassificationSpec =
             "io-refresh-key"
             ["GET", "io-refresh-key"]
           case result of
-            Left (MaxRetriesExceeded message) ->
+            Left (RedisClusterError (RedisRetryExhausted _ (show -> message))) ->
               message `shouldContain` "CLUSTERDOWN final cause"
             other -> expectationFailure $
               "Expected keyed CLUSTERDOWN exhaustion, got: " ++ show other
@@ -2231,7 +2192,7 @@ clusterErrorClassificationSpec =
         ] $ \_ client -> do
           result <- executeKeylessClusterCommandUsingDelay recordDelay client rawPing
           case result of
-            Left (MaxRetriesExceeded message) ->
+            Left (RedisClusterError (RedisRetryExhausted _ (show -> message))) ->
               message `shouldContain` "CLUSTERDOWN final cause"
             other -> expectationFailure $
               "Expected keyless CLUSTERDOWN exhaustion, got: " ++ show other
@@ -2283,11 +2244,11 @@ clusterErrorClassificationSpec =
     forM_
       [ ( "MOVED"
         , RespError "MOVED 3999 127.0.0.2:6380"
-        , MovedError 3999 node2
+        , RedisClusterError $ RedisMoved 3999 "127.0.0.2" 6380
         )
       , ( "ASK"
         , RespError "ASK 3999 127.0.0.2:6380"
-        , AskError 3999 node2
+        , RedisClusterError $ RedisAsk 3999 "127.0.0.2" 6380
         )
       ] $ \(label, response, expected) ->
         it ("returns keyless " ++ label ++ " without following the redirect") $ do
@@ -2306,7 +2267,7 @@ clusterErrorClassificationSpec =
         [onNode node1 ["PING"] [respond $ RespError "CROSSSLOT keyless permanent"]]
         $ \fake client -> do
           executeKeylessClusterCommandUsingDelay recordDelay client rawPing
-            `shouldReturn` Left (CrossSlotError "CROSSSLOT keyless permanent")
+            `shouldReturn` Left (RedisClusterError $ RedisCrossSlot "CROSSSLOT keyless permanent")
           readIORef delays `shouldReturn` []
           fakeCalls fake `shouldReturn`
             [FakeCall node1 SessionChannel ["PING"]]
@@ -2318,7 +2279,7 @@ clusterErrorClassificationSpec =
         [onNode node1 ["GET", secret] [respond $ RespError serverError]]
         $ \_ client -> do
           result <- executeKeyedClusterCommand client secret ["GET", secret]
-          result `shouldBe` Left (RedisCommandError serverError)
+          result `shouldBe` Left (RedisServerError serverError)
           show result `shouldNotContain` BS8.unpack secret
 
     it "does not make ordinary errors success-shaped in the typed API" $ do
@@ -2341,7 +2302,7 @@ clusterErrorClassificationSpec =
         $ \_ client ->
           executeKeylessClusterCommand client
             rawPing
-            `shouldReturn` Left (RedisCommandError serverError)
+            `shouldReturn` Left (RedisServerError serverError)
 
 -- | PING as a raw reply, for the low-level keyless API.
 rawPing :: (Client client) => RedisCommandClient client RespData
@@ -2752,7 +2713,7 @@ rawDispatchReliabilitySpec =
       executeRawClusterCommand client (RawRouteByKey key) frame
         `shouldReturn`
           Left
-            (ClusterAuthenticationError $ ClusterAuthenticationFailed node1)
+            (RedisTransportError $ toException $ ClusterAuthenticationFailed node1)
       records <- getRecords
       map (\record -> (authRecordAddress record, authRecordIndex record)) records
         `shouldBe` [(node1, 0), (node1, 1)]
@@ -2838,7 +2799,7 @@ rawDispatchReliabilitySpec =
         (RawRouteByKey key)
         frame
       result `shouldSatisfy` \case
-        Left (MaxRetriesExceeded message) -> "TRYAGAIN final" `isInfixOf` message
+        Left (RedisClusterError (RedisRetryExhausted _ (show -> message))) -> "TRYAGAIN final" `isInfixOf` message
         _ -> False
       readIORef delays `shouldReturn` [4]
       records <- getRecords
@@ -2900,7 +2861,7 @@ rawDispatchReliabilitySpec =
       mapM (readIORef . authRecordCloses) records `shouldReturn` [1, 1]
       mapM (readIORef . authRecordAborts) records `shouldReturn` [0, 0]
       executeRawClusterCommand client (RawRouteByKey key) frame
-        `shouldReturn` Left ClusterClientClosed
+        `shouldReturn` Left (RedisLifecycleError RedisClientClosed)
       recordsAfterClosedDispatch <- getRecords
       length recordsAfterClosedDispatch `shouldBe` length records
 

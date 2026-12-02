@@ -107,6 +107,12 @@ class Client (client :: ConnectionStatus -> Type) where
   sendChunks :: (MonadIO m) => client 'Connected -> [BS.ByteString] -> m ()
   sendChunks conn chunks = send conn (LBS.fromChunks chunks)
   receive :: (MonadIO m, MonadFail m) => client 'Connected -> m BS.ByteString
+  -- | The phase a connection-setup timeout reports for this transport when
+  -- no finer phase is known: 'PlaintextConnectionSetup' for
+  -- 'PlainTextClient', 'TLSConnectionSetup' for 'TLSClient'. Other
+  -- transports default to 'ConnectorSetup'.
+  connectionSetupPhase :: proxy client -> ConnectionPhase
+  connectionSetupPhase _ = ConnectorSetup
 
 -- | Plain TCP client. Construct with 'NotConnectedPlainTextClient' providing
 -- a hostname and optional port (defaults to 6379).
@@ -115,6 +121,7 @@ data PlainTextClient (a :: ConnectionStatus) where
   ConnectedPlainTextClient :: String -> Word32 -> Socket -> IO () -> PlainTextClient 'Connected
 
 instance Client PlainTextClient where
+  connectionSetupPhase _ = PlaintextConnectionSetup
   connect :: (MonadIO m) => PlainTextClient 'NotConnected -> m (PlainTextClient 'Connected)
   connect (NotConnectedPlainTextClient hostname port) =
     liftIO $ connectPlaintextWithPhases (const $ return ()) hostname port
@@ -152,6 +159,7 @@ data TLSClient (a :: ConnectionStatus) where
   TLSTunnel :: TLSClient 'Connected -> TLSClient 'Server
 
 instance Client TLSClient where
+  connectionSetupPhase _ = TLSConnectionSetup
   connect :: (MonadIO m) => TLSClient 'NotConnected -> m (TLSClient 'Connected)
   connect (NotConnectedTLSClient hostname port) =
     liftIO $ connectTLSWithPhases (const $ return ()) hostname hostname port

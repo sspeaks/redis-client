@@ -16,8 +16,11 @@ import           Data.IORef                            (IORef,
                                                         atomicModifyIORef',
                                                         newIORef, readIORef)
 import qualified Data.Map.Strict                       as Map
+import           Data.Proxy                            (Proxy (..))
 import           Database.Redis.Client                 (Client (..),
-                                                        ConnectionStatus (..))
+                                                        ConnectionStatus (..),
+                                                        PlainTextClient,
+                                                        TLSClient)
 import           Database.Redis.Cluster                (NodeAddress (..))
 import           Database.Redis.Cluster.ConnectionPool
 import           Database.Redis.Connector              (ConnectionPhase (..),
@@ -52,6 +55,63 @@ instance Client BlockingCloseClient where
   send _ _ = return ()
   receive _ = return mempty
 
+
+-- | A pool whose connector stalls reports a setup timeout labelled with the
+-- client type's setup phase, and closes the stalled resource once.
+stalledSetupSpec
+  :: (Client client)
+  => String
+  -> (IORef Int -> client 'Connected)
+  -> ConnectionPhase
+  -> Spec
+stalledSetupSpec label mkClient expectedPhase =
+  it ("bounds stalled " <> label <> " setup and closes its allocated resource once") $ do
+    attempts <- newIORef (0 :: Int)
+    closeCount <- newIORef (0 :: Int)
+    stalled <- newEmptyMVar
+    let config = testPoolConfig { connectionTimeout = 1 }
+        connector _ = do
+          atomicModifyIORef' attempts $ \count -> (count + 1, ())
+          _ <- Exception.onException
+            (takeMVar stalled)
+            (atomicModifyIORef' closeCount $ \count -> (count + 1, ()))
+          return $ mkClient closeCount
+
+    pool <- createPool config connector
+    started <- getMonotonicTimeNSec
+    result <- (Exception.try $
+      withConnection pool node $ \_ -> return ())
+      :: IO (Either SomeException ())
+    finished <- getMonotonicTimeNSec
+    let elapsedSeconds =
+          fromIntegral (finished - started) / 1000000000 :: Double
+
+    result `shouldSatisfy` \case
+      Left err ->
+        Exception.fromException err
+          == Just (ConnectionSetupTimeout expectedPhase node 1)
+      Right () -> False
+    elapsedSeconds `shouldSatisfy` \elapsed ->
+      elapsed >= 0.75 && elapsed < 3
+    readIORef attempts `shouldReturn` 1
+    expectWithin $ awaitIORefValue closeCount 1
+    readIORef closeCount `shouldReturn` 1
+    getConnectionPoolStats pool node
+      `shouldReturn` ConnectionPoolStats 0 0 0
+    closePool pool
+    readIORef closeCount `shouldReturn` 1
+
+data TLSMockClient (a :: ConnectionStatus) where
+  TLSMockConnected :: !(IORef Int) -> TLSMockClient 'Connected
+
+instance Client TLSMockClient where
+  connect = error "unused"
+  close (TLSMockConnected closeCount) =
+    liftIO $ atomicModifyIORef' closeCount $ \count -> (count + 1, ())
+  send _ _ = return ()
+  receive _ = return mempty
+  connectionSetupPhase _ = TLSConnectionSetup
+
 node :: NodeAddress
 node = NodeAddress "127.0.0.1" 6379
 
@@ -59,8 +119,6 @@ testPoolConfig :: PoolConfig
 testPoolConfig = PoolConfig
   { maxConnectionsPerNode = 1
   , connectionTimeout = 5
-  , maxRetries = 0
-  , useTLS = False
   }
 
 createCountingConnector
@@ -136,49 +194,16 @@ main = hspec $ describe "ConnectionPool lifecycle" $ do
     closePool pool
     readIORef closeCount `shouldReturn` 1
 
-  mapM_ (\(label, tlsEnabled, expectedPhase) ->
-    it ("bounds stalled " <> label <> " setup and closes its allocated resource once") $ do
-      attempts <- newIORef (0 :: Int)
-      closeCount <- newIORef (0 :: Int)
-      stalled <- newEmptyMVar
-      let config = testPoolConfig
-            { connectionTimeout = 1
-            , useTLS = tlsEnabled
-            }
-          connector _ = do
-            atomicModifyIORef' attempts $ \count -> (count + 1, ())
-            _ <- Exception.onException
-              (takeMVar stalled)
-              (atomicModifyIORef' closeCount $ \count -> (count + 1, ()))
-            return $ MockConnected 1 closeCount
+  it "takes the setup phase from the transport" $ do
+    connectionSetupPhase (Proxy :: Proxy PlainTextClient)
+      `shouldBe` PlaintextConnectionSetup
+    connectionSetupPhase (Proxy :: Proxy TLSClient)
+      `shouldBe` TLSConnectionSetup
+    connectionSetupPhase (Proxy :: Proxy MockClient)
+      `shouldBe` ConnectorSetup
 
-      pool <- createPool config connector
-      started <- getMonotonicTimeNSec
-      result <- (Exception.try $
-        withConnection pool node $ \_ -> return ())
-        :: IO (Either SomeException ())
-      finished <- getMonotonicTimeNSec
-      let elapsedSeconds =
-            fromIntegral (finished - started) / 1000000000 :: Double
-
-      result `shouldSatisfy` \case
-        Left err ->
-          Exception.fromException err
-            == Just (ConnectionSetupTimeout expectedPhase node 1)
-        Right () -> False
-      elapsedSeconds `shouldSatisfy` \elapsed ->
-        elapsed >= 0.75 && elapsed < 3
-      readIORef attempts `shouldReturn` 1
-      expectWithin $ awaitIORefValue closeCount 1
-      readIORef closeCount `shouldReturn` 1
-      getConnectionPoolStats pool node
-        `shouldReturn` ConnectionPoolStats 0 0 0
-      closePool pool
-      readIORef closeCount `shouldReturn` 1
-    )
-    [ ("plaintext TCP connect", False, PlaintextConnectionSetup)
-    , ("TLS handshake", True, TLSConnectionSetup)
-    ]
+  stalledSetupSpec "connector" (MockConnected 1) ConnectorSetup
+  stalledSetupSpec "TLS handshake" TLSMockConnected TLSConnectionSetup
 
   it "removes cancelled saturated waiters before direct handoff" $ do
     (connector, connectionCount, closeCount) <- createCountingConnector

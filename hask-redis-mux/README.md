@@ -274,8 +274,6 @@ exampleClusterConfig = ClusterConfig
   , clusterPoolConfig = PoolConfig
       { maxConnectionsPerNode = 2
       , connectionTimeout = 5
-      , maxRetries = 3
-      , useTLS = False
       }
   , clusterMaxRetries = 3
   , clusterRetryDelay = 100000
@@ -395,12 +393,11 @@ transport cause using `fromException`; the library does not replace it with
 re-thrown and never converted to `Left`.
 
 A standalone client does not reconnect after its connection fails. Every later
-command on that client returns `RedisTransportError` whose cause is the
-`MultiplexerDead` constructor of `MultiplexerException` (from
-`Database.Redis.Internal.Multiplexer`). Create a new client to reconnect;
-`runRedis` does this per call. `RedisLifecycleError RedisClientClosed` is
-reserved for a client its owner closed, through `closeStandaloneClient`,
-`withStandaloneClient` or `runRedis`. The cluster client instead replaces dead
+command on that client returns a `RedisTransportError` for which
+`isConnectionLost` is `True`. Create a new client to reconnect; `runRedis`
+does this per call. `RedisLifecycleError RedisClientClosed` is reserved for a
+client its owner closed, through `closeStandaloneClient`,
+`withStandaloneClient` or `runRedis`; `isConnectionLost` is `False` for it. The cluster client instead replaces dead
 multiplexers itself. See
 [ADR-0007](../docs/adr/0007-report-standalone-transport-failure-distinctly.md).
 
@@ -457,8 +454,8 @@ runAction client action = do
     Right value -> print value
 ```
 
-`ClusterError` remains as a deprecated alias for source migration, but new
-code should use `RedisClientError`. Cluster failures retain these semantics:
+`ClusterError` and its pattern synonyms were removed in 0.3.0.0; match
+`RedisClientError` instead. Cluster failures retain these semantics:
 
 - Keyed `MOVED` and `ASK` replies preserve their existing direct-target routing
   behavior. Keyless commands return those typed redirects immediately because
@@ -472,7 +469,7 @@ code should use `RedisClientError`. Cluster failures retain these semantics:
   cancellation remain terminal.
 - `CROSSSLOT` is permanent for the command and returns immediately.
 - Other server errors such as `ERR`, `WRONGTYPE`, and `NOSCRIPT` return
-  `RedisCommandError` with the original server payload.
+  `RedisServerError` with the original server payload.
 
 `clusterMaxRetries` is the total command-attempt budget, including the initial
 attempt. Backoff occurs only when another attempt remains, starts at
@@ -497,7 +494,6 @@ main = do
   let config = StandaloneConfig
         { standaloneNodeAddress     = NodeAddress "redis.example.com" 6379
         , standaloneConnector       = clusterPlaintextConnector
-        , standaloneMultiplexerCount = 4  -- 4 multiplexed connections
         , standaloneConnectionTimeout = 5 -- seconds to connect
         , standaloneReconnect       = Nothing  -- see "Opt-in standalone reconnect"
         }
@@ -540,8 +536,6 @@ exampleClusterConfig = ClusterConfig
   , clusterPoolConfig = PoolConfig
       { maxConnectionsPerNode = 2
       , connectionTimeout = 5
-      , maxRetries = 3
-      , useTLS = True
       }
   , clusterMaxRetries = 3
   , clusterRetryDelay = 100000

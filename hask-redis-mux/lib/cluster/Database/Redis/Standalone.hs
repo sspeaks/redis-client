@@ -49,6 +49,8 @@ module Database.Redis.Standalone
   , runRedis
     -- * Running commands
   , runStandaloneClient
+    -- * Failures
+  , isConnectionLost
   ) where
 
 import           Control.Concurrent                  (threadDelay)
@@ -93,7 +95,6 @@ import           Database.Redis.RedisError           (RedisClientError (..),
 data StandaloneConfig client = StandaloneConfig
   { standaloneNodeAddress       :: !NodeAddress       -- ^ Redis node to connect to.
   , standaloneConnector         :: !(Connector client) -- ^ Connection factory (plaintext or TLS).
-  , standaloneMultiplexerCount  :: !Int                -- ^ Number of multiplexers to create (default: 1).
   , standaloneConnectionTimeout :: !Int               -- ^ Setup deadline in seconds for connecting, including TLS (default: 5). Pass an untimed connector; the client applies this deadline once.
   , standaloneReconnect         :: !(Maybe StandaloneReconnect)
     -- ^ Opt-in reconnect after a transport failure (default: 'Nothing', no
@@ -192,7 +193,6 @@ defaultStandaloneConfig :: StandaloneConfig PlainTextClient
 defaultStandaloneConfig = StandaloneConfig
   { standaloneNodeAddress      = NodeAddress "localhost" 6379
   , standaloneConnector        = clusterPlaintextConnector
-  , standaloneMultiplexerCount = 1
   , standaloneConnectionTimeout = defaultStandaloneConnectionTimeout
   , standaloneReconnect        = Nothing
   }
@@ -237,7 +237,6 @@ createStandaloneClient connector addr =
   createStandaloneClientFromConfig StandaloneConfig
     { standaloneNodeAddress = addr
     , standaloneConnector = connector
-    , standaloneMultiplexerCount = 1
     , standaloneConnectionTimeout = defaultStandaloneConnectionTimeout
     , standaloneReconnect = Nothing
     }
@@ -388,18 +387,28 @@ runStandaloneClient client (StandaloneCommandClient action) =
   tryRedisClient (runReaderT action client)
     >>= either (fmap Left . standaloneFailure client) (pure . Right)
 
+-- | Whether a command failed because the client lost its connection to
+-- Redis: the transport failed, and the client did not close it.
+--
+-- A standalone client without 'standaloneReconnect' stays disconnected
+-- after such a failure, and every later command fails the same way
+-- (ADR-0007); create a new client to reconnect. A client the caller closed
+-- reports 'RedisClientClosed' instead, for which this is 'False'.
+isConnectionLost :: RedisClientError -> Bool
+isConnectionLost (RedisTransportError cause)
+  | Just (MultiplexerDead _) <- fromException cause = True
+isConnectionLost _ = False
+
 -- | A dead multiplexer is a transport failure unless the caller closed the
 -- client (ADR-0007).
 standaloneFailure :: StandaloneClient -> RedisClientError -> IO RedisClientError
-standaloneFailure client failure =
-  case failure of
-    RedisTransportError cause
-      | Just (MultiplexerDead _) <- fromException cause -> do
-          closed <- readIORef (standaloneClosed client)
-          pure $ if closed
-            then RedisLifecycleError RedisClientClosed
-            else failure
-    _ -> pure failure
+standaloneFailure client failure
+  | isConnectionLost failure = do
+      closed <- readIORef (standaloneClosed client)
+      pure $ if closed
+        then RedisLifecycleError RedisClientClosed
+        else failure
+  | otherwise = pure failure
 
 -- | The multiplexer a command runs on. An opted-in client replaces a dead
 -- one first; any other client runs on what it has.
