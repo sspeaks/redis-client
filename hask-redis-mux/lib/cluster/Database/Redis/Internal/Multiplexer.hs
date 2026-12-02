@@ -28,6 +28,8 @@ module Database.Redis.Internal.Multiplexer
   , MultiplexerConfig (..)
   , MultiplexerStats (..)
   , MultiplexerException (..)
+  , Delivery (..)
+  , commandDelivery
   , ResponseChannel
   , defaultMultiplexerConfig
   , createMultiplexer
@@ -50,10 +52,11 @@ import           Control.Concurrent            (ThreadId, forkIO,
 import           Control.Concurrent.MVar       (MVar, modifyMVar, newEmptyMVar,
                                                 newMVar, putMVar, readMVar,
                                                 takeMVar, tryPutMVar, withMVar)
-import           Control.Exception             (Exception (..), SomeException,
-                                                catch, finally, mask, mask_,
-                                                onException, throwIO,
-                                                toException, try,
+import           Control.Exception             (Exception (..),
+                                                SomeAsyncException,
+                                                SomeException, catch, finally,
+                                                mask, mask_, onException,
+                                                throwIO, toException, try,
                                                 uninterruptibleMask_)
 import           Control.Monad                 (forM_, unless, void, when)
 import           Data.ByteString               (ByteString)
@@ -77,6 +80,7 @@ import           Database.Redis.Connector      (Connector)
 import           Database.Redis.RedisError     (RedisClientError (..),
                                                 RedisFailure (..),
                                                 RedisProtocolFailure (..),
+                                                classifyRedisFailure,
                                                 redisFailureFromException,
                                                 redisFailureToException)
 import           Database.Redis.Resp           (DecodeError (..),
@@ -93,9 +97,16 @@ data MultiplexerException
   | MultiplexerConnectionClosed
   deriving (Show, Typeable)
 
+-- | Catching 'MultiplexerException' also catches one that a submitter
+-- receives wrapped with its 'Delivery', so existing handlers keep working.
 instance Exception MultiplexerException where
   toException = redisFailureToException
-  fromException = redisFailureFromException
+  fromException exception =
+    case redisFailureFromException exception of
+      Just failure -> Just failure
+      Nothing -> do
+        CommandFailure _ cause <- redisFailureFromException exception
+        fromException cause
 
 instance RedisFailure MultiplexerException where
   redisFailure failure =
@@ -104,6 +115,59 @@ instance RedisFailure MultiplexerException where
       MultiplexerParseError message ->
         RedisProtocolError $ RedisParseFailure message
       MultiplexerConnectionClosed -> RedisProtocolError RedisConnectionClosed
+
+-- | Whether a command the multiplexer failed could have reached Redis
+-- (ADR-0012).
+data Delivery
+  = NotSent
+    -- ^ Refused at admission, or still queued when the writer stopped. No
+    -- byte of it was written, so it is safe to resubmit.
+  | OutcomeUnknown
+    -- ^ The writer had taken it into a batch. Some or all of its bytes may
+    -- have been written, so Redis may have run it. Never resubmit it.
+  deriving (Eq, Show)
+
+-- | The failure every submitter receives from the multiplexer: the original
+-- cause with the command's 'Delivery'. It shows, displays and classifies
+-- exactly as its cause does; read the delivery with 'commandDelivery'.
+data CommandFailure = CommandFailure !Delivery !SomeException
+
+instance Show CommandFailure where
+  showsPrec precedence (CommandFailure _ cause) = showsPrec precedence cause
+
+instance Exception CommandFailure where
+  toException = redisFailureToException
+  fromException = redisFailureFromException
+  displayException (CommandFailure _ cause) = displayException cause
+
+-- | Classifies as the cause does. A transport failure keeps the delivery
+-- around its cause, so 'commandDelivery' still answers on the classified
+-- error's cause.
+instance RedisFailure CommandFailure where
+  redisFailure (CommandFailure delivery cause) =
+    case classifyRedisFailure cause of
+      RedisTransportError inner ->
+        RedisTransportError $ toException $ CommandFailure delivery inner
+      classified -> classified
+
+-- | The 'Delivery' of a failure the multiplexer gave a submitter, also when
+-- it is the cause inside a classified 'RedisTransportError'. 'Nothing' for any
+-- other exception. A 'RedisProtocolError' carries no cause, so its delivery
+-- is only available on the exception the submitter caught.
+commandDelivery :: SomeException -> Maybe Delivery
+commandDelivery exception
+  | Just (CommandFailure delivery _) <- fromException exception = Just delivery
+  | Just (RedisTransportError cause) <- fromException exception =
+      commandDelivery cause
+  | otherwise = Nothing
+
+-- | Attach a command's delivery to the cause it fails with. An asynchronous
+-- cause stays as it is, so every caller still treats it as cancellation
+-- (ADR-0002); it has no delivery.
+withDelivery :: Delivery -> SomeException -> SomeException
+withDelivery delivery cause
+  | Just (_ :: SomeAsyncException) <- fromException cause = cause
+  | otherwise = toException $ CommandFailure delivery cause
 
 data MultiplexerConfig = MultiplexerConfig
   { multiplexerAdmissionLimit   :: !Int
@@ -600,18 +664,20 @@ commandClose cq = do
   void $ tryPutMVar (cqSignal cq) ()
   return closed
 
--- | Drain queued and writer-owned commands without blocking (for cleanup).
-commandDrainAll :: CommandQueue -> IO [PendingCommand]
+-- | Drain the writer-owned batch and the queued commands without blocking
+-- (for cleanup), each in submission order. They stay apart because the
+-- writer may have sent some of its batch, but none of the queue.
+commandDrainAll :: CommandQueue -> IO ([PendingCommand], [PendingCommand])
 commandDrainAll cq =
   atomicModifyIORef' (cqState cq) $ \state ->
-    let allCommands = cqsActive state <> reverse (cqsQueued state)
+    let drained = (cqsActive state, reverse (cqsQueued state))
     in ( state
            { cqsQueued = []
            , cqsQueuedCount = 0
            , cqsActive = []
            , cqsActiveCount = 0
            }
-       , allCommands
+       , drained
        )
 
 -- | A multiplexer wrapping a single Redis connection.
@@ -794,7 +860,7 @@ enqueueCommands
   -> IO [ResponseChannel]
 enqueueCommands restore mux commandCount builders = do
   admitted <- restore $ admissionAcquire (muxAdmission mux) commandCount
-  unless admitted $ throwIO multiplexerDestroyed
+  unless admitted $ throwIO $ withDelivery NotSent multiplexerDestroyed
   (pending, channels) <- pairWithChannels (muxChannels mux) builders
     `onException` releaseAdmission mux commandCount
   let giveBack = do
@@ -804,7 +870,7 @@ enqueueCommands restore mux commandCount builders = do
     `onException` giveBack
   unless accepted $ do
     giveBack
-    throwIO multiplexerDestroyed
+    throwIO $ withDelivery NotSent multiplexerDestroyed
   return channels
 {-# INLINE enqueueCommands #-}
 
@@ -914,10 +980,9 @@ destroyMultiplexer mux =
       -- Keeping this tail uninterruptible prevents ownership from being lost
       -- between removing a channel from lifecycle tracking and signaling it.
       uninterruptibleMask_ $ do
-        commands <- commandDrainAll (muxCommandQueue mux)
-        pending <- pendingDrainAll (muxPendingQueue mux)
-        forM_ commands $ \pc -> failChannel (muxAdmission mux) (pcChannel pc) multiplexerDestroyed
-        forM_ pending $ \channel -> failChannel (muxAdmission mux) channel multiplexerDestroyed
+        failQueuedCommands
+          (muxAdmission mux) (muxCommandQueue mux) (muxPendingQueue mux)
+          multiplexerDestroyed
         writeIORef (muxLifecycle mux) MultiplexerDestroyed
 
       either throwIO return transportResult
@@ -1076,10 +1141,25 @@ failMultiplexerQueues transferLock admission cmdQueue pendingQueue alive e =
     atomicWriteIORef alive False
     void $ commandClose cmdQueue
     void $ admissionClose admission
-    commands <- commandDrainAll cmdQueue
-    pending <- pendingDrainAll pendingQueue
-    forM_ commands $ \pc -> failChannel admission (pcChannel pc) failure
-    forM_ pending $ \channel -> failChannel admission channel failure
+    failQueuedCommands admission cmdQueue pendingQueue failure
+
+-- | Drain both worker queues and fail every channel with @cause@ and its
+-- delivery: the writer's current batch and everything already written have
+-- an unknown outcome, while commands still queued were never sent.
+failQueuedCommands
+  :: AdmissionControl
+  -> CommandQueue
+  -> PendingQueue
+  -> SomeException
+  -> IO ()
+failQueuedCommands admission cmdQueue pendingQueue cause = do
+  (active, queued) <- commandDrainAll cmdQueue
+  pending <- pendingDrainAll pendingQueue
+  let unknown = withDelivery OutcomeUnknown cause
+      notSent = withDelivery NotSent cause
+  forM_ active $ \pc -> failChannel admission (pcChannel pc) unknown
+  forM_ queued $ \pc -> failChannel admission (pcChannel pc) notSent
+  forM_ pending $ \channel -> failChannel admission channel unknown
 
 -- | Store a response channel result at most once.
 storeChannelResult :: ResponseChannel -> Either SomeException RespData -> IO Bool
