@@ -4,27 +4,23 @@
 module LibraryE2E.ApiTests (spec) where
 
 import qualified Data.Map.Strict               as Map
-import           Database.Redis.Client         (PlainTextClient)
 import           Database.Redis.Cluster        (ClusterNode (..), NodeRole (..),
                                                 topologyNodes)
-import           Database.Redis.Cluster.Client (ClusterClient,
-                                                ClusterCommandClient,
-                                                closeClusterClient,
+import           Database.Redis.Cluster.Client (closeClusterClient,
                                                 clusterTopologySnapshot,
                                                 createClusterClient,
                                                 executeKeylessClusterCommand,
                                                 refreshTopology)
-import           Database.Redis.Command        (RedisCommands (..))
+import           Database.Redis.Command        (CommandDescriptor (..),
+                                                CommandRoute (..),
+                                                RedisCommands (..),
+                                                executeCommandDescriptor)
 import           Database.Redis.Connector      (clusterPlaintextConnector)
 import           Database.Redis.Resp           (RespData (..))
 
 import           LibraryE2E.Utils
 
 import           Test.Hspec
-
--- | Run a cluster command with RespData return type (resolves ambiguous FromResp)
-runCmd' :: ClusterClient PlainTextClient -> ClusterCommandClient PlainTextClient RespData -> IO RespData
-runCmd' = runCmd
 
 spec :: Spec
 spec = describe "API Surface" $ do
@@ -33,7 +29,7 @@ spec = describe "API Surface" $ do
       -- Verify we can create a client using the public API types
       client <- createTestClient
       result <- runCmd client ping
-      result `shouldBe` RespSimpleString "PONG"
+      result `shouldBe` "PONG"
       closeClusterClient client
 
   describe "Connector abstraction" $ do
@@ -41,7 +37,8 @@ spec = describe "API Surface" $ do
       -- Use the connector abstraction directly
       let config = defaultTestConfig
       client <- createClusterClient config clusterPlaintextConnector
-      result <- executeKeylessClusterCommand client ping
+      result <- executeKeylessClusterCommand client $
+        executeCommandDescriptor (CommandDescriptor ["PING"] CommandKeyless)
       result `shouldBe` Right (RespSimpleString "PONG")
       closeClusterClient client
 
@@ -50,20 +47,20 @@ spec = describe "API Surface" $ do
       client <- createTestClient
 
       -- Initial commands
-      _ <- runCmd' client $ set "lifecycle-key1" "value1"
+      _ <- runCmd client $ set "lifecycle-key1" "value1"
       r1 <- runCmd client $ get "lifecycle-key1"
-      r1 `shouldBe` RespBulkString "value1"
+      r1 `shouldBe` Just "value1"
 
       -- Refresh topology mid-session
       refreshTopology client
 
       -- Commands after refresh still work
-      _ <- runCmd' client $ set "lifecycle-key2" "value2"
+      _ <- runCmd client $ set "lifecycle-key2" "value2"
       r2 <- runCmd client $ get "lifecycle-key2"
-      r2 `shouldBe` RespBulkString "value2"
+      r2 `shouldBe` Just "value2"
 
       -- Cleanup
-      _ <- runCmd' client flushAll
+      _ <- runCmd client flushAll
       closeClusterClient client
 
   describe "Topology inspection" $ do

@@ -17,27 +17,26 @@
 --
 -- @
 -- {-# LANGUAGE OverloadedStrings #-}
--- {-# LANGUAGE ScopedTypeVariables #-}
 --
--- import Database.Redis ( ByteString
---                       , defaultStandaloneConfig
+-- import Database.Redis ( defaultStandaloneConfig
 --                       , runRedis )
 -- import qualified Database.Redis as Redis
 --
 -- main :: IO ()
 -- main = do
 --   result <- runRedis defaultStandaloneConfig $ do
---     (_ :: Bool) <- Redis.set \"mykey\" \"myvalue\"
---     (val :: ByteString) <- Redis.get \"mykey\"
---     return val
+--     Redis.set \"mykey\" \"myvalue\"
+--     Redis.get \"mykey\"
 --   print result
 -- @
 --
--- __Typed returns via 'FromResp':__
+-- __Result types:__ each command returns its reply's natural type, such as
+-- @()@ for @set@, @Maybe ByteString@ for @get@ and 'Integer' for @incr@.
+-- Commands that return stored values also have an @…As@ variant that decodes
+-- the reply to any 'FromResp' type:
 --
 -- @
 -- {-# LANGUAGE OverloadedStrings #-}
--- {-# LANGUAGE ScopedTypeVariables #-}
 --
 -- import Data.Text (Text)
 -- import Database.Redis ( ByteString
@@ -46,13 +45,13 @@
 --                       , runRedis )
 -- import qualified Database.Redis as Redis
 --
--- typedReturns :: IO (Either RedisClientError (Integer, ByteString, Maybe Text))
+-- typedReturns :: IO (Either RedisClientError (Integer, Maybe ByteString, Maybe Text))
 -- typedReturns =
 --   runRedis defaultStandaloneConfig $ do
---     (_ :: Bool) <- Redis.set \"counter\" \"42\"
---     (n :: Integer) <- Redis.get \"counter\"
---     (bs :: ByteString) <- Redis.get \"counter\"
---     (mt :: Maybe Text) <- Redis.get \"missing\"
+--     Redis.set \"counter\" \"42\"
+--     n <- Redis.incr \"counter\"
+--     bs <- Redis.get \"counter\"
+--     mt <- Redis.getAs \"missing\"
 --     return (n, bs, mt)
 -- @
 --
@@ -60,7 +59,6 @@
 --
 -- @
 -- {-# LANGUAGE OverloadedStrings #-}
--- {-# LANGUAGE ScopedTypeVariables #-}
 --
 -- import Database.Redis ( ByteString
 --                       , ClusterConfig (..)
@@ -72,11 +70,11 @@
 --                       , withClusterClient )
 -- import qualified Database.Redis as Redis
 --
--- clusterExample :: IO (Either RedisClientError ByteString)
+-- clusterExample :: IO (Either RedisClientError (Maybe ByteString))
 -- clusterExample =
 --   withClusterClient exampleClusterConfig clusterPlaintextConnector $ \\client ->
 --     runClusterCommandClient client $ do
---       (_ :: Bool) <- Redis.set \"{example}:key\" \"myvalue\"
+--       Redis.set \"{example}:key\" \"myvalue\"
 --       Redis.get \"{example}:key\"
 --
 -- exampleClusterConfig :: ClusterConfig

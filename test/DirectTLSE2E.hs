@@ -59,11 +59,11 @@ main = hspec $ do
   describe "Direct standalone TLS" $ do
     it "validates the certificate and supports PING and SET/GET" $
       bracket (connectTLS "standalone.redis.test" 6380) close $ \connection -> do
-        runDirect connection ping `shouldReturn` RespSimpleString "PONG"
+        runDirect connection ping `shouldReturn` "PONG"
         runDirect connection (set "direct:tls:key" "value")
-          `shouldReturn` RespSimpleString "OK"
+          `shouldReturn` ()
         runDirect connection (get "direct:tls:key")
-          `shouldReturn` RespBulkString "value"
+          `shouldReturn` Just "value"
 
     it "rejects a wrong certificate hostname" $
       withEnv "REDIS_CLIENT_TLS_INSECURE" Nothing $ do
@@ -87,11 +87,11 @@ main = hspec $ do
           (clusterTLSConnector "wrong.redis.test"
             (NodeAddress "standalone-target.local" 6380))
           close $ \connection ->
-            runDirect connection ping `shouldReturn` RespSimpleString "PONG"
+            runDirect connection ping `shouldReturn` "PONG"
 
     it "matches plaintext behavior under validated multiplexed concurrency" $
       bracket createTLSStandalone closeStandaloneClient $ \client -> do
-        runStandalone client ping `shouldReturn` RespSimpleString "PONG"
+        runStandalone client ping `shouldReturn` "PONG"
         results <- mapConcurrently
           (\n -> do
             let key = "standalone:tls:concurrent:" <> showBS n
@@ -100,13 +100,13 @@ main = hspec $ do
             runStandalone client $ get key)
           [1 .. 50 :: Int]
         results `shouldBe`
-          [RespBulkString ("value:" <> showBS n) | n <- [1 .. 50 :: Int]]
+          [Just ("value:" <> showBS n) | n <- [1 .. 50 :: Int]]
 
     it "closes the standalone multiplexer terminally" $ do
       withPlaintextControls [standaloneControlNode] $ \controls -> do
         baseline <- establishControlBaseline controls
         bracketOnError createTLSStandalone closeStandaloneClient $ \client -> do
-          runStandalone client ping `shouldReturn` RespSimpleString "PONG"
+          runStandalone client ping `shouldReturn` "PONG"
           _ <- waitForNormalClientCounts
             "standalone TLS connection did not appear in CLIENT LIST"
             controls
@@ -129,11 +129,11 @@ main = hspec $ do
 
     it "matches plaintext PING and SET/GET behavior" $
       bracket createTLSCluster closeClusterClient $ \client -> do
-        runCluster client ping `shouldReturn` RespSimpleString "PONG"
+        runCluster client ping `shouldReturn` "PONG"
         runCluster client (set "cluster:tls:key" "value")
-          `shouldReturn` RespSimpleString "OK"
+          `shouldReturn` ()
         runCluster client (get "cluster:tls:key")
-          `shouldReturn` RespBulkString "value"
+          `shouldReturn` Just "value"
 
     it "refreshes topology over validated TLS" $
       bracket createTLSCluster closeClusterClient $ \client -> do
@@ -153,7 +153,7 @@ main = hspec $ do
             runCluster client $ get key)
           [1 .. 60 :: Int]
         results `shouldBe`
-          [RespBulkString ("value:" <> showBS n) | n <- [1 .. 60 :: Int]]
+          [Just ("value:" <> showBS n) | n <- [1 .. 60 :: Int]]
 
     it "closes all cluster transports and rejects later work" $ do
       withPlaintextControls clusterControlNodes $ \controls -> do
@@ -197,8 +197,8 @@ createTLSStandalone =
 
 runStandalone
   :: StandaloneClient
-  -> StandaloneCommandClient RespData
-  -> IO RespData
+  -> StandaloneCommandClient a
+  -> IO a
 runStandalone client command =
   runStandaloneClient client command >>= either throwIO pure
 
@@ -222,8 +222,8 @@ createTLSCluster =
 
 runCluster
   :: ClusterClient TLSClient
-  -> ClusterCommandClient TLSClient RespData
-  -> IO RespData
+  -> ClusterCommandClient TLSClient a
+  -> IO a
 runCluster client command =
   runClusterCommandClient client command >>= either throwIO pure
 
@@ -268,8 +268,8 @@ establishClusterTLSConnections client controls baseline = do
   forM_ [1 .. 300 :: Int] $ \n -> do
     let key = "cluster:tls:cleanup:" <> showBS n
         value = "value:" <> showBS n
-    runCluster client (set key value) `shouldReturn` RespSimpleString "OK"
-    runCluster client (get key) `shouldReturn` RespBulkString value
+    runCluster client (set key value) `shouldReturn` ()
+    runCluster client (get key) `shouldReturn` Just value
   _ <- waitForNormalClientCounts
     "TLS connections were not established to every cluster node"
     controls
@@ -325,10 +325,10 @@ runPlaintextRaw connection arguments =
       parseWith $ liftIO $ receive connected)
     (ClientState connection BS.empty)
 
-assertPostCloseFailure :: IO RespData -> Expectation
+assertPostCloseFailure :: IO a -> Expectation
 assertPostCloseFailure command = do
   outcome <- timeout 2000000 $
-    try command :: IO (Maybe (Either SomeException RespData))
+    (try (command >> pure ()) :: IO (Either SomeException ()))
   outcome `shouldSatisfy` maybe False isLeft
 
 withEnv :: String -> Maybe String -> IO a -> IO a

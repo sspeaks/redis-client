@@ -375,8 +375,8 @@ flushCache state
   | otherwise = do
       printf "Flushing cache '%s'\n" (host state)
       if useTLS state
-        then runCommandsAgainstTLSHost state (do { (_ :: RespData) <- flushAll; pure () })
-        else runCommandsAgainstPlaintextHost state (do { (_ :: RespData) <- flushAll; pure () })
+        then runCommandsAgainstTLSHost state (do { _ <- flushAll; pure () })
+        else runCommandsAgainstPlaintextHost state (do { _ <- flushAll; pure () })
 
 fillStandalone :: RunState -> IO ()
 fillStandalone state = do

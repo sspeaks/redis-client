@@ -2,6 +2,49 @@
 
 ## 0.3.0.0 -- Unreleased
 
+*   **Breaking: commands return their natural result types**
+    *   Every `RedisCommands` method, and every command in
+        `Database.Redis.Env`, now returns one fixed type that matches its
+        reply instead of any `FromResp a`. Discarded and printed results no
+        longer need annotations: `_ <- set "k" "v"`, `void (del ["k"])` and
+        `n <- incr "k"; liftIO (print n)` compile as written.
+    *   Types: `()` for `auth`, `set`, `psetex`, `bulkSet`, `flushAll`,
+        `setex`, `rename`, `pfmerge`, `lset`, `ltrim` and `clientSetInfo`;
+        `Integer` for `decr`, `dbsize`, `del`, `exists`, `incr`, `append`,
+        `strlen`, `incrby`, `decrby`, `hset`, `lpush`, `ttl`, `unlink`,
+        `pfcount`, `rpush`, `sadd`, `scard`, `srem`, `hdel`, `hlen`,
+        `hincrby`, `llen`, `linsert`, `lrem`, `zadd`, `zrem`, `zcard`,
+        `zcount`, `zrangestore`, `geoadd` and `geosearchstore`; `Bool` for `setnx`, `hexists`,
+        `expire`, `persist`, `renamenx`, `pfadd`, `sismember` and `hsetnx`;
+        `ByteString` for `ping` and `keyType`; `Maybe ByteString` for `get`,
+        `getdel`, `getex`, `hget`, `lindex`, `lpop`, `rpop`, `spop` and
+        `srandmember`; `[ByteString]` for `lrange`, `smembers`, `sdiff`,
+        `sinter`, `sunion`, `hkeys`, `hvals` and `zrange`;
+        `[Maybe ByteString]` for `mget`, `hmget` and `geohash`;
+        `[(ByteString, ByteString)]` for `hgetall`; `Double` for
+        `incrbyfloat`, `hincrbyfloat` and `zincrby`; `Maybe Double` for
+        `zscore` and `geodist`; `Maybe Integer` for `zrank` and `zrevrank`;
+        `[Maybe (Double, Double)]` for `geopos`; and raw `RespData` for
+        `clusterSlots` and the `georadius*`/`geosearch` queries, whose reply
+        shape depends on their flags.
+    *   Commands that return stored values gain an `…As` variant that decodes
+        the reply to any `FromResp` type: `getAs`, `mgetAs`, `getdelAs`,
+        `getexAs`, `hgetAs`, `hmgetAs`, `hvalsAs`, `hgetallAs`, `lrangeAs`,
+        `lindexAs`, `lpopAs`, `rpopAs`, `smembersAs`, `spopAs`,
+        `srandmemberAs`, `sdiffAs`, `sinterAs`, `sunionAs` and `zrangeAs`.
+        A reply that does not match the requested type still fails with
+        `RedisConversionError`.
+    *   New `FromResp` instances for `Double`, `Maybe Double`,
+        `Maybe Integer`, `[Maybe ByteString]`, `[(ByteString, ByteString)]`
+        and `[Maybe (Double, Double)]`.
+    *   `CommandDescriptor` and the single interpreter are unchanged
+        (ADR-0003); standalone, cluster, sequential and environment backends
+        all get the new types.
+    *   Migration: remove the result annotation. If you decoded a stored value
+        to another type (say `Maybe Text`), call the `…As` variant, e.g.
+        `Redis.getAs "k" :: m (Maybe Text)`. If you decoded a count, flag or
+        status to another type, decode the natural result instead, e.g.
+        compare `del`'s `Integer` with `0` rather than reading it as `Bool`.
 *   **Commands in an application's own monad stack**
     *   New module `Database.Redis.Env`: every Redis command as a plain
         function constrained by `(MonadReader env m, HasRedis env, MonadIO m)`,

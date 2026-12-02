@@ -12,6 +12,7 @@ module Database.Redis.FromResp
   ) where
 
 import           Data.ByteString           (ByteString)
+import qualified Data.ByteString.Char8     as BS8
 import           Data.Text                 (Text)
 import qualified Data.Text.Encoding        as TE
 import           Database.Redis.RedisError (RedisClientError (..))
@@ -94,6 +95,74 @@ instance FromResp (Maybe Text) where
   fromResp :: RespData -> Either RedisClientError (Maybe Text)
   fromResp RespNullBulkString = Right Nothing
   fromResp rd                 = Just <$> fromResp rd
+
+-- | 'Nothing' for 'RespNullBulkString', otherwise delegates to the 'Integer'
+-- instance. @ZRANK@ replies this way for a missing member.
+instance FromResp (Maybe Integer) where
+  fromResp :: RespData -> Either RedisClientError (Maybe Integer)
+  fromResp RespNullBulkString = Right Nothing
+  fromResp rd                 = Just <$> fromResp rd
+
+-- | Parses a bulk or simple string holding a decimal number, as Redis replies
+-- to @INCRBYFLOAT@ and @ZSCORE@. @inf@ and @-inf@ are infinities.
+instance FromResp Double where
+  fromResp :: RespData -> Either RedisClientError Double
+  fromResp rd = case fromResp rd of
+    Left err -> Left err
+    Right (bs :: ByteString) -> maybe (Left (RedisConversionError rd)) Right (parseDouble bs)
+
+-- | 'Nothing' for 'RespNullBulkString', otherwise delegates to the 'Double' instance.
+instance FromResp (Maybe Double) where
+  fromResp :: RespData -> Either RedisClientError (Maybe Double)
+  fromResp RespNullBulkString = Right Nothing
+  fromResp rd                 = Just <$> fromResp rd
+
+-- | Decodes each element of a 'RespArray' with the @Maybe ByteString@
+-- instance, as @MGET@ and @HMGET@ reply.
+instance FromResp [Maybe ByteString] where
+  fromResp :: RespData -> Either RedisClientError [Maybe ByteString]
+  fromResp (RespError message) = Left $ RedisServerError message
+  fromResp (RespArray xs)      = traverse fromResp xs
+  fromResp rd                  = Left (RedisConversionError rd)
+
+-- | Pairs a flat field\/value 'RespArray', as @HGETALL@ replies.
+instance FromResp [(ByteString, ByteString)] where
+  fromResp :: RespData -> Either RedisClientError [(ByteString, ByteString)]
+  fromResp (RespError message) = Left $ RedisServerError message
+  fromResp rd@(RespArray xs)   = either (const (Left (RedisConversionError rd))) Right (pairs xs)
+    where
+      pairs (field : value : rest) = (:) <$> ((,) <$> fromResp field <*> fromResp value) <*> pairs rest
+      pairs []                     = Right []
+      pairs [_]                    = Left (RedisConversionError rd)
+  fromResp rd                  = Left (RedisConversionError rd)
+
+-- | Longitude\/latitude pairs, with 'Nothing' for a missing member, as
+-- @GEOPOS@ replies.
+instance FromResp [Maybe (Double, Double)] where
+  fromResp :: RespData -> Either RedisClientError [Maybe (Double, Double)]
+  fromResp (RespError message) = Left $ RedisServerError message
+  fromResp rd@(RespArray xs)   = either (const (Left (RedisConversionError rd))) Right (traverse position xs)
+    where
+      position RespNullBulkString         = Right Nothing
+      position (RespArray [lon, lat])     = Just <$> ((,) <$> fromResp lon <*> fromResp lat)
+      position other                      = Left (RedisConversionError other)
+  fromResp rd                  = Left (RedisConversionError rd)
+
+parseDouble :: ByteString -> Maybe Double
+parseDouble bs = case BS8.unpack bs of
+  "inf"      -> Just (1 / 0)
+  "+inf"     -> Just (1 / 0)
+  "-inf"     -> Just (-1 / 0)
+  '+' : rest -> readDouble rest
+  text       -> readDouble text
+  where
+    readDouble text = case reads (normalise text) of
+      [(value, "")] -> Just value
+      _             -> Nothing
+    -- 'reads' needs a digit on both sides of the decimal point.
+    normalise ('-' : rest) = '-' : normalise rest
+    normalise ('.' : rest) = '0' : '.' : rest
+    normalise text         = text
 
 rejectServerError :: RespData -> Either RedisClientError RespData
 rejectServerError (RespError message) = Left $ RedisServerError message

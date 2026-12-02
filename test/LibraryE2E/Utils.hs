@@ -161,7 +161,7 @@ probeNode target =
       (targetHost target) (Just $ targetPort target))
     close $ \connection -> do
       pingResponse <- runDirect connection ping
-      unless (pingResponse == RespSimpleString "PONG") $
+      unless (pingResponse == "PONG") $
         throwIO $ userError $ "Unexpected PING response: "
           ++ show pingResponse
       clusterInfo <- runRaw connection ["CLUSTER", "INFO"]

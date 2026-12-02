@@ -87,6 +87,14 @@ bumpVisits
   -> m Integer
 bumpVisits page = Redis.incr ("visits:" <> page)
 
+-- | Discarded, voided and printed results need no annotation.
+unannotatedCalls :: (MonadReader env m, HasRedis env, MonadIO m) => m ()
+unannotatedCalls = do
+  _ <- Redis.set "k" "v"
+  void (Redis.del ["k"])
+  n <- Redis.incr "k"
+  liftIO (print n)
+
 -- ---------------------------------------------------------------------------
 -- Specs
 -- ---------------------------------------------------------------------------
@@ -113,8 +121,23 @@ main = hspec $ do
       (client, replies, sent) <- mockStandaloneClient
       putMVar replies "+OK\r\n"
       (ok, _) <- runApp (Env "app" client) $ Redis.set "k" "v"
-      (ok :: Bool) `shouldBe` True
+      ok `shouldBe` ()
       readIORef sent `shouldReturn` "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n"
+      closeStandaloneClient client
+
+    it "return each command's natural type" $ do
+      (client, replies, _) <- mockStandaloneClient
+      putMVar replies "$1\r\nv\r\n"
+      (value, _) <- runApp (Env "app" client) $ Redis.get "k"
+      value `shouldBe` Just "v"
+      (unannotatedCalls :: App StandaloneClient ()) `seq` closeStandaloneClient client
+
+    it "decode a stored value to the caller's type through an As variant" $ do
+      (client, replies, sent) <- mockStandaloneClient
+      putMVar replies "$1\r\nv\r\n"
+      (value, _) <- runApp (Env "app" client) $ Redis.getAs "k"
+      value `shouldBe` RespBulkString "v"
+      readIORef sent `shouldReturn` "*2\r\n$3\r\nGET\r\n$1\r\nk\r\n"
       closeStandaloneClient client
 
   describe "The same user code on both backends" $ do

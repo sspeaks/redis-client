@@ -67,13 +67,13 @@ main = hspec $ describe "authenticated Redis Cluster interoperability" $ do
           keysOnTwoMasters client
 
         runCluster client (set firstKey "password-first")
-          `shouldReturn` RespSimpleString "OK"
+          `shouldReturn` ()
         runCluster client (set secondKey "password-second")
-          `shouldReturn` RespSimpleString "OK"
+          `shouldReturn` ()
         runCluster client (get firstKey)
-          `shouldReturn` RespBulkString "password-first"
+          `shouldReturn` Just "password-first"
         runCluster client ping
-          `shouldReturn` RespSimpleString "PONG"
+          `shouldReturn` "PONG"
         firstConnections <- connectionCount counts firstAddress
         secondConnections <- connectionCount counts secondAddress
         firstConnections `shouldSatisfy` (> 0)
@@ -101,8 +101,8 @@ main = hspec $ describe "authenticated Redis Cluster interoperability" $ do
         runCluster client (get replacementKey)
           `shouldReturn`
             if replacementKey == firstKey
-              then RespBulkString "password-first"
-              else RespBulkString "password-second"
+              then Just "password-first"
+              else Just "password-second"
         connectionsAfter <- connectionCount counts replacementAddress
         connectionsAfter `shouldSatisfy` (> connectionsBefore)
 
@@ -120,13 +120,13 @@ main = hspec $ describe "authenticated Redis Cluster interoperability" $ do
           _                -> False
 
         runCluster client (set firstKey "acl-first")
-          `shouldReturn` RespSimpleString "OK"
+          `shouldReturn` ()
         runCluster client (set secondKey "acl-second")
-          `shouldReturn` RespSimpleString "OK"
+          `shouldReturn` ()
         runCluster client (get firstKey)
-          `shouldReturn` RespBulkString "acl-first"
+          `shouldReturn` Just "acl-first"
         runCluster client (get secondKey)
-          `shouldReturn` RespBulkString "acl-second"
+          `shouldReturn` Just "acl-second"
 
 trackingConnector
   :: IORef (Map.Map NodeAddress Int)
@@ -181,13 +181,9 @@ killNormalClients
   -> IO Integer
 killNormalClients authentication address =
   bracket (clusterPlaintextConnector address) close $ \admin -> do
-    authResponse <- runDirect admin $ case authentication of
+    runDirect admin $ case authentication of
       ClusterPassword password     -> auth "default" password
       ClusterACL username password -> auth username password
-    authResponse `shouldSatisfy` \case
-      RespSimpleString "OK" -> True
-      RespArray _           -> True
-      _                     -> False
 
     response <- runRaw admin ["CLIENT", "KILL", "TYPE", "normal", "SKIPME", "yes"]
     case response of

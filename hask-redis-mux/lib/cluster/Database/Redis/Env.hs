@@ -50,7 +50,7 @@
 --   visits <- tryRedis (Redis.incr \"visits\")
 --   case visits of
 --     Left err -> modify (show err :)
---     Right (n :: Integer) -> modify (show n :)
+--     Right n -> modify (show n :)
 --
 -- main :: IO ()
 -- main = withStandaloneClient defaultStandaloneConfig $ \\client ->
@@ -69,7 +69,9 @@ module Database.Redis.Env
   , ping
   , set
   , get
+  , getAs
   , mget
+  , mgetAs
   , setnx
   , decr
   , psetex
@@ -86,13 +88,18 @@ module Database.Redis.Env
   , decrby
   , incrbyfloat
   , getdel
+  , getdelAs
   , getex
+  , getexAs
   , hset
   , hget
+  , hgetAs
   , hmget
+  , hmgetAs
   , hexists
   , lpush
   , lrange
+  , lrangeAs
   , expire
   , ttl
   , persist
@@ -105,27 +112,38 @@ module Database.Redis.Env
   , pfmerge
   , rpush
   , lpop
+  , lpopAs
   , rpop
+  , rpopAs
   , sadd
   , smembers
+  , smembersAs
   , scard
   , sismember
   , srem
   , sdiff
+  , sdiffAs
   , sinter
+  , sinterAs
   , sunion
+  , sunionAs
   , spop
+  , spopAs
   , srandmember
+  , srandmemberAs
   , hdel
   , hkeys
   , hvals
+  , hvalsAs
   , hgetall
+  , hgetallAs
   , hlen
   , hsetnx
   , hincrby
   , hincrbyfloat
   , llen
   , lindex
+  , lindexAs
   , linsert
   , lset
   , ltrim
@@ -134,6 +152,7 @@ module Database.Redis.Env
   , clientReply
   , zadd
   , zrange
+  , zrangeAs
   , zrem
   , zcard
   , zscore
@@ -242,499 +261,649 @@ runCommandDescriptor descriptor =
 
 -- | 'Command.ping' on the environment's client.
 ping
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
-  => m a
+  :: (MonadReader env m, HasRedis env, MonadIO m)
+  => m ByteString
 ping = liftRedis (Command.ping)
 
 -- | 'Command.set' on the environment's client.
 set
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> ByteString
-  -> m a
+  -> m ()
 set a1 a2 = liftRedis (Command.set a1 a2)
 
 -- | 'Command.get' on the environment's client.
 get
+  :: (MonadReader env m, HasRedis env, MonadIO m)
+  => ByteString
+  -> m (Maybe ByteString)
+get a1 = liftRedis (Command.get a1)
+
+-- | 'Command.getAs' on the environment's client: 'get' with its
+-- reply decoded to a 'FromResp' type of the caller's choice.
+getAs
   :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
   => ByteString
   -> m a
-get a1 = liftRedis (Command.get a1)
+getAs a1 = liftRedis (Command.getAs a1)
 
 -- | 'Command.mget' on the environment's client.
 mget
+  :: (MonadReader env m, HasRedis env, MonadIO m)
+  => [ByteString]
+  -> m [Maybe ByteString]
+mget a1 = liftRedis (Command.mget a1)
+
+-- | 'Command.mgetAs' on the environment's client: 'mget' with its
+-- reply decoded to a 'FromResp' type of the caller's choice.
+mgetAs
   :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
   => [ByteString]
   -> m a
-mget a1 = liftRedis (Command.mget a1)
+mgetAs a1 = liftRedis (Command.mgetAs a1)
 
 -- | 'Command.setnx' on the environment's client.
 setnx
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> ByteString
-  -> m a
+  -> m Bool
 setnx a1 a2 = liftRedis (Command.setnx a1 a2)
 
 -- | 'Command.decr' on the environment's client.
 decr
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
-  -> m a
+  -> m Integer
 decr a1 = liftRedis (Command.decr a1)
 
 -- | 'Command.psetex' on the environment's client.
 psetex
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> Int
   -> ByteString
-  -> m a
+  -> m ()
 psetex a1 a2 a3 = liftRedis (Command.psetex a1 a2 a3)
 
 -- | 'Command.bulkSet' on the environment's client.
 bulkSet
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => [(ByteString, ByteString)]
-  -> m a
+  -> m ()
 bulkSet a1 = liftRedis (Command.bulkSet a1)
 
 -- | 'Command.flushAll' on the environment's client.
 flushAll
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
-  => m a
+  :: (MonadReader env m, HasRedis env, MonadIO m)
+  => m ()
 flushAll = liftRedis (Command.flushAll)
 
 -- | 'Command.dbsize' on the environment's client.
 dbsize
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
-  => m a
+  :: (MonadReader env m, HasRedis env, MonadIO m)
+  => m Integer
 dbsize = liftRedis (Command.dbsize)
 
 -- | 'Command.del' on the environment's client.
 del
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => [ByteString]
-  -> m a
+  -> m Integer
 del a1 = liftRedis (Command.del a1)
 
 -- | 'Command.exists' on the environment's client.
 exists
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => [ByteString]
-  -> m a
+  -> m Integer
 exists a1 = liftRedis (Command.exists a1)
 
 -- | 'Command.incr' on the environment's client.
 incr
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
-  -> m a
+  -> m Integer
 incr a1 = liftRedis (Command.incr a1)
 
 -- | 'Command.append' on the environment's client.
 append
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> ByteString
-  -> m a
+  -> m Integer
 append a1 a2 = liftRedis (Command.append a1 a2)
 
 -- | 'Command.strlen' on the environment's client.
 strlen
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
-  -> m a
+  -> m Integer
 strlen a1 = liftRedis (Command.strlen a1)
 
 -- | 'Command.setex' on the environment's client.
 setex
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> Int
   -> ByteString
-  -> m a
+  -> m ()
 setex a1 a2 a3 = liftRedis (Command.setex a1 a2 a3)
 
 -- | 'Command.incrby' on the environment's client.
 incrby
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> Int
-  -> m a
+  -> m Integer
 incrby a1 a2 = liftRedis (Command.incrby a1 a2)
 
 -- | 'Command.decrby' on the environment's client.
 decrby
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> Int
-  -> m a
+  -> m Integer
 decrby a1 a2 = liftRedis (Command.decrby a1 a2)
 
 -- | 'Command.incrbyfloat' on the environment's client.
 incrbyfloat
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> Double
-  -> m a
+  -> m Double
 incrbyfloat a1 a2 = liftRedis (Command.incrbyfloat a1 a2)
 
 -- | 'Command.getdel' on the environment's client.
 getdel
+  :: (MonadReader env m, HasRedis env, MonadIO m)
+  => ByteString
+  -> m (Maybe ByteString)
+getdel a1 = liftRedis (Command.getdel a1)
+
+-- | 'Command.getdelAs' on the environment's client: 'getdel' with its
+-- reply decoded to a 'FromResp' type of the caller's choice.
+getdelAs
   :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
   => ByteString
   -> m a
-getdel a1 = liftRedis (Command.getdel a1)
+getdelAs a1 = liftRedis (Command.getdelAs a1)
 
 -- | 'Command.getex' on the environment's client.
 getex
+  :: (MonadReader env m, HasRedis env, MonadIO m)
+  => ByteString
+  -> [ByteString]
+  -> m (Maybe ByteString)
+getex a1 a2 = liftRedis (Command.getex a1 a2)
+
+-- | 'Command.getexAs' on the environment's client: 'getex' with its
+-- reply decoded to a 'FromResp' type of the caller's choice.
+getexAs
   :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
   => ByteString
   -> [ByteString]
   -> m a
-getex a1 a2 = liftRedis (Command.getex a1 a2)
+getexAs a1 a2 = liftRedis (Command.getexAs a1 a2)
 
 -- | 'Command.hset' on the environment's client.
 hset
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> ByteString
   -> ByteString
-  -> m a
+  -> m Integer
 hset a1 a2 a3 = liftRedis (Command.hset a1 a2 a3)
 
 -- | 'Command.hget' on the environment's client.
 hget
+  :: (MonadReader env m, HasRedis env, MonadIO m)
+  => ByteString
+  -> ByteString
+  -> m (Maybe ByteString)
+hget a1 a2 = liftRedis (Command.hget a1 a2)
+
+-- | 'Command.hgetAs' on the environment's client: 'hget' with its
+-- reply decoded to a 'FromResp' type of the caller's choice.
+hgetAs
   :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
   => ByteString
   -> ByteString
   -> m a
-hget a1 a2 = liftRedis (Command.hget a1 a2)
+hgetAs a1 a2 = liftRedis (Command.hgetAs a1 a2)
 
 -- | 'Command.hmget' on the environment's client.
 hmget
+  :: (MonadReader env m, HasRedis env, MonadIO m)
+  => ByteString
+  -> [ByteString]
+  -> m [Maybe ByteString]
+hmget a1 a2 = liftRedis (Command.hmget a1 a2)
+
+-- | 'Command.hmgetAs' on the environment's client: 'hmget' with its
+-- reply decoded to a 'FromResp' type of the caller's choice.
+hmgetAs
   :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
   => ByteString
   -> [ByteString]
   -> m a
-hmget a1 a2 = liftRedis (Command.hmget a1 a2)
+hmgetAs a1 a2 = liftRedis (Command.hmgetAs a1 a2)
 
 -- | 'Command.hexists' on the environment's client.
 hexists
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> ByteString
-  -> m a
+  -> m Bool
 hexists a1 a2 = liftRedis (Command.hexists a1 a2)
 
 -- | 'Command.lpush' on the environment's client.
 lpush
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> [ByteString]
-  -> m a
+  -> m Integer
 lpush a1 a2 = liftRedis (Command.lpush a1 a2)
 
 -- | 'Command.lrange' on the environment's client.
 lrange
+  :: (MonadReader env m, HasRedis env, MonadIO m)
+  => ByteString
+  -> Int
+  -> Int
+  -> m [ByteString]
+lrange a1 a2 a3 = liftRedis (Command.lrange a1 a2 a3)
+
+-- | 'Command.lrangeAs' on the environment's client: 'lrange' with its
+-- reply decoded to a 'FromResp' type of the caller's choice.
+lrangeAs
   :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
   => ByteString
   -> Int
   -> Int
   -> m a
-lrange a1 a2 a3 = liftRedis (Command.lrange a1 a2 a3)
+lrangeAs a1 a2 a3 = liftRedis (Command.lrangeAs a1 a2 a3)
 
 -- | 'Command.expire' on the environment's client.
 expire
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> Int
-  -> m a
+  -> m Bool
 expire a1 a2 = liftRedis (Command.expire a1 a2)
 
 -- | 'Command.ttl' on the environment's client.
 ttl
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
-  -> m a
+  -> m Integer
 ttl a1 = liftRedis (Command.ttl a1)
 
 -- | 'Command.persist' on the environment's client.
 persist
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
-  -> m a
+  -> m Bool
 persist a1 = liftRedis (Command.persist a1)
 
 -- | 'Command.keyType' on the environment's client.
 keyType
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
-  -> m a
+  -> m ByteString
 keyType a1 = liftRedis (Command.keyType a1)
 
 -- | 'Command.rename' on the environment's client.
 rename
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> ByteString
-  -> m a
+  -> m ()
 rename a1 a2 = liftRedis (Command.rename a1 a2)
 
 -- | 'Command.renamenx' on the environment's client.
 renamenx
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> ByteString
-  -> m a
+  -> m Bool
 renamenx a1 a2 = liftRedis (Command.renamenx a1 a2)
 
 -- | 'Command.unlink' on the environment's client.
 unlink
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => [ByteString]
-  -> m a
+  -> m Integer
 unlink a1 = liftRedis (Command.unlink a1)
 
 -- | 'Command.pfadd' on the environment's client.
 pfadd
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> [ByteString]
-  -> m a
+  -> m Bool
 pfadd a1 a2 = liftRedis (Command.pfadd a1 a2)
 
 -- | 'Command.pfcount' on the environment's client.
 pfcount
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => [ByteString]
-  -> m a
+  -> m Integer
 pfcount a1 = liftRedis (Command.pfcount a1)
 
 -- | 'Command.pfmerge' on the environment's client.
 pfmerge
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> [ByteString]
-  -> m a
+  -> m ()
 pfmerge a1 a2 = liftRedis (Command.pfmerge a1 a2)
 
 -- | 'Command.rpush' on the environment's client.
 rpush
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> [ByteString]
-  -> m a
+  -> m Integer
 rpush a1 a2 = liftRedis (Command.rpush a1 a2)
 
 -- | 'Command.lpop' on the environment's client.
 lpop
+  :: (MonadReader env m, HasRedis env, MonadIO m)
+  => ByteString
+  -> m (Maybe ByteString)
+lpop a1 = liftRedis (Command.lpop a1)
+
+-- | 'Command.lpopAs' on the environment's client: 'lpop' with its
+-- reply decoded to a 'FromResp' type of the caller's choice.
+lpopAs
   :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
   => ByteString
   -> m a
-lpop a1 = liftRedis (Command.lpop a1)
+lpopAs a1 = liftRedis (Command.lpopAs a1)
 
 -- | 'Command.rpop' on the environment's client.
 rpop
+  :: (MonadReader env m, HasRedis env, MonadIO m)
+  => ByteString
+  -> m (Maybe ByteString)
+rpop a1 = liftRedis (Command.rpop a1)
+
+-- | 'Command.rpopAs' on the environment's client: 'rpop' with its
+-- reply decoded to a 'FromResp' type of the caller's choice.
+rpopAs
   :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
   => ByteString
   -> m a
-rpop a1 = liftRedis (Command.rpop a1)
+rpopAs a1 = liftRedis (Command.rpopAs a1)
 
 -- | 'Command.sadd' on the environment's client.
 sadd
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> [ByteString]
-  -> m a
+  -> m Integer
 sadd a1 a2 = liftRedis (Command.sadd a1 a2)
 
 -- | 'Command.smembers' on the environment's client.
 smembers
+  :: (MonadReader env m, HasRedis env, MonadIO m)
+  => ByteString
+  -> m [ByteString]
+smembers a1 = liftRedis (Command.smembers a1)
+
+-- | 'Command.smembersAs' on the environment's client: 'smembers' with its
+-- reply decoded to a 'FromResp' type of the caller's choice.
+smembersAs
   :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
   => ByteString
   -> m a
-smembers a1 = liftRedis (Command.smembers a1)
+smembersAs a1 = liftRedis (Command.smembersAs a1)
 
 -- | 'Command.scard' on the environment's client.
 scard
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
-  -> m a
+  -> m Integer
 scard a1 = liftRedis (Command.scard a1)
 
 -- | 'Command.sismember' on the environment's client.
 sismember
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> ByteString
-  -> m a
+  -> m Bool
 sismember a1 a2 = liftRedis (Command.sismember a1 a2)
 
 -- | 'Command.srem' on the environment's client.
 srem
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> [ByteString]
-  -> m a
+  -> m Integer
 srem a1 a2 = liftRedis (Command.srem a1 a2)
 
 -- | 'Command.sdiff' on the environment's client.
 sdiff
+  :: (MonadReader env m, HasRedis env, MonadIO m)
+  => [ByteString]
+  -> m [ByteString]
+sdiff a1 = liftRedis (Command.sdiff a1)
+
+-- | 'Command.sdiffAs' on the environment's client: 'sdiff' with its
+-- reply decoded to a 'FromResp' type of the caller's choice.
+sdiffAs
   :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
   => [ByteString]
   -> m a
-sdiff a1 = liftRedis (Command.sdiff a1)
+sdiffAs a1 = liftRedis (Command.sdiffAs a1)
 
 -- | 'Command.sinter' on the environment's client.
 sinter
+  :: (MonadReader env m, HasRedis env, MonadIO m)
+  => [ByteString]
+  -> m [ByteString]
+sinter a1 = liftRedis (Command.sinter a1)
+
+-- | 'Command.sinterAs' on the environment's client: 'sinter' with its
+-- reply decoded to a 'FromResp' type of the caller's choice.
+sinterAs
   :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
   => [ByteString]
   -> m a
-sinter a1 = liftRedis (Command.sinter a1)
+sinterAs a1 = liftRedis (Command.sinterAs a1)
 
 -- | 'Command.sunion' on the environment's client.
 sunion
+  :: (MonadReader env m, HasRedis env, MonadIO m)
+  => [ByteString]
+  -> m [ByteString]
+sunion a1 = liftRedis (Command.sunion a1)
+
+-- | 'Command.sunionAs' on the environment's client: 'sunion' with its
+-- reply decoded to a 'FromResp' type of the caller's choice.
+sunionAs
   :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
   => [ByteString]
   -> m a
-sunion a1 = liftRedis (Command.sunion a1)
+sunionAs a1 = liftRedis (Command.sunionAs a1)
 
 -- | 'Command.spop' on the environment's client.
 spop
+  :: (MonadReader env m, HasRedis env, MonadIO m)
+  => ByteString
+  -> m (Maybe ByteString)
+spop a1 = liftRedis (Command.spop a1)
+
+-- | 'Command.spopAs' on the environment's client: 'spop' with its
+-- reply decoded to a 'FromResp' type of the caller's choice.
+spopAs
   :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
   => ByteString
   -> m a
-spop a1 = liftRedis (Command.spop a1)
+spopAs a1 = liftRedis (Command.spopAs a1)
 
 -- | 'Command.srandmember' on the environment's client.
 srandmember
+  :: (MonadReader env m, HasRedis env, MonadIO m)
+  => ByteString
+  -> m (Maybe ByteString)
+srandmember a1 = liftRedis (Command.srandmember a1)
+
+-- | 'Command.srandmemberAs' on the environment's client: 'srandmember' with its
+-- reply decoded to a 'FromResp' type of the caller's choice.
+srandmemberAs
   :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
   => ByteString
   -> m a
-srandmember a1 = liftRedis (Command.srandmember a1)
+srandmemberAs a1 = liftRedis (Command.srandmemberAs a1)
 
 -- | 'Command.hdel' on the environment's client.
 hdel
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> [ByteString]
-  -> m a
+  -> m Integer
 hdel a1 a2 = liftRedis (Command.hdel a1 a2)
 
 -- | 'Command.hkeys' on the environment's client.
 hkeys
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
-  -> m a
+  -> m [ByteString]
 hkeys a1 = liftRedis (Command.hkeys a1)
 
 -- | 'Command.hvals' on the environment's client.
 hvals
+  :: (MonadReader env m, HasRedis env, MonadIO m)
+  => ByteString
+  -> m [ByteString]
+hvals a1 = liftRedis (Command.hvals a1)
+
+-- | 'Command.hvalsAs' on the environment's client: 'hvals' with its
+-- reply decoded to a 'FromResp' type of the caller's choice.
+hvalsAs
   :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
   => ByteString
   -> m a
-hvals a1 = liftRedis (Command.hvals a1)
+hvalsAs a1 = liftRedis (Command.hvalsAs a1)
 
 -- | 'Command.hgetall' on the environment's client.
 hgetall
+  :: (MonadReader env m, HasRedis env, MonadIO m)
+  => ByteString
+  -> m [(ByteString, ByteString)]
+hgetall a1 = liftRedis (Command.hgetall a1)
+
+-- | 'Command.hgetallAs' on the environment's client: 'hgetall' with its
+-- reply decoded to a 'FromResp' type of the caller's choice.
+hgetallAs
   :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
   => ByteString
   -> m a
-hgetall a1 = liftRedis (Command.hgetall a1)
+hgetallAs a1 = liftRedis (Command.hgetallAs a1)
 
 -- | 'Command.hlen' on the environment's client.
 hlen
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
-  -> m a
+  -> m Integer
 hlen a1 = liftRedis (Command.hlen a1)
 
 -- | 'Command.hsetnx' on the environment's client.
 hsetnx
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> ByteString
   -> ByteString
-  -> m a
+  -> m Bool
 hsetnx a1 a2 a3 = liftRedis (Command.hsetnx a1 a2 a3)
 
 -- | 'Command.hincrby' on the environment's client.
 hincrby
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> ByteString
   -> Int
-  -> m a
+  -> m Integer
 hincrby a1 a2 a3 = liftRedis (Command.hincrby a1 a2 a3)
 
 -- | 'Command.hincrbyfloat' on the environment's client.
 hincrbyfloat
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> ByteString
   -> Double
-  -> m a
+  -> m Double
 hincrbyfloat a1 a2 a3 = liftRedis (Command.hincrbyfloat a1 a2 a3)
 
 -- | 'Command.llen' on the environment's client.
 llen
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
-  -> m a
+  -> m Integer
 llen a1 = liftRedis (Command.llen a1)
 
 -- | 'Command.lindex' on the environment's client.
 lindex
+  :: (MonadReader env m, HasRedis env, MonadIO m)
+  => ByteString
+  -> Int
+  -> m (Maybe ByteString)
+lindex a1 a2 = liftRedis (Command.lindex a1 a2)
+
+-- | 'Command.lindexAs' on the environment's client: 'lindex' with its
+-- reply decoded to a 'FromResp' type of the caller's choice.
+lindexAs
   :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
   => ByteString
   -> Int
   -> m a
-lindex a1 a2 = liftRedis (Command.lindex a1 a2)
+lindexAs a1 a2 = liftRedis (Command.lindexAs a1 a2)
 
 -- | 'Command.linsert' on the environment's client.
 linsert
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> ByteString
   -> ByteString
   -> ByteString
-  -> m a
+  -> m Integer
 linsert a1 a2 a3 a4 = liftRedis (Command.linsert a1 a2 a3 a4)
 
 -- | 'Command.lset' on the environment's client.
 lset
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> Int
   -> ByteString
-  -> m a
+  -> m ()
 lset a1 a2 a3 = liftRedis (Command.lset a1 a2 a3)
 
 -- | 'Command.ltrim' on the environment's client.
 ltrim
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> Int
   -> Int
-  -> m a
+  -> m ()
 ltrim a1 a2 a3 = liftRedis (Command.ltrim a1 a2 a3)
 
 -- | 'Command.lrem' on the environment's client.
 lrem
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> Int
   -> ByteString
-  -> m a
+  -> m Integer
 lrem a1 a2 a3 = liftRedis (Command.lrem a1 a2 a3)
 
 -- | 'Command.clientSetInfo' on the environment's client.
 clientSetInfo
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => [ByteString]
-  -> m a
+  -> m ()
 clientSetInfo a1 = liftRedis (Command.clientSetInfo a1)
 
 -- | 'Command.clientReply' on the environment's client.
@@ -746,195 +915,206 @@ clientReply a1 = liftRedis (Command.clientReply a1)
 
 -- | 'Command.zadd' on the environment's client.
 zadd
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> [(Int, ByteString)]
-  -> m a
+  -> m Integer
 zadd a1 a2 = liftRedis (Command.zadd a1 a2)
 
 -- | 'Command.zrange' on the environment's client.
 zrange
+  :: (MonadReader env m, HasRedis env, MonadIO m)
+  => ByteString
+  -> Int
+  -> Int
+  -> Bool
+  -> m [ByteString]
+zrange a1 a2 a3 a4 = liftRedis (Command.zrange a1 a2 a3 a4)
+
+-- | 'Command.zrangeAs' on the environment's client: 'zrange' with its
+-- reply decoded to a 'FromResp' type of the caller's choice.
+zrangeAs
   :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
   => ByteString
   -> Int
   -> Int
   -> Bool
   -> m a
-zrange a1 a2 a3 a4 = liftRedis (Command.zrange a1 a2 a3 a4)
+zrangeAs a1 a2 a3 a4 = liftRedis (Command.zrangeAs a1 a2 a3 a4)
 
 -- | 'Command.zrem' on the environment's client.
 zrem
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> [ByteString]
-  -> m a
+  -> m Integer
 zrem a1 a2 = liftRedis (Command.zrem a1 a2)
 
 -- | 'Command.zcard' on the environment's client.
 zcard
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
-  -> m a
+  -> m Integer
 zcard a1 = liftRedis (Command.zcard a1)
 
 -- | 'Command.zscore' on the environment's client.
 zscore
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> ByteString
-  -> m a
+  -> m (Maybe Double)
 zscore a1 a2 = liftRedis (Command.zscore a1 a2)
 
 -- | 'Command.zrank' on the environment's client.
 zrank
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> ByteString
-  -> m a
+  -> m (Maybe Integer)
 zrank a1 a2 = liftRedis (Command.zrank a1 a2)
 
 -- | 'Command.zrevrank' on the environment's client.
 zrevrank
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> ByteString
-  -> m a
+  -> m (Maybe Integer)
 zrevrank a1 a2 = liftRedis (Command.zrevrank a1 a2)
 
 -- | 'Command.zcount' on the environment's client.
 zcount
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> ByteString
   -> ByteString
-  -> m a
+  -> m Integer
 zcount a1 a2 a3 = liftRedis (Command.zcount a1 a2 a3)
 
 -- | 'Command.zincrby' on the environment's client.
 zincrby
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> Double
   -> ByteString
-  -> m a
+  -> m Double
 zincrby a1 a2 a3 = liftRedis (Command.zincrby a1 a2 a3)
 
 -- | 'Command.zrangestore' on the environment's client.
 zrangestore
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> ByteString
   -> ByteString
   -> ByteString
   -> [ByteString]
-  -> m a
+  -> m Integer
 zrangestore a1 a2 a3 a4 a5 = liftRedis (Command.zrangestore a1 a2 a3 a4 a5)
 
 -- | 'Command.geoadd' on the environment's client.
 geoadd
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> [(Double, Double, ByteString)]
-  -> m a
+  -> m Integer
 geoadd a1 a2 = liftRedis (Command.geoadd a1 a2)
 
 -- | 'Command.geodist' on the environment's client.
 geodist
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> ByteString
   -> ByteString
   -> Maybe GeoUnit
-  -> m a
+  -> m (Maybe Double)
 geodist a1 a2 a3 a4 = liftRedis (Command.geodist a1 a2 a3 a4)
 
 -- | 'Command.geohash' on the environment's client.
 geohash
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> [ByteString]
-  -> m a
+  -> m [Maybe ByteString]
 geohash a1 a2 = liftRedis (Command.geohash a1 a2)
 
 -- | 'Command.geopos' on the environment's client.
 geopos
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> [ByteString]
-  -> m a
+  -> m [Maybe (Double, Double)]
 geopos a1 a2 = liftRedis (Command.geopos a1 a2)
 
 -- | 'Command.georadius' on the environment's client.
 georadius
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> Double
   -> Double
   -> Double
   -> GeoUnit
   -> [GeoRadiusFlag]
-  -> m a
+  -> m RespData
 georadius a1 a2 a3 a4 a5 a6 = liftRedis (Command.georadius a1 a2 a3 a4 a5 a6)
 
 -- | 'Command.georadiusRo' on the environment's client.
 georadiusRo
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> Double
   -> Double
   -> Double
   -> GeoUnit
   -> [GeoRadiusFlag]
-  -> m a
+  -> m RespData
 georadiusRo a1 a2 a3 a4 a5 a6 = liftRedis (Command.georadiusRo a1 a2 a3 a4 a5 a6)
 
 -- | 'Command.georadiusByMember' on the environment's client.
 georadiusByMember
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> ByteString
   -> Double
   -> GeoUnit
   -> [GeoRadiusFlag]
-  -> m a
+  -> m RespData
 georadiusByMember a1 a2 a3 a4 a5 = liftRedis (Command.georadiusByMember a1 a2 a3 a4 a5)
 
 -- | 'Command.georadiusByMemberRo' on the environment's client.
 georadiusByMemberRo
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> ByteString
   -> Double
   -> GeoUnit
   -> [GeoRadiusFlag]
-  -> m a
+  -> m RespData
 georadiusByMemberRo a1 a2 a3 a4 a5 = liftRedis (Command.georadiusByMemberRo a1 a2 a3 a4 a5)
 
 -- | 'Command.geosearch' on the environment's client.
 geosearch
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> GeoSearchFrom
   -> GeoSearchBy
   -> [GeoSearchOption]
-  -> m a
+  -> m RespData
 geosearch a1 a2 a3 a4 = liftRedis (Command.geosearch a1 a2 a3 a4)
 
 -- | 'Command.geosearchstore' on the environment's client.
 geosearchstore
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
+  :: (MonadReader env m, HasRedis env, MonadIO m)
   => ByteString
   -> ByteString
   -> GeoSearchFrom
   -> GeoSearchBy
   -> [GeoSearchOption]
   -> Bool
-  -> m a
+  -> m Integer
 geosearchstore a1 a2 a3 a4 a5 a6 = liftRedis (Command.geosearchstore a1 a2 a3 a4 a5 a6)
 
 -- | 'Command.clusterSlots' on the environment's client.
 clusterSlots
-  :: (MonadReader env m, HasRedis env, MonadIO m, FromResp a)
-  => m a
+  :: (MonadReader env m, HasRedis env, MonadIO m)
+  => m RespData
 clusterSlots = liftRedis (Command.clusterSlots)
 
