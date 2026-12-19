@@ -37,7 +37,7 @@ source-repository head
 common defaults
     default-language: GHC2021
     ghc-options:      -Wall -O2
-    build-depends:    base >=4.19 && <4.22
+    build-depends:    base >=4.19 && <4.23
 
 common test-defaults
     import:           defaults
@@ -82,7 +82,7 @@ library resp
     exposed-modules:  Database.Redis.Resp
     build-depends:    attoparsec >=0.14 && <0.15
                     , bytestring >=0.12 && <0.13
-                    , containers >=0.6 && <0.8
+                    , containers >=0.6 && <0.9
 
 library client
     import:           defaults
@@ -92,12 +92,12 @@ library client
     other-modules:    Database.Redis.Client.TLSConfig
     build-depends:    async >=2.2 && <2.3
                     , bytestring >=0.12 && <0.13
-                    , crypton-x509-system >=1.6 && <1.7
+                    , crypton-x509-system >=1.6 && <1.11
                     , data-default-class >=0.1 && <0.3
                     , dns >=4.2 && <4.3
-                    , iproute >=1.7 && <1.8
+                    , iproute >=1.7 && <1.9
                     , network >=3.2 && <3.3
-                    , tls >=2.1 && <2.2
+                    , tls >=2.1 && <2.8
 
 library crc16
     import:           defaults
@@ -144,7 +144,7 @@ library cluster
     build-depends:    attoparsec >=0.14 && <0.15
                     , bytestring >=0.12 && <0.13
                     , client
-                    , containers >=0.6 && <0.8
+                    , containers >=0.6 && <0.9
                     , crc16
                     , exceptions >=0.10 && <0.11
                     , file-embed >=0.0.16 && <0.1
@@ -152,7 +152,7 @@ library cluster
                     , redis-command-client
                     , resp
                     , stm >=2.5 && <2.6
-                    , time >=1.12 && <1.13
+                    , time >=1.12 && <1.17
                     , vector >=0.13 && <0.14
 
 library redis
@@ -176,7 +176,7 @@ benchmark ConnectionPoolBench
     build-depends:    async >=2.2 && <2.3
                     , client
                     , cluster
-                    , containers >=0.6 && <0.8
+                    , containers >=0.6 && <0.9
 
 benchmark SlotPoolBurstBench
     import:           defaults
@@ -252,7 +252,7 @@ test-suite RespSpec
     main-is:          Spec.hs
     build-depends:    attoparsec >=0.14 && <0.15
                     , bytestring >=0.12 && <0.13
-                    , containers >=0.6 && <0.8
+                    , containers >=0.6 && <0.9
                     , redis-command-client
                     , resp
 
@@ -288,9 +288,9 @@ test-suite ClusterSpec
     main-is:          ClusterSpec.hs
     build-depends:    bytestring >=0.12 && <0.13
                     , cluster
-                    , containers >=0.6 && <0.8
+                    , containers >=0.6 && <0.9
                     , resp
-                    , time >=1.12 && <1.13
+                    , time >=1.12 && <1.17
                     , vector >=0.13 && <0.14
 
 test-suite ClusterCommandSpec
@@ -301,19 +301,19 @@ test-suite ClusterCommandSpec
     build-depends:    bytestring >=0.12 && <0.13
                     , client
                     , cluster
-                    , containers >=0.6 && <0.8
+                    , containers >=0.6 && <0.9
                     , mtl >=2.3 && <2.4
                     , redis-command-client
                     , resp
                     , stm >=2.5 && <2.6
-                    , time >=1.12 && <1.13
+                    , time >=1.12 && <1.17
                     , vector >=0.13 && <0.14
 
 test-suite CommandGrammarSpec
     import:           test-defaults
     type:             exitcode-stdio-1.0
     main-is:          CommandGrammarSpec.hs
-    build-depends:    QuickCheck >=2.14 && <2.16
+    build-depends:    QuickCheck >=2.14 && <2.20
                     , bytestring >=0.12 && <0.13
                     , cluster
                     , redis-command-client
@@ -336,7 +336,7 @@ test-suite ConnectionPoolSpec
     build-depends:    bytestring >=0.12 && <0.13
                     , client
                     , cluster
-                    , containers >=0.6 && <0.8
+                    , containers >=0.6 && <0.9
 
 test-suite ConnectionPoolBenchSpec
     import:           test-defaults
@@ -345,7 +345,7 @@ test-suite ConnectionPoolBenchSpec
     other-modules:    ConnectionPoolBench.Ordering
     hs-source-dirs:   test
                     , bench
-    build-depends:    containers >=0.6 && <0.8
+    build-depends:    containers >=0.6 && <0.9
 
 test-suite StandaloneSpec
     import:           test-defaults
@@ -396,4 +396,4 @@ test-suite EnvSpec
                     , mtl >=2.3 && <2.4
                     , redis-command-client
                     , resp
-                    , time >=1.12 && <1.13
+                    , time >=1.12 && <1.17
