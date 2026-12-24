@@ -143,7 +143,7 @@ optionDocs =
   , OptionDoc
       { optionFlags = "`-h`, `--host HOST`"
       , optionApplies = "`cli`, `fill`, `tunn`, `bench`"
-      , optionDetails = "Redis host or cluster seed node. Required for every mode except `--help`."
+      , optionDetails = "Redis host or cluster seed node: a host name or an IPv4 address. Required for every mode except `--help`."
       }
   , OptionDoc
       { optionFlags = "`-p`, `--port PORT`"

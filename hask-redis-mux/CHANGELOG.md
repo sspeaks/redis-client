@@ -8,8 +8,19 @@
         to stop with `no address found for: redis`.
     *   Names are now looked up by the operating system's resolver instead of
         the `dns` package, so the hosts file and DNS search domains apply too.
-        Only IPv4 addresses are used, as before.
+    *   IPv6 is still not supported. An IPv6 address, or a name that has only
+        IPv6 addresses, stops at once with `no IPv4 address found for: ...`.
     *   Removed the `dns` dependency.
+*   **Host names with several addresses**
+    *   When an address refuses the connection or is unreachable, the next one
+        is tried. Only the first address used to be tried. All of them share
+        the connection deadline, so an address that never answers can still
+        use it up.
+*   **TLS names and addresses**
+    *   A host name may end in a dot, as in `redis.example.com.`. The
+        certificate used to be refused.
+    *   An IPv4 address is accepted when the certificate lists that address and
+        no DNS names. Such a certificate used to be refused.
 
 ## 0.3.0.0 -- 2026-12-24
 
