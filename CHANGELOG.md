@@ -1,6 +1,6 @@
 # Revision history for redis-client
 
-## 0.6.1.0 -- Unreleased
+## 0.6.1.0 -- 2026-12-24
 
 *   **Host names without a dot**
     *   `--host` accepts a name without a dot, such as a Docker Compose
