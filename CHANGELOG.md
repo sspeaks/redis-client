@@ -7,6 +7,13 @@
         service called `redis`, in every mode. It used to stop with
         `no address found for: redis`. The hosts file and DNS search domains
         now apply too.
+*   **More host names and addresses for `--host`**
+    *   A name with several addresses connects to the first one that accepts.
+        Only the first address used to be tried.
+    *   With `--tls`, a name may end in a dot, and an IPv4 address works with a
+        certificate that lists only IP addresses.
+    *   IPv6 is still not supported. An IPv6 address, or a name that has only
+        IPv6 addresses, stops with `no IPv4 address found for: ...`.
 
 ## 0.6.0.0 -- 2026-12-24
 

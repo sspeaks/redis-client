@@ -39,8 +39,10 @@ import qualified Data.ByteString.Lazy                  as LBS
 import           Data.Default.Class                    (def)
 import           Data.IORef                            (atomicModifyIORef',
                                                         newIORef)
-import           Data.IP                               (IPv4, toHostAddress)
+import           Data.IP                               (toHostAddress)
 import           Data.Kind                             (Type)
+import           Data.List                             (unsnoc)
+import           Data.List.NonEmpty                    (NonEmpty (..), nonEmpty)
 import           Data.Word                             (Word32)
 import           Database.Redis.Client.ConnectionSetup (CleanupRegistrar,
                                                         ConnectionPhase (..),
@@ -50,7 +52,8 @@ import           Database.Redis.Client.ConnectionSetup (CleanupRegistrar,
                                                         runPlaintextSetup,
                                                         runTLSSetup)
 import           Database.Redis.Client.TLSConfig       (parseTLSVerificationBypass,
-                                                        tlsInsecureEnvironmentVariable)
+                                                        tlsInsecureEnvironmentVariable,
+                                                        validateServerCertificate)
 import           Network.Socket                        (AddrInfo (..),
                                                         Family (AF_INET),
                                                         HostAddress,
@@ -85,6 +88,7 @@ import           System.IO                             (BufferMode (LineBufferin
 import           System.Timeout                        (timeout)
 import           System.X509.Unix                      (getSystemCertificateStore)
 import           Text.Printf                           (printf)
+import           Text.Read                             (readMaybe)
 
 receiveTimeoutMicroseconds :: Int
 receiveTimeoutMicroseconds = 300 * 1000000
@@ -211,14 +215,14 @@ connectPlaintextWithCleanup setPhase registerCleanup hostname port =
     , plaintextConnectSocket = \sock ipCorrectEndian ->
         S.connect sock
           (SockAddrInet (maybe 6379 fromIntegral port) ipCorrectEndian)
-          `catch` \(e :: IOException) -> do
-            printf "Wasn't able to connect to the server: %s...\n" (show e)
-            putStrLn "Tried to use a plain text socket on port 6379. Did you mean to use TLS on port 6380?"
-            throwIO e
     , plaintextCloseSocket = S.close
     , plaintextConnected = \sock ipCorrectEndian cleanup ->
         ConnectedPlainTextClient hostname ipCorrectEndian sock cleanup
     }
+    `catch` \(e :: IOException) -> do
+      printf "Wasn't able to connect to the server: %s...\n" (show e)
+      putStrLn "Tried to use a plain text socket on port 6379. Did you mean to use TLS on port 6380?"
+      throwIO e
 
 connectTLSWithPhases
   :: PhaseSetter
@@ -271,7 +275,7 @@ connectTLSWithCleanup setPhase registerCleanup
   where
     tlsClientParams allowInsecure store =
       let baseParams =
-            (defaultParamsClient certHostname "redis-server")
+            (defaultParamsClient tlsName "redis-server")
               { clientSupported =
                   def
                     { supportedVersions = [TLS13, TLS12]
@@ -288,6 +292,12 @@ connectTLSWithCleanup setPhase registerCleanup
                  def {onServerCertificate = \_ _ _ _ -> pure []}
              }
            else baseParams
+             { clientHooks = def {onServerCertificate = validateServerCertificate}
+             }
+
+    -- Certificates and SNI (RFC 6066) name a host without the trailing dot
+    -- that marks a fully qualified DNS name.
+    tlsName = withoutTrailingDot certHostname
 
 localCleanupRegistrar :: CleanupRegistrar
 localCleanupRegistrar cleanup = do
@@ -348,20 +358,31 @@ configureSocket sock = do
   setSocketOption sock NoDelay 1
   setSocketOption sock KeepAlive 1
 
--- | Resolve a hostname or IP address string to a 'HostAddress'.
--- Handles @\"localhost\"@ and dotted-quad IPv4 literals itself, and asks the
--- system resolver for every other name. That covers names without a dot (such
--- as a Docker Compose service), the hosts file and DNS search domains.
-resolve :: String -> IO HostAddress
-resolve "localhost" = return (tupleToHostAddress (127, 0, 0, 1))
-resolve address =
-  case reads address :: [(IPv4, String)] of
-    [(ip, "")] -> return (toHostAddress ip)
-    _ -> do
+-- | Resolve a hostname or IP address string to its IPv4 addresses, in the
+-- order to try them. Handles @\"localhost\"@ and dotted-quad IPv4 literals
+-- itself, and asks the system resolver for every other name. That covers names
+-- without a dot (such as a Docker Compose service), the hosts file and DNS
+-- search domains. IPv6 is not supported.
+resolve :: String -> IO (NonEmpty HostAddress)
+resolve address
+  | withoutTrailingDot address == "localhost" =
+      return $ tupleToHostAddress (127, 0, 0, 1) :| []
+  | Just ip <- readMaybe address = return $ toHostAddress ip :| []
+  | otherwise = do
       result <- systemLookup address
-      case result of
-        Right (AddrInfo {addrAddress = SockAddrInet _ host} : _) -> return host
-        _ -> error $ "no address found for: " ++ address
+      let hosts = [host | Right infos <- [result]
+                        , AddrInfo {addrAddress = SockAddrInet _ host} <- infos]
+      case nonEmpty hosts of
+        Just addresses -> return addresses
+        Nothing -> errorWithoutStackTrace $
+          "no IPv4 address found for: " ++ address
+
+-- | Drop the dot that marks a DNS name as fully qualified.
+withoutTrailingDot :: String -> String
+withoutTrailingDot name =
+  case unsnoc name of
+    Just (bare, '.') -> bare
+    _                -> name
 
 -- | Look up a name's IPv4 addresses with the system resolver.
 --
