@@ -27,9 +27,9 @@ module Database.Redis.RedisError
   ) where
 
 import           Control.Exception   (Exception (..), SomeAsyncException,
-                                      SomeException, throwIO, try)
+                                      SomeException (..), throwIO, try)
 import           Data.ByteString     (ByteString)
-import           Data.Typeable       (Typeable, cast, typeOf)
+import           Data.Typeable       (Typeable, cast)
 import           Data.Word           (Word16)
 import           Database.Redis.Resp (RespData)
 
@@ -122,10 +122,12 @@ instance Eq RedisLifecycleFailure where
         && sameException leftCleanup rightCleanup
   _ == _ = False
 
+-- | Compares the text of the wrapped exceptions, not of the 'SomeException's:
+-- on GHC 9.10 'displayException' on a 'SomeException' appends the backtrace of
+-- the throw, which would make equal failures compare as different.
 sameException :: SomeException -> SomeException -> Bool
-sameException left right =
-  typeOf left == typeOf right
-    && displayException left == displayException right
+sameException (SomeException left) (SomeException right) =
+  displayException left == displayException right
 
 instance Exception RedisClientError
 
