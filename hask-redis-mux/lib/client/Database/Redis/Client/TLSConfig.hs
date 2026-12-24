@@ -51,10 +51,11 @@ validateServerCertificate =
 
 -- | Check that a certificate is for the given host name or IP address.
 --
--- @crypton-x509-validation@ reads the IP addresses in a certificate only when
--- it also lists a DNS name, so it refuses a certificate made for an IP address
--- alone. An IPv4 address that the certificate lists is accepted here; every
--- other case is left to the standard check.
+-- Older versions of @crypton-x509-validation@, such as 1.6, read the IP
+-- addresses in a certificate only when it also lists a DNS name, so they refuse
+-- a certificate made for an IP address alone. An IPv4 address that the
+-- certificate lists is accepted here; every other case is left to the standard
+-- check.
 validateServerName :: String -> Certificate -> [FailedReason]
 validateServerName host certificate
   | Just ip <- readMaybe host
