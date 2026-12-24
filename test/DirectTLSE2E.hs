@@ -65,6 +65,15 @@ main = hspec $ do
         runDirect connection (get "direct:tls:key")
           `shouldReturn` Just "value"
 
+    -- "standalone" is the Compose service name, which has no dot.
+    it "connects to a target host name without a dot" $
+      withEnv "REDIS_CLIENT_TLS_INSECURE" Nothing $
+        bracket
+          (clusterTLSConnector "standalone.redis.test"
+            (NodeAddress "standalone" 6380))
+          close $ \connection ->
+            runDirect connection ping `shouldReturn` "PONG"
+
     it "rejects a wrong certificate hostname" $
       withEnv "REDIS_CLIENT_TLS_INSECURE" Nothing $ do
         result <- try $

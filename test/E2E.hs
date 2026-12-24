@@ -7,7 +7,7 @@ import           AppConfig                       (RunState (..),
 import           Control.Concurrent              (threadDelay)
 import           Control.Exception               (IOException, evaluate,
                                                   finally, try)
-import           Control.Monad                   (void)
+import           Control.Monad                   (forM_, void)
 import qualified Control.Monad.State             as State
 import           Data.Attoparsec.ByteString      (parseOnly)
 import qualified Data.ByteString                 as BS
@@ -620,9 +620,10 @@ main = do
         (code1, _, _) <- runRedisClient ["fill", "--host", "redis.local", "--data", "1", "--pipeline", "0"] ""
         code1 `shouldNotBe` ExitSuccess
 
-      it "cli mode responds to commands" $ do
+      -- "redis" is the Compose service name, which has no dot.
+      forM_ ["redis.local", "redis"] $ \cliHost -> it ("cli mode responds to commands on host " <> cliHost) $ do
         let cp =
-              (proc redisClient ["cli", "--host", "redis.local"]) {std_in = CreatePipe, std_out = CreatePipe, std_err = CreatePipe}
+              (proc redisClient ["cli", "--host", cliHost]) {std_in = CreatePipe, std_out = CreatePipe, std_err = CreatePipe}
         withCreateProcess cp $ \mhin mhout mherr ph -> do
           case (mhin, mhout, mherr) of
             (Just hin, Just hout, Just herr) -> do

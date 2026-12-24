@@ -2,7 +2,11 @@
 
 ## 0.6.1.0 -- Unreleased
 
-*   No changes yet.
+*   **Host names without a dot**
+    *   `--host` accepts a name without a dot, such as a Docker Compose
+        service called `redis`, in every mode. It used to stop with
+        `no address found for: redis`. The hosts file and DNS search domains
+        now apply too.
 
 ## 0.6.0.0 -- 2026-12-24
 
