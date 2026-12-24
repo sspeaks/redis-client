@@ -38,6 +38,8 @@ make those RESP3 types available to command APIs.
 - **Multiplexed pipelining** — concurrent commands share a single TCP connection
 - **Typed returns** via `FromResp` — parse responses as `ByteString`, `Integer`, `Text`, `Bool`, or custom types
 - **TLS support** — connect over TLS with `crypton`
+- **Host names** — any name the operating system can resolve, or an IPv4
+  address; IPv6 is not supported
 - **Bracket-style resource management** — `withStandaloneClient` / `withClusterClient` for exception-safe cleanup
 - **Connection pooling** — automatic pool management for cluster nodes
 

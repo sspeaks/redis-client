@@ -74,6 +74,11 @@ main = hspec $ do
           close $ \connection ->
             runDirect connection ping `shouldReturn` "PONG"
 
+    it "matches the certificate for a host name with a trailing dot" $
+      withEnv "REDIS_CLIENT_TLS_INSECURE" Nothing $
+        bracket (connectTLS "standalone.redis.test." 6380) close $ \connection ->
+          runDirect connection ping `shouldReturn` "PONG"
+
     it "rejects a wrong certificate hostname" $
       withEnv "REDIS_CLIENT_TLS_INSECURE" Nothing $ do
         result <- try $
