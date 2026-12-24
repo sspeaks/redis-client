@@ -1,5 +1,9 @@
 # Revision history for redis-client
 
+## 0.6.1.0 -- Unreleased
+
+*   No changes yet.
+
 ## 0.6.0.0 -- 2026-12-24
 
 *   **Breaking: `--flush` asks before it deletes anything**
