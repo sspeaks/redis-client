@@ -1,6 +1,6 @@
 # Revision history for hask-redis-mux
 
-## 0.3.0.0 -- Unreleased
+## 0.3.0.0 -- 2026-12-24
 
 *   **Breaking: credentials are configured per connection (ADR-0011)**
     *   Renamed the credentials types, because standalone clients use them
@@ -206,10 +206,8 @@
         clients had no connect deadline before.
     *   The connection pool owns its connector: `createPool` takes the
         connector, and `withConnection` no longer does.
-        `createPoolWithAuthentication` authenticates each new pooled
-        connection.
     *   New `connectNode` opens one connection with a deadline and optional
-        `ClusterAuthentication`.
+        `Authentication`.
     *   After authenticating a connection the library sends
         `CLIENT SETINFO LIB-NAME hask-redis-mux` and `LIB-VER`. Error replies
         to those, as from Redis older than 7.2, are ignored.
@@ -255,7 +253,7 @@
         `RedisFailure` class and sit under `SomeRedisFailure` in the exception
         hierarchy. Catching the concrete types (`MultiplexerException`,
         `ConnectionPoolException`, `MultiplexPoolException`,
-        `ConnectionSetupException`, `ClusterAuthenticationException`,
+        `ConnectionSetupException`, `AuthenticationFailed`,
         `ClientReplyModeUnsupported`, `ClientReplyUncertainWrite`) is unchanged.
     *   `runRedis` and the sequential runner now return a multiplexer parse
         failure as `RedisProtocolError (RedisParseFailure _)` and a closed
@@ -329,11 +327,7 @@
 *   **Breaking: cluster test seams removed from `Database.Redis.Cluster.Client`**
     *   Removed `RetryRoute`, `classifyClusterReply`, `detectRedirection` and
         `withRetryAndRefreshUsing`, which existed only for tests; there is no
-        replacement. `RedirectionInfo` and `parseRedirectionError` remain for protocol
-        adapters.
-    *   `ClusterClient`'s constructor is no longer exported; its existing
-        fields remain readable. Create clients with `createClusterClient` or
-        `withClusterClient`.
+        replacement.
 *   **Breaking: RESP frame forwarding replaces command classification**
     *   Added `forwardClusterFrame`, which validates, routes and sends one
         client RESP frame through a `ClusterClient` and returns the reply a
@@ -356,7 +350,7 @@
     *   Public exception boundaries rethrow asynchronous cancellation instead
         of converting it to `Left`.
     *   Redis error replies can no longer decode successfully as `()` or raw
-        `RespData`. `ClusterError` remains as a deprecated migration alias.
+        `RespData`.
 
 *   **Qualified RESP support**
     *   Command parsing and encoding are RESP2-first, with RESP3-shaped map
@@ -393,9 +387,8 @@
         `lrem`, `zrem`, `zcard`, `zscore`, `zrank`, `zrevrank`, `zcount`,
         `zincrby`, and `zrangestore`.
     *   Direct, standalone multiplexed, and cluster clients implement the new
-        methods. Downstream `RedisCommands` instances must also implement them;
-        this source-incompatible typeclass expansion is part of the same
-        `0.3.0.0` release rather than introducing another breaking version.
+        methods. A downstream `RedisCommands` instance gets them from their
+        defaults once it defines `interpretCommandDescriptor`.
     *   Cluster dispatch validates the new command grammar and all participating
         keys before sending. `ZCOUNT` score ranges match the pinned Redis 7.2
         `zslParseRange` boundary, including exclusive finite and infinite bounds.
@@ -406,9 +399,9 @@
     *   Added timeout-aware direct helpers; legacy raw connector helpers remain intentionally unbounded for API compatibility.
     *   Plaintext and TLS setup failures close partially allocated sockets; the separate 300-second post-connect receive timeout is unchanged.
 *   **Per-connection cluster authentication**
-    *   Added `ClusterPassword` and `ClusterACL` construction policies that authenticate seed, pooled, multiplexed, redirected, and replacement connections before use.
+    *   Added `Password` and `ACL` credentials that authenticate seed, pooled, multiplexed, redirected, and replacement connections before use.
     *   Password authentication uses `AUTH password`; named ACL authentication uses `HELLO 2 AUTH username password` and never negotiates RESP3.
-    *   Cluster runtime `auth` now rejects its misleading one-socket behavior; standalone `auth` remains connection-scoped.
+    *   Cluster runtime `auth` now rejects its misleading one-socket behavior.
 *   **Authoritative MOVED recovery**
     *   MOVED commands retry directly at the advertised target without sending `ASKING`, and patch the affected slot before the retry.
     *   Full topology refresh uses a bounded candidate list of the redirect target, known masters, and the original seed.
@@ -416,13 +409,43 @@
 *   **Central cluster error classification**
     *   MOVED, ASK, TRYAGAIN, CLUSTERDOWN, CROSSSLOT, and ordinary Redis errors now share one strict reply classifier across keyed, keyless, and redirected paths.
     *   TRYAGAIN retries the current route with bounded saturating exponential backoff; CLUSTERDOWN performs a best-effort refresh before bounded backoff without replacing the Redis cause when refresh validation or I/O fails.
-    *   CROSSSLOT and ordinary server errors return immediately as typed `ClusterError` values, preserving the complete server error payload.
+    *   CROSSSLOT and ordinary server errors return immediately as typed `RedisClientError` values, preserving the complete server error payload.
 *   **Strict smart routing**
     *   Smart cluster routing now validates commands, subcommands, and argument counts against the pinned Redis 7.2 metadata before dispatch.
     *   Unknown or malformed commands and cross-slot multi-key requests are rejected instead of falling through to first-argument routing.
-    *   The exported `keylessCommands` and `requiresKeyCommands` routing lists are now generated from the pinned metadata snapshot.
+*   **`CLIENT REPLY OFF` and `SKIP` are rejected on shared connections**
+    *   Standalone and cluster clients fail `clientReply OFF` and
+        `clientReply SKIP` with `ClientReplyModeUnsupported` before sending
+        anything, because both would change replies for every caller sharing
+        the connection.
+    *   On a sequential connection, use the new `sendCommandWithoutReply`
+        while replies are off, and `sendClientReplySkipAndCommand` in place of
+        `clientReply SKIP`.
+*   **Stricter TLS verification switch**
+    *   `REDIS_CLIENT_TLS_INSECURE` disables certificate verification only
+        when set to exactly `1`. Unset, empty, `0` and `false` keep it on, and
+        any other value fails. Before, any non-empty value, even `0`,
+        disabled it.
+*   **Fixes**
+    *   Hash tags are honoured anywhere in a key, as in Redis:
+        `prefix{user}:profile` now hashes `user`. Before, only a tag at the
+        start of the key counted, so such keys were routed to the wrong slot.
+    *   `RespMap` is encoded with the RESP3 `%` marker instead of `*`.
+    *   RESP lines must end in exactly CRLF, and `parseStrict` rejects
+        trailing bytes after the first value.
+    *   A malformed, incomplete or overlapping `CLUSTER SLOTS` reply is
+        rejected instead of producing a partial topology.
+    *   Closing a client or destroying a multiplexer wakes the commands still
+        in flight with an error instead of leaving them blocked, and later
+        commands fail instead of reopening connections.
+    *   Cancelling a caller during connection-pool checkout no longer leaks
+        its slot or connection.
+*   **Wider dependency bounds**
+    *   Allows `base` 4.22 (GHC 9.14), `containers` 0.8,
+        `crypton-x509-system` up to 1.10, `iproute` 1.8, `time` up to 1.16 and
+        `tls` up to 2.7.
 
-## 0.1.0.1 -- 2025-02-11
+## 0.1.0.1 -- 2026-02-16
 
 *   First version.
 *   RESP2-first parser, encoder, and direct client basics.

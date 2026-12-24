@@ -24,7 +24,7 @@ extra-source-files: lib/crc16/crc16.c
                   , data/redis-command-metadata.json
 homepage:           https://github.com/sspeaks/redis-client
 bug-reports:        https://github.com/sspeaks/redis-client/issues
-tested-with:        GHC == 9.10.3
+tested-with:        GHC == 9.8.4 || == 9.10.2
 
 source-repository head
     type:     git

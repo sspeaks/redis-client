@@ -11,7 +11,8 @@ import           Control.Concurrent.Chan               (Chan, newChan, readChan,
 import           Control.Concurrent.MVar               (MVar, newEmptyMVar,
                                                         putMVar, takeMVar,
                                                         tryPutMVar, tryTakeMVar)
-import           Control.Exception                     (SomeException, bracket,
+import           Control.Exception                     (SomeException (..),
+                                                        bracket,
                                                         displayException,
                                                         fromException, throwIO,
                                                         toException, try)
@@ -205,8 +206,9 @@ main = hspec $ do
           _                             -> False
       fromException (toException ConnectionPoolClosed)
         `shouldBe` Just ConnectionPoolClosed
-      displayException (toException deadMultiplexer)
-        `shouldBe` displayException deadMultiplexer
+      case toException deadMultiplexer of
+        SomeException wrapped ->
+          displayException wrapped `shouldBe` displayException deadMultiplexer
 
   describe "isConnectionLost" $ do
     it "is True for a transport failure from a lost connection" $

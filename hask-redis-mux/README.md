@@ -208,9 +208,9 @@ main = do
   print result  -- Right (43,Just "43",Nothing)
 ```
 
-## Additional Core Commands (Unreleased 0.3.0.0)
+## Additional Core Commands (since 0.3.0.0)
 
-The unreleased 0.3.0.0 API adds typed wrappers for:
+Version 0.3.0.0 adds typed wrappers for:
 
 - Strings: `append`, `strlen`, `setex`, `incrby`, `decrby`, `incrbyfloat`,
   `getdel`, and `getex`.
@@ -231,8 +231,7 @@ A custom `RedisCommands` instance implements only
 `interpretCommandDescriptor`: every command method has a default that builds
 its `CommandDescriptor` and sends it through that method, so new commands need
 no changes in downstream instances. Requiring `interpretCommandDescriptor` is
-itself a PVP breaking change and is therefore part of the planned 0.3.0.0
-release.
+itself a PVP breaking change and is therefore part of the 0.3.0.0 release.
 
 ## Bracket Pattern (Recommended)
 

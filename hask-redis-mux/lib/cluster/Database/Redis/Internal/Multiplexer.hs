@@ -55,9 +55,10 @@ import           Control.Concurrent.MVar       (MVar, modifyMVar, newEmptyMVar,
                                                 takeMVar, tryPutMVar, withMVar)
 import           Control.Exception             (Exception (..),
                                                 SomeAsyncException,
-                                                SomeException, catch, finally,
-                                                mask, mask_, onException,
-                                                throwIO, toException, try,
+                                                SomeException (..), catch,
+                                                finally, mask, mask_,
+                                                onException, throwIO,
+                                                toException, try,
                                                 uninterruptibleMask_)
 import           Control.Monad                 (forM_, unless, void, when)
 import           Data.ByteString               (ByteString)
@@ -139,7 +140,9 @@ instance Show CommandFailure where
 instance Exception CommandFailure where
   toException = redisFailureToException
   fromException = redisFailureFromException
-  displayException (CommandFailure _ cause) = displayException cause
+  -- Unwrapped, so that GHC 9.10 does not append the throw's backtrace.
+  displayException (CommandFailure _ (SomeException cause)) =
+    displayException cause
 
 -- | Classifies as the cause does. A transport failure keeps the delivery
 -- around its cause, so 'commandDelivery' still answers on the classified
