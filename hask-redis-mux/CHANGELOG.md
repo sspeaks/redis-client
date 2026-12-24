@@ -1,6 +1,6 @@
 # Revision history for hask-redis-mux
 
-## 0.3.1.0 -- Unreleased
+## 0.3.1.0 -- 2026-12-24
 
 *   **Host names without a dot**
     *   Every client and connector can connect to a host name without a dot,
