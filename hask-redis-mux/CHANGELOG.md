@@ -1,5 +1,9 @@
 # Revision history for hask-redis-mux
 
+## 0.3.1.0 -- Unreleased
+
+*   No changes yet.
+
 ## 0.3.0.0 -- 2026-12-24
 
 *   **Breaking: credentials are configured per connection (ADR-0011)**
