@@ -2,7 +2,14 @@
 
 ## 0.3.1.0 -- Unreleased
 
-*   No changes yet.
+*   **Host names without a dot**
+    *   Every client and connector can connect to a host name without a dot,
+        such as a Docker Compose service called `redis`. The connection used
+        to stop with `no address found for: redis`.
+    *   Names are now looked up by the operating system's resolver instead of
+        the `dns` package, so the hosts file and DNS search domains apply too.
+        Only IPv4 addresses are used, as before.
+    *   Removed the `dns` dependency.
 
 ## 0.3.0.0 -- 2026-12-24
 

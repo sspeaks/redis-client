@@ -94,7 +94,6 @@ library client
                     , bytestring >=0.12 && <0.13
                     , crypton-x509-system >=1.6 && <1.11
                     , data-default-class >=0.1 && <0.3
-                    , dns >=4.2 && <4.3
                     , iproute >=1.7 && <1.9
                     , network >=3.2 && <3.3
                     , tls >=2.1 && <2.8
@@ -271,6 +270,7 @@ test-suite ConnectionSetupSpec
     build-depends:    bytestring >=0.12 && <0.13
                     , client
                     , cluster
+                    , network >=3.2 && <3.3
                     , stm
                     , time
 

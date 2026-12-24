@@ -25,14 +25,16 @@ module Database.Redis.Client
   , ConnectionStatus (..)
   ) where
 
+import           Control.Concurrent                    (forkIO, newEmptyMVar,
+                                                        putMVar, takeMVar)
 import           Control.Concurrent.Async              (cancel, waitEitherCatch,
                                                         withAsync)
 import           Control.Exception                     (IOException, bracket,
-                                                        catch, finally, throwIO)
+                                                        catch, finally, throwIO,
+                                                        try)
 import           Control.Monad                         (void)
 import           Control.Monad.IO.Class
 import qualified Data.ByteString                       as BS
-import qualified Data.ByteString.Char8                 as BS8
 import qualified Data.ByteString.Lazy                  as LBS
 import           Data.Default.Class                    (def)
 import           Data.IORef                            (atomicModifyIORef',
@@ -49,16 +51,16 @@ import           Database.Redis.Client.ConnectionSetup (CleanupRegistrar,
                                                         runTLSSetup)
 import           Database.Redis.Client.TLSConfig       (parseTLSVerificationBypass,
                                                         tlsInsecureEnvironmentVariable)
-import           Network.DNS                           (defaultResolvConf,
-                                                        lookupA, makeResolvSeed,
-                                                        withResolver)
-import           Network.Socket                        (Family (AF_INET),
+import           Network.Socket                        (AddrInfo (..),
+                                                        Family (AF_INET),
                                                         HostAddress,
                                                         SockAddr (SockAddrInet),
                                                         Socket,
                                                         SocketOption (..),
                                                         SocketType (Stream),
+                                                        defaultHints,
                                                         defaultProtocol,
+                                                        getAddrInfo,
                                                         setSocketOption, socket,
                                                         tupleToHostAddress)
 import qualified Network.Socket                        as S
@@ -347,15 +349,30 @@ configureSocket sock = do
   setSocketOption sock KeepAlive 1
 
 -- | Resolve a hostname or IP address string to a 'HostAddress'.
--- Handles @\"localhost\"@, dotted-quad IPv4 literals, and DNS A-record lookups.
+-- Handles @\"localhost\"@ and dotted-quad IPv4 literals itself, and asks the
+-- system resolver for every other name. That covers names without a dot (such
+-- as a Docker Compose service), the hosts file and DNS search domains.
 resolve :: String -> IO HostAddress
 resolve "localhost" = return (tupleToHostAddress (127, 0, 0, 1))
 resolve address =
   case reads address :: [(IPv4, String)] of
     [(ip, "")] -> return (toHostAddress ip)
     _ -> do
-      rs <- makeResolvSeed defaultResolvConf
-      result <- withResolver rs $ \resolver -> lookupA resolver (BS8.pack address)
+      result <- systemLookup address
       case result of
-        Right (a : _) -> return (toHostAddress a)
-        _             -> error $ "no address found for: " ++ address
+        Right (AddrInfo {addrAddress = SockAddrInet _ host} : _) -> return host
+        _ -> error $ "no address found for: " ++ address
+
+-- | Look up a name's IPv4 addresses with the system resolver.
+--
+-- The lookup blocks in foreign code, where an asynchronous exception cannot
+-- reach it. It runs on its own thread so that a caller's timeout or
+-- cancellation takes effect at once; an abandoned lookup ends by itself.
+systemLookup :: String -> IO (Either IOException [AddrInfo])
+systemLookup address = do
+  outcome <- newEmptyMVar
+  void $ forkIO $
+    try (getAddrInfo (Just hints) (Just address) Nothing) >>= putMVar outcome
+  takeMVar outcome
+  where
+    hints = defaultHints {addrFamily = AF_INET, addrSocketType = Stream}

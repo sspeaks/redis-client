@@ -8,9 +8,9 @@ module Main (main) where
 import           Control.Concurrent                    (threadDelay)
 import           Control.Concurrent.MVar               (MVar, newEmptyMVar,
                                                         putMVar, takeMVar)
-import           Control.Exception                     (SomeException, finally,
-                                                        fromException, throwIO,
-                                                        try)
+import           Control.Exception                     (SomeException, bracket,
+                                                        finally, fromException,
+                                                        throwIO, try)
 import           Control.Monad.IO.Class                (liftIO)
 import           Data.ByteString                       (ByteString)
 import           Data.IORef                            (IORef,
@@ -27,7 +27,8 @@ import           Database.Redis.Cluster                (NodeAddress (..))
 import           Database.Redis.Cluster.Client         (Authentication (..),
                                                         AuthenticationFailed (..))
 import           Database.Redis.Connector              (ConnectionSetupException (..),
-                                                        connectNode)
+                                                        connectNode,
+                                                        connectPlaintext)
 import           Database.Redis.Internal.Connector     (ConnectionSupervisor (..),
                                                         withConnectionTimeoutSupervised)
 import           Database.Redis.Standalone             (StandaloneClient,
@@ -36,6 +37,10 @@ import           Database.Redis.Standalone             (StandaloneClient,
                                                         createStandaloneClientFromConfig,
                                                         defaultStandaloneConfig)
 import           GHC.Clock                             (getMonotonicTimeNSec)
+import           Network.Socket                        (Family (AF_INET),
+                                                        SockAddr (SockAddrInet),
+                                                        SocketType (Stream))
+import qualified Network.Socket                        as Socket
 import           System.Timeout                        (timeout)
 import           Test.Hspec
 
@@ -152,6 +157,19 @@ main = hspec $ do
       close conn
       readIORef aborts `shouldReturn` 0
       readIORef closes `shouldReturn` 1
+  describe "host name resolution" $ do
+    -- "LOCALHOST" has no dot and, unlike "localhost", is not special-cased,
+    -- so it goes through the same lookup as a Docker Compose service name.
+    it "connects to a host name without a dot" $
+      withLoopbackListener $ \port ->
+        bracket (connectPlaintext "LOCALHOST" port) close $ const $ return ()
+
+    -- A label over 63 characters is refused without asking a name server.
+    it "names the host that has no address" $ do
+      let unresolvable = replicate 64 'a'
+      connectPlaintext unresolvable 6379
+        `shouldThrow` errorCall ("no address found for: " ++ unresolvable)
+
   describe "production plaintext setup deadline" $
     mapM_ plaintextTimeoutCase
       [ (DNSResolution, 0)
@@ -185,6 +203,18 @@ main = hspec $ do
         `shouldThrow` anyIOException
       readIORef (socketCloses counters) `shouldReturn` 1
       readIORef (contextCloses counters) `shouldReturn` 1
+
+-- | Listen on an ephemeral loopback port. The kernel completes connections
+-- from the backlog, so nothing needs to accept them.
+withLoopbackListener :: (Int -> IO a) -> IO a
+withLoopbackListener action =
+  bracket (Socket.socket AF_INET Stream Socket.defaultProtocol) Socket.close $
+    \listener -> do
+      Socket.bind listener $
+        SockAddrInet 0 $ Socket.tupleToHostAddress (127, 0, 0, 1)
+      Socket.listen listener 1
+      port <- Socket.socketPort listener
+      action $ fromIntegral port
 
 plaintextTimeoutCase :: (ConnectionPhase, Int) -> Spec
 plaintextTimeoutCase (stalledPhase, expectedSocketCloses) =
