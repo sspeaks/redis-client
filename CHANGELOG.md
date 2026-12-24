@@ -1,7 +1,46 @@
 # Revision history for redis-client
 
-## 0.6.0.0 -- Unreleased
+## 0.6.0.0 -- 2026-12-24
 
+*   **Breaking: `--flush` asks before it deletes anything**
+    *   `fill --flush` shows the target and asks `Continue? [y/N]`; only `y`
+        or `yes` sends `FLUSHALL`.
+    *   Without a terminal, `--flush` alone is refused. Scripts must pass the
+        new `--force-flush`, which skips the prompt.
+    *   With `--processes` above 1, only the parent asks and flushes, once.
+*   **Breaking: `fill` refuses oversized plans**
+    *   A fill stops before connecting its workers when it asks for more than
+        8 processes, 16 connections, 32 workers in total or an estimated
+        2 GiB of client memory. Lower `--processes`, `--connections` or
+        `--pipeline`, or pass the new `--allow-high-scale-fill`.
+    *   The worker count and estimated memory are printed before a fill starts.
+    *   A fill now fails when any of its workers or child processes fails.
+*   **New `bench` mode**
+    *   `redis-client bench --cluster` measures cluster throughput and prints a
+        JSON summary. Choose the workload with `--operation set|get|mixed`,
+        `--duration`, `--connections` and `--mux-count`.
+*   **Runtime and helper defaults**
+    *   The executable uses GHC's default runtime settings instead of
+        `-N -H1024M`. For high-throughput fills, use the
+        `fill-throughput` profile in `scripts/run-with-rts-profile.sh`; see
+        `docs/rts-profiles.md`.
+    *   The Azure helper starts fills with 512-byte keys and values and a
+        1,024-command pipeline, and on a cluster with one process and one
+        connection per primary. Raise them one at a time.
+*   **Quieter and stricter tunnels**
+    *   Pinned mode no longer logs request and reply contents. Pass
+        `--verbose-pinned-proxy-traffic` to see previews while debugging.
+    *   Smart mode handles requests split across reads and several requests in
+        one read, in order, and closes the connection after one error on
+        malformed input.
+    *   Smart mode rejects unknown or malformed commands and multi-key commands
+        that span slots instead of guessing a node from the first argument.
+*   **CLI help**
+    *   `--help` prints the full reference and exits with status 0. Numeric
+        options reject values that are not whole numbers.
+*   **Cluster keys with a hash tag after a prefix**
+    *   A key such as `prefix{user}:profile` is routed by `user`, as Redis
+        does. Before, only a tag at the start of the key counted.
 *   **Authentication goes through the library**
     *   Standalone, cluster and benchmark connections authenticate with
         hask-redis-mux's own implementation, under one connect deadline. The
@@ -58,7 +97,7 @@
     *   Public exception boundaries rethrow asynchronous cancellation instead
         of converting it to `Left`.
     *   Redis error replies can no longer decode successfully as `()` or raw
-        `RespData`. `ClusterError` remains as a deprecated migration alias.
+        `RespData`.
     *   This API is released as `redis-client-0.6.0.0` and
         `hask-redis-mux-0.3.0.0`.
 *   **Qualified RESP support**
@@ -97,10 +136,8 @@
         `lrem`, `zrem`, `zcard`, `zscore`, `zrank`, `zrevrank`, `zcount`,
         `zincrby`, and `zrangestore`.
     *   Direct, standalone multiplexed, and cluster clients implement the new
-        methods. Downstream `RedisCommands` instances must also implement them;
-        this source-incompatible typeclass expansion is included in the same
-        unpublished `hask-redis-mux-0.3.0.0` release as the pool representation
-        change rather than introducing another breaking version.
+        methods. A downstream `RedisCommands` instance gets them from their
+        defaults once it defines `interpretCommandDescriptor`.
     *   Cluster dispatch validates the new command grammar and all participating
         keys before sending. `ZCOUNT` score ranges match the pinned Redis 7.2
         `zslParseRange` boundary, including exclusive finite and infinite bounds.
@@ -122,9 +159,9 @@
     *   Added timeout-aware direct helpers; legacy raw connector helpers remain intentionally unbounded for API compatibility.
     *   Plaintext and TLS setup failures close partially allocated sockets; the separate 300-second post-connect receive timeout is unchanged.
 *   **Per-connection cluster authentication**
-    *   Added `ClusterPassword` and `ClusterACL` construction policies that authenticate seed, pooled, multiplexed, redirected, and replacement connections before use.
+    *   Password and ACL credentials now authenticate seed, pooled, multiplexed, redirected, and replacement connections before use.
     *   Password authentication uses `AUTH password`; named ACL authentication uses `HELLO 2 AUTH username password` and never negotiates RESP3.
-    *   Cluster runtime `auth` now rejects its misleading one-socket behavior; standalone `auth` remains connection-scoped.
+    *   Runtime `auth` is rejected on cluster and standalone clients; set the credentials when the client is created.
 *   **Authoritative MOVED recovery**
     *   MOVED commands retry directly at the advertised target without sending `ASKING`, and patch the affected slot before the retry.
     *   Full topology refresh uses a bounded candidate list of the redirect target, known masters, and the original seed.
@@ -132,7 +169,7 @@
 *   **Central cluster error classification**
     *   MOVED, ASK, TRYAGAIN, CLUSTERDOWN, CROSSSLOT, and ordinary Redis errors now share one strict reply classifier across keyed, keyless, and redirected paths.
     *   TRYAGAIN retries the current route with bounded saturating exponential backoff; CLUSTERDOWN performs a best-effort refresh before bounded backoff without replacing the Redis cause when refresh validation or I/O fails.
-    *   CROSSSLOT and ordinary server errors return immediately as typed `ClusterError` values, preserving the complete server error payload.
+    *   CROSSSLOT and ordinary server errors return immediately as typed `RedisClientError` values, preserving the complete server error payload.
 
 ## 0.5.0.0 -- 2026-02-05
 
