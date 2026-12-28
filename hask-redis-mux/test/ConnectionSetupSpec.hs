@@ -8,14 +8,18 @@ module Main (main) where
 import           Control.Concurrent                    (threadDelay)
 import           Control.Concurrent.MVar               (MVar, newEmptyMVar,
                                                         putMVar, takeMVar)
-import           Control.Exception                     (SomeException, bracket,
+import           Control.Exception                     (IOException,
+                                                        SomeException, bracket,
                                                         finally, fromException,
                                                         throwIO, try)
+import           Control.Monad                         (forM_, unless)
 import           Control.Monad.IO.Class                (liftIO)
 import           Data.ByteString                       (ByteString)
+import           Data.Either                           (isRight)
 import           Data.IORef                            (IORef,
                                                         atomicModifyIORef',
                                                         newIORef, readIORef)
+import           Data.List.NonEmpty                    (NonEmpty (..))
 import           Database.Redis.Client                 (Client (..),
                                                         ConnectionPhase (..),
                                                         ConnectionStatus (..))
@@ -168,7 +172,39 @@ main = hspec $ do
     it "names the host that has no address" $ do
       let unresolvable = replicate 64 'a'
       connectPlaintext unresolvable 6379
-        `shouldThrow` errorCall ("no address found for: " ++ unresolvable)
+        `shouldThrow` errorCall ("no IPv4 address found for: " ++ unresolvable)
+
+    it "says that an IPv6 address is not usable" $
+      connectPlaintext "::1" 6379
+        `shouldThrow` errorCall "no IPv4 address found for: ::1"
+
+    it "connects to localhost written with a trailing dot" $
+      withLoopbackListener $ \port ->
+        bracket (connectPlaintext "localhost." port) close $
+          const $ return ()
+
+  describe "a host name with several addresses" $ do
+    it "tries each address until one accepts, closing refused sockets" $ do
+      forM_ [plaintextAttempts, tlsAttempts] $ \attempts -> do
+        (tried, closes, result) <- attempts [3]
+        result `shouldSatisfy` isRight
+        tried `shouldBe` [1, 2, 3]
+        closes `shouldBe` 2
+
+    it "stops at the first address that accepts" $ do
+      forM_ [plaintextAttempts, tlsAttempts] $ \attempts -> do
+        (tried, closes, result) <- attempts [1, 2, 3]
+        result `shouldSatisfy` isRight
+        tried `shouldBe` [1]
+        closes `shouldBe` 0
+
+    it "reports the last refusal when no address accepts" $ do
+      forM_ [plaintextAttempts, tlsAttempts] $ \attempts -> do
+        (tried, closes, result) <- attempts []
+        either show (const "connected") result
+          `shouldBe` "user error (address 3 refused)"
+        tried `shouldBe` [1, 2, 3]
+        closes `shouldBe` 3
 
   describe "production plaintext setup deadline" $
     mapM_ plaintextTimeoutCase
@@ -203,6 +239,45 @@ main = hspec $ do
         `shouldThrow` anyIOException
       readIORef (socketCloses counters) `shouldReturn` 1
       readIORef (contextCloses counters) `shouldReturn` 1
+
+-- | Set up a connection to a host with the addresses 1, 2 and 3, where only
+-- the given ones accept. Returns the addresses tried, in order, the number of
+-- sockets closed and the outcome.
+plaintextAttempts, tlsAttempts
+  :: [Int] -> IO ([Int], Int, Either IOException (TestClient 'Connected))
+plaintextAttempts accepting = withAttempts $ \counters tried -> do
+  started <- newEmptyMVar
+  release <- newEmptyMVar
+  runPlaintextSetup (const $ return ()) localTestCleanup
+    (plaintextOperations counters Authentication started release)
+      { plaintextResolve = return $ 1 :| [2, 3]
+      , plaintextConnectSocket = const $ acceptOnly accepting tried
+      }
+tlsAttempts accepting = withAttempts $ \counters tried -> do
+  started <- newEmptyMVar
+  release <- newEmptyMVar
+  runTLSSetup (const $ return ()) localTestCleanup
+    (tlsOperations counters Authentication started release)
+      { tlsResolve = return $ 1 :| [2, 3]
+      , tlsConnectSocket = const $ acceptOnly accepting tried
+      }
+
+withAttempts
+  :: (Counters -> IORef [Int] -> IO a)
+  -> IO ([Int], Int, Either IOException a)
+withAttempts setup = do
+  counters <- newCounters
+  tried <- newIORef []
+  result <- try $ setup counters tried
+  (,,) <$> (reverse <$> readIORef tried)
+       <*> readIORef (socketCloses counters)
+       <*> pure result
+
+acceptOnly :: [Int] -> IORef [Int] -> Int -> IO ()
+acceptOnly accepting tried address = do
+  atomicModifyIORef' tried $ \earlier -> (address : earlier, ())
+  unless (address `elem` accepting) $
+    throwIO $ userError $ "address " <> show address <> " refused"
 
 -- | Listen on an ephemeral loopback port. The kernel completes connections
 -- from the backlog, so nothing needs to accept them.
@@ -298,7 +373,7 @@ plaintextOperations
   -> PlaintextSetupOperations Int Int (TestClient 'Connected)
 plaintextOperations counters stalledPhase started release =
   PlaintextSetupOperations
-    { plaintextResolve = stall DNSResolution $ return 1
+    { plaintextResolve = stall DNSResolution $ return $ 1 :| []
     , plaintextOpenSocket = stall SocketCreation $ return 2
     , plaintextConfigureSocket =
         \_ -> stall SocketConfiguration $ return ()
@@ -320,7 +395,7 @@ tlsOperations
   -> TLSSetupOperations Int Int () Int (TestClient 'Connected)
 tlsOperations counters stalledPhase started release =
   TLSSetupOperations
-    { tlsResolve = stall DNSResolution $ return 1
+    { tlsResolve = stall DNSResolution $ return $ 1 :| []
     , tlsOpenSocket = stall SocketCreation $ return 2
     , tlsConfigureSocket =
         \_ -> stall SocketConfiguration $ return ()

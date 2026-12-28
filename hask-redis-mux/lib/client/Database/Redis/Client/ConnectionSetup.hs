@@ -8,7 +8,9 @@ module Database.Redis.Client.ConnectionSetup
   , runTLSSetup
   ) where
 
-import           Control.Exception (finally, mask, onException)
+import           Control.Exception  (IOException, finally, mask, onException,
+                                     throwIO, try)
+import           Data.List.NonEmpty (NonEmpty (..))
 
 -- | The production connection phase active when a setup deadline expires.
 data ConnectionPhase
@@ -30,7 +32,8 @@ type PhaseSetter = ConnectionPhase -> IO ()
 type CleanupRegistrar = IO () -> IO (IO ())
 
 data PlaintextSetupOperations socket address connected = PlaintextSetupOperations
-  { plaintextResolve         :: IO address
+  { plaintextResolve         :: IO (NonEmpty address)
+    -- ^ Every address of the host, in the order to try them.
   , plaintextOpenSocket      :: IO socket
   , plaintextConfigureSocket :: socket -> IO ()
   , plaintextConnectSocket   :: socket -> address -> IO ()
@@ -39,7 +42,8 @@ data PlaintextSetupOperations socket address connected = PlaintextSetupOperation
   }
 
 data TLSSetupOperations socket address store context connected = TLSSetupOperations
-  { tlsResolve         :: IO address
+  { tlsResolve         :: IO (NonEmpty address)
+    -- ^ Every address of the host, in the order to try them.
   , tlsOpenSocket      :: IO socket
   , tlsConfigureSocket :: socket -> IO ()
   , tlsConnectSocket   :: socket -> address -> IO ()
@@ -59,17 +63,16 @@ runPlaintextSetup
 runPlaintextSetup setPhase registerCleanup operations =
   mask $ \restore -> do
     setPhase DNSResolution
-    address <- restore $ plaintextResolve operations
-    setPhase SocketCreation
-    sock <- restore $ plaintextOpenSocket operations
-    cleanup <- registerCleanup $ plaintextCloseSocket operations sock
-    restore (do
-      setPhase SocketConfiguration
-      plaintextConfigureSocket operations sock
-      setPhase TCPConnection
-      plaintextConnectSocket operations sock address
-      return $ plaintextConnected operations sock address cleanup)
-      `onException` cleanup
+    addresses <- restore $ plaintextResolve operations
+    (sock, address, cleanup) <-
+      connectFirst restore setPhase registerCleanup SocketOperations
+        { openSocket = plaintextOpenSocket operations
+        , configureSocket = plaintextConfigureSocket operations
+        , connectSocket = plaintextConnectSocket operations
+        , closeSocket = plaintextCloseSocket operations
+        }
+        addresses
+    return $ plaintextConnected operations sock address cleanup
 
 runTLSSetup
   :: PhaseSetter
@@ -79,15 +82,16 @@ runTLSSetup
 runTLSSetup setPhase registerCleanup operations =
   mask $ \restore -> do
     setPhase DNSResolution
-    address <- restore $ tlsResolve operations
-    setPhase SocketCreation
-    sock <- restore $ tlsOpenSocket operations
-    socketCleanup <- registerCleanup $ tlsCloseSocket operations sock
+    addresses <- restore $ tlsResolve operations
+    (sock, address, socketCleanup) <-
+      connectFirst restore setPhase registerCleanup SocketOperations
+        { openSocket = tlsOpenSocket operations
+        , configureSocket = tlsConfigureSocket operations
+        , connectSocket = tlsConnectSocket operations
+        , closeSocket = tlsCloseSocket operations
+        }
+        addresses
     restore (do
-      setPhase SocketConfiguration
-      tlsConfigureSocket operations sock
-      setPhase TCPConnection
-      tlsConnectSocket operations sock address
       setPhase TLSContextCreation
       store <- tlsLoadStore operations
       context <- tlsCreateContext operations sock store
@@ -100,3 +104,41 @@ runTLSSetup setPhase registerCleanup operations =
             tlsConnected operations sock address context contextCleanup)
         `onException` contextCleanup)
       `onException` socketCleanup
+
+data SocketOperations socket address = SocketOperations
+  { openSocket      :: IO socket
+  , configureSocket :: socket -> IO ()
+  , connectSocket   :: socket -> address -> IO ()
+  , closeSocket     :: socket -> IO ()
+  }
+
+-- | Connect to the first address that accepts. An address that refuses, or is
+-- reported unreachable, has its socket closed before the next one is tried;
+-- when none accepts, the last failure is thrown. All addresses share the
+-- caller's deadline.
+--
+-- Call this with asynchronous exceptions masked, passing the function that
+-- restores them.
+connectFirst
+  :: (forall a. IO a -> IO a)
+  -> PhaseSetter
+  -> CleanupRegistrar
+  -> SocketOperations socket address
+  -> NonEmpty address
+  -> IO (socket, address, IO ())
+connectFirst restore setPhase registerCleanup operations = go
+  where
+    go (address :| others) = do
+      setPhase SocketCreation
+      sock <- restore $ openSocket operations
+      cleanup <- registerCleanup $ closeSocket operations sock
+      result <- restore (do
+        setPhase SocketConfiguration
+        configureSocket operations sock
+        setPhase TCPConnection
+        try $ connectSocket operations sock address)
+        `onException` cleanup
+      case (result, others) of
+        (Right (), _) -> return (sock, address, cleanup)
+        (Left (_ :: IOException), next : rest) -> cleanup >> go (next :| rest)
+        (Left failure, []) -> cleanup >> throwIO failure

@@ -58,7 +58,7 @@ The CLI reference below is kept in parity with `redis-client --help`.
 | Option | Applies to | Details |
 | --- | --- | --- |
 | `--help` | all | Print this help text and exit with status 0. |
-| `-h`, `--host HOST` | `cli`, `fill`, `tunn`, `bench` | Redis host or cluster seed node. Required for every mode except `--help`. |
+| `-h`, `--host HOST` | `cli`, `fill`, `tunn`, `bench` | Redis host or cluster seed node: a host name or an IPv4 address. Required for every mode except `--help`. |
 | `-p`, `--port PORT` | `cli`, `fill`, `tunn`, `bench` | Connection port. Defaults to 6379 for plaintext and 6380 for TLS. |
 | `-u`, `--username USERNAME` | `cli`, `fill`, `tunn`, `bench` | ACL username used with environment-provided credentials. Default: `default`. |
 | `-t`, `--tls` | `cli`, `fill`, `tunn`, `bench` | Use TLS for the upstream Redis connection. |

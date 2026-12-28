@@ -92,7 +92,10 @@ library client
     other-modules:    Database.Redis.Client.TLSConfig
     build-depends:    async >=2.2 && <2.3
                     , bytestring >=0.12 && <0.13
+                    , crypton-x509 >=1.7 && <1.12
+                    , crypton-x509-store >=1.6 && <1.12
                     , crypton-x509-system >=1.6 && <1.11
+                    , crypton-x509-validation >=1.6 && <1.12
                     , data-default-class >=0.1 && <0.3
                     , iproute >=1.7 && <1.9
                     , network >=3.2 && <3.3
@@ -262,6 +265,11 @@ test-suite TLSConfigSpec
     other-modules:    Database.Redis.Client.TLSConfig
     hs-source-dirs:   test
                     , lib/client
+    build-depends:    bytestring >=0.12 && <0.13
+                    , crypton-x509 >=1.7 && <1.12
+                    , crypton-x509-store >=1.6 && <1.12
+                    , crypton-x509-validation >=1.6 && <1.12
+                    , iproute >=1.7 && <1.9
 
 test-suite ConnectionSetupSpec
     import:           test-defaults
